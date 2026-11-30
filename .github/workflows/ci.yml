@@ -11,7 +11,8 @@ jobs:
       matrix:
         include:
           - {os: macos-latest, python: system}
-          - {os: ubuntu-latest, python: "3.9"}
+          # 3.9 comes from macOS system Python (the macos job): runner images no longer ship 3.9.
+          - {os: ubuntu-latest, python: "3.10"}
           - {os: ubuntu-latest, python: "3.12"}
     runs-on: ${{ matrix.os }}
     steps:
