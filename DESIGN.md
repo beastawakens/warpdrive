@@ -22,8 +22,14 @@ Moves: agent conversations (session files), the working tree of every git repo t
 uses (tracked and untracked, staged state, uncommitted edits, HEAD and branch), small
 non-git working directories, Claude and Codex configuration, memory, chosen env vars.
 
+Copy only what the remote cannot get for itself. The remote clones repos from their origin
+and installs dependencies itself; warpdrive pushes only the git objects the remote lacks and
+copies the ignored files that cannot be regenerated (.env, local config, credentials files,
+small data files).
+
 Does not move: running processes other than the agent (dev servers, test runs, watchers),
-ignored files (.env, node_modules, build output), a turn in progress (it is interrupted and
+regenerable ignored files (node_modules, virtualenvs, build output, caches: the remote
+installs or builds them), a turn in progress (it is interrupted and
 the agent is told to carry on), macOS-only tools and credentials (Keychain items other than
 the ones we copy deliberately).
 
@@ -98,6 +104,8 @@ string-mapping the local slug (cwd under a symlinked directory resolves elsewher
   "handover_with_external_display": false,
   "max_repos_per_session": 8,
   "max_plain_dir_mb": 200,
+  "max_ignored_file_mb": 10,
+  "install_deps": true,
   "env_vars": ["SHORTCUT_API_TOKEN"],
   "notify": true
 }
@@ -184,7 +192,26 @@ owned remotely):
       `git read-tree -u --reset W`, then `git read-tree I`. Result: remote HEAD, branch,
       index and working tree equal the local ones; `git status` matches.
    e. Record baseline {H, B, W, I} and owner=remote in repos.json.
-5. Plain dir: rsync it to the mapped path; record a manifest (relpath -> size, mtime_ns).
+   f. Ignored files that cannot be regenerated: `git ls-files -z -o -i --exclude-standard --directory`,
+      drop regenerable paths (any path component in `regenerable`, default: node_modules,
+      .venv, venv, __pycache__, .pytest_cache, .mypy_cache, .ruff_cache, target, dist, build,
+      out, .next, .nuxt, .turbo, .cache, .parcel-cache, coverage, .gradle, .terraform, vendor,
+      .bundle, tmp, log, logs, .DS_Store) and files over `max_ignored_file_mb` (default 10),
+      log what was dropped, then rsync the rest (-r, --files-from) to the remote repo. Record
+      a manifest (relpath -> size, mtime_ns) in repos.json so back can return edits to them.
+   g. Dependencies: after checkout, start `warpdrive remote install-deps RPATH` in its own
+      remote terminal (`hc run --on M --bg --name wd-deps-<repo8> --outlive-parent --no-parent --cwd RPATH`),
+      not blocking the handover. install-deps runs, per lockfile found at the repo root and in
+      workspace roots: package-lock.json -> npm ci; pnpm-lock.yaml -> pnpm install
+      --frozen-lockfile; yarn.lock -> yarn install --frozen-lockfile; bun.lock/bun.lockb ->
+      bun install; uv.lock -> uv sync; poetry.lock -> poetry install; requirements.txt (no
+      uv.lock) -> python3 -m venv .venv && .venv/bin/pip install -r; Gemfile.lock -> bundle
+      install; go.mod -> go mod download; Cargo.lock -> cargo fetch. It skips a step when the
+      lockfile hash matches the one recorded in .git/warpdrive/deps-<name> and the output dir
+      exists, and when the tool is missing it logs that and carries on. Config
+      `install_deps` (default true) turns it off.
+5. Plain dir: rsync it to the mapped path (same regenerable and size filters); record a
+   manifest (relpath -> size, mtime_ns).
 6. Place the session on the remote.
    - claude: remote cwd = map(cwd); `warpdrive remote realpath` (mkdir -p first);
      slug = slug(realpath). Copy the session file to `<remote_dir>/projects/<slug>/<id>.jsonl`,
@@ -200,7 +227,8 @@ owned remotely):
    accounts (unset CLAUDE_CODE_OAUTH_TOKEN), and execs `claude --resume ID [PROMPT]` or
    `codex resume ID [PROMPT]`. PROMPT (only when was_working): "warpdrive moved this session
    from <local> to <remote> while you were working. Files and git state are as you left
-   them. Carry on where you left off."
+   them. Carry on where you left off." When a deps terminal was started, add: "Dependencies
+are being installed in <machine>/<t> (`hc wait <machine>/<t>` before running tests)."
    Confirm it is alive: within 15 s `hc get <machine>/<t> --json` shows state live and the
    agent status is not error. If blocked (a trust or login dialog), report it in the failure.
 8. Only now stop the local copy: SIGTERM the local agent pid, wait up to 5 s for it to exit
@@ -257,7 +285,10 @@ For each id (`--all`: every session with owner=remote):
    d. Else (the Mac copy changed meanwhile): do not touch the working tree. Create branch
       `warpdrive/<id8>` (suffix -2, -3 if taken) pointing at W2 and notify:
       "Mac copy changed while away; remote work is on branch warpdrive/<id8>". Baseline stays.
-   e. repo owner = local unless another remote-owned session still uses it.
+   e. Ignored, non-regenerable files: for each file in the manifest (or new on the remote,
+      same filters) that the remote changed: if the local file is unchanged since the
+      manifest, copy it into place; else write it beside as `<name>.warpdrive-<id8>` and report.
+   f. repo owner = local unless another remote-owned session still uses it.
 4. Plain dirs: for each file the remote changed since the manifest: if the local file is
    unchanged since the manifest, copy it into place; else write it beside as
    `<name>.warpdrive-<id8>` and report. Never delete local files in v1 (log remote deletions).
