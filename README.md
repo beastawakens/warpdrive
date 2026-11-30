@@ -68,10 +68,10 @@ Run `setup-remote` and `sync-config` again whenever you change your agent settin
 Keep paths the same on both machines. This is the simplest option: session folders, hooks and plugin paths keep working without any rewriting.
 
 ```json
-"path_map": [["/Users/ed", "/Users/ed"]]
+"path_map": [["/Users/you", "/Users/you"]]
 ```
 
-`setup-remote` prints the one command to run on the remote to create `/Users/ed`, for example `sudo mkdir -p /Users/ed && sudo chown $(id -un) /Users/ed`. Run it, then run `setup-remote` again. It links `/Users/ed/.claude`, `.claude-personal` and `.codex` to the remote home. Working trees go in `/Users/ed/src` on the remote, separate from your own checkouts there.
+`setup-remote` prints the one command to run on the remote to create `/Users/you`, for example `sudo mkdir -p /Users/you && sudo chown $(id -un) /Users/you`. Run it, then run `setup-remote` again. It links `/Users/you/.claude`, `.claude-personal` and `.codex` to the remote home. Working trees go in `/Users/you/src` on the remote, separate from your own checkouts there.
 
 ### A Mac mini with the same user name
 
@@ -82,7 +82,7 @@ Use the same identity map. The home folder already exists, so there is nothing t
 Map your home to a folder you own on the remote:
 
 ```json
-"path_map": [["/Users/ed", "/home/me/warpdrive"]]
+"path_map": [["/Users/you", "/home/me/warpdrive"]]
 ```
 
 warpdrive rewrites paths in Codex sessions and in the config it copies. Claude session files need no rewriting.
@@ -131,3 +131,7 @@ make test PYTHON=/usr/bin/python3
 ```
 
 The tests need git 2.28 or later and no network. They run the remote side in a temp folder (`remote.ssh = "local"`) and stand in for Herdr with a fake.
+
+## Licence
+
+warpdrive is source-available under the [PolyForm Noncommercial License 1.0.0](LICENSE.md). You can use, change and share it for any noncommercial purpose, including personal use and use by charities, schools and public bodies. You cannot sell it or use it to make money. For any other use, ask the author.

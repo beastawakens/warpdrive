@@ -40,7 +40,7 @@ the ones we copy deliberately).
   resumed again with history from both sides. No rewriting of the file is needed.
 - slug = the cwd as Claude sees it (process.cwd(), i.e. the physical path, symlinks resolved)
   with every non-alphanumeric character replaced by `-`. Example:
-  `/Users/ed/.claude/handoffs/x` -> `-Users-ed--claude-handoffs-x`.
+  `/Users/you/.claude/handoffs/x` -> `-Users-you--claude-handoffs-x`.
 - `<config>/sessions/<pid>.json` exists for every interactive claude: pid, sessionId, cwd,
   status, procStart. `hc get <t> --json` gives `.foreground.pid` and `.foreground.argv`
   for the program running in a terminal's shell, plus `.status.app` (claude-code, codex, ...)
@@ -64,16 +64,16 @@ Everything is far simpler when a path means the same thing on both machines: ses
 slugs match, hooks and plugin paths in config keep working, Codex rollouts need no rewrite.
 
 Config `path_map` is a list of `[local_prefix, remote_prefix]` pairs (first match wins). For
-the author's Spark it is the identity `[["/Users/ed", "/Users/ed"]]`: the remote has a real
-directory /Users/ed (made once with sudo) that holds:
+a DGX Spark it is the identity `[["/Users/you", "/Users/you"]]`: the remote has a real
+directory /Users/you (made once with sudo) that holds:
 
-- real directories for working trees, notably /Users/ed/src (a mirror owned by warpdrive,
+- real directories for working trees, notably /Users/you/src (a mirror owned by warpdrive,
   separate from the remote user's own ~/src, so warpdrive never overwrites the remote
   user's own checkouts);
 - symlinks to the remote home for config: .claude, .claude-personal, .codex (and any other
   names in `remote.home_links`).
 
-A non-identity map (no sudo on a VPS, say `[["/Users/ed", "/home/me/warpdrive"]]`) must
+A non-identity map (no sudo on a VPS, say `[["/Users/you", "/home/me/warpdrive"]]`) must
 also work: session files are placed by the slug of the remote realpath, Codex rollouts are
 rewritten with the map, and config files get the map applied to absolute paths.
 
@@ -92,7 +92,7 @@ string-mapping the local slug (cwd under a symlinked directory resolves elsewher
     "hc_machine": "spark",         // hc machine name; remote terminals are spark/tN
     "home_links": [".claude", ".claude-personal", ".codex"]
   },
-  "path_map": [["/Users/ed", "/Users/ed"]],
+  "path_map": [["/Users/you", "/Users/you"]],
   "accounts": [
     {"name": "work", "local_dir": "~/.claude", "local_json": "~/.claude.json",
      "remote_dir": "~/.claude", "remote_json": "~/.claude.json", "keychain_token": "claude-setup-token-work"},
