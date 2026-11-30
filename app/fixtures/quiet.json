@@ -8,4 +8,6 @@
     ]
   },
   "history": []
+,
+  "update": {"current": "0.1.0", "latest": "0.2.0", "update_available": true, "how": "brew"}
 }

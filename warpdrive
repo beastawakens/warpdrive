@@ -11,6 +11,8 @@ import fcntl
 import fnmatch
 import glob
 import hashlib
+import http.client
+import io
 import json
 import os
 import platform
@@ -22,9 +24,11 @@ import signal
 import stat
 import subprocess
 import sys
+import tarfile
 import tempfile
 import threading
 import time
+import urllib.request
 from concurrent.futures import ThreadPoolExecutor, wait as wait_all
 
 VERSION = '0.1.0'
@@ -323,7 +327,7 @@ class Remote:
         self.local = self.ssh == 'local'
         self.local_home = r.get('local_home')  # test-only: the "remote" HOME in local mode
         self.name = r['name']
-        self._home = None
+        self._info = None
 
     def _env(self):
         return {'HOME': self.local_home} if self.local and self.local_home else None
@@ -336,7 +340,9 @@ class Remote:
         p = run(cmd, env=self._env(), input=input, check=False, timeout=NET_TIMEOUT)
         if p.returncode != 0:
             lines = (p.stderr or p.stdout).strip().splitlines()
-            raise WdError(f'remote {args[0]} on {self.name} failed: {lines[-1] if lines else "exit %d" % p.returncode}')
+            e = WdError(f'remote {args[0]} on {self.name} failed: {lines[-1] if lines else "exit %d" % p.returncode}')
+            e.exit = p.returncode  # 255: ssh could not connect; anything else: it connected and the command failed
+            raise e
         return p.stdout
 
     def json(self, args, payload=None):
@@ -353,10 +359,13 @@ class Remote:
     def git_env(self):
         return None if self.local else {'GIT_SSH_COMMAND': 'ssh ' + ' '.join(shlex.quote(o) for o in SSH_OPTS)}
 
+    def info(self):
+        if self._info is None:
+            self._info = self.json(['info'])
+        return self._info
+
     def home(self):
-        if self._home is None:
-            self._home = self.json(['info'])['home']
-        return self._home
+        return self.info()['home']
 
     def expand(self, p):
         return self.home() + p[1:] if p == '~' or p.startswith('~/') else p
@@ -1563,7 +1572,7 @@ def go(cfg, terminals=None, all_=False, trigger='manual', hc=None, states=None, 
     lap('go: resolve', t0)
     # Check the remote answers before interrupting anyone: offline, every agent keeps its turn.
     try:
-        remote.home()
+        remote_current(remote)
     except WdError as e:
         notify(cfg, f'cannot reach {name}, so nothing was handed over: {e}')
         return 1
@@ -1966,6 +1975,11 @@ def back(cfg, ids=None, all_=False, trigger='manual', only_trigger=None, hc=None
             notify(cfg, f'{s["id"][:8]} was stopped on {name} but not brought back: {e}; '
                         f'run warpdrive back {s["id"][:8]} again')
 
+    if sessions:
+        try:
+            remote_current(remote)
+        except WdError as e:  # each session below fails with its own reason
+            log(f'back: {e}')
     # 1-2. Stop every remote agent first, so none writes to a repo while it comes back.
     stopped = []
     for s in sessions:
@@ -2221,16 +2235,154 @@ def local_env(var):
     return p.stdout.rsplit('@@wd@@', 1)[1] or None
 
 
-def install_self(remote):
+def install_self(remote, src=None, version=None):
+    src = src or SCRIPT
+    # Copy beside it, then rename: scp writes in place, so a cut-off copy would leave a broken warpdrive there.
     if remote.local:
         dst = os.path.join(remote.local_home or expand('~'), '.local/bin/warpdrive')
         os.makedirs(os.path.dirname(dst), exist_ok=True)
-        shutil.copy2(SCRIPT, dst)
+        shutil.copy2(src, dst + '.new')
+        os.replace(dst + '.new', dst)
     else:
         run(['ssh', *SSH_OPTS, remote.ssh, 'mkdir -p ~/.local/bin'])
-        run(['scp', '-q', *SSH_OPTS, SCRIPT, f'{remote.ssh}:.local/bin/warpdrive'])
-        run(['ssh', *SSH_OPTS, remote.ssh, 'chmod 755 ~/.local/bin/warpdrive'])
-    say(f'installed warpdrive {VERSION} on {remote.name}')
+        run(['scp', '-q', *SSH_OPTS, src, f'{remote.ssh}:.local/bin/.warpdrive.new'])
+        run(['ssh', *SSH_OPTS, remote.ssh,
+             'chmod 755 ~/.local/bin/.warpdrive.new && mv -f ~/.local/bin/.warpdrive.new ~/.local/bin/warpdrive'])
+    remote._info = None  # it may have come from the old copy
+    say(f'installed warpdrive {version or VERSION} on {remote.name}')
+
+
+def remote_current(remote):
+    """go and back: the remote must run this version's subcommands, so an update here reaches it before use."""
+    try:
+        theirs = remote.info().get('version')
+    except WdError as e:
+        if getattr(e, 'exit', 255) == 255:
+            raise  # unreachable: say so, do not try to copy
+        theirs = f'that does not run ({e})'  # a broken copy (a cut-off push, say): a fresh one fixes it
+    if theirs != VERSION:
+        log(f'{remote.name} has warpdrive {theirs}, this Mac {VERSION}')
+        install_self(remote)
+        remote.info()  # check the new copy answers
+
+
+# ---------------------------------------------------------------- update
+
+RELEASES_URL = 'https://api.github.com/repos/beastawakens/warpdrive/releases/latest'
+
+
+def semver(v):
+    """(MAJOR, MINOR, PATCH) for "X.Y.Z" or "vX.Y.Z"; None for anything else, pre-releases included."""
+    m = re.fullmatch(r'v?(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)', v or '')
+    return tuple(int(x) for x in m.groups()) if m else None
+
+
+def install_kind(path=None):
+    """brew (Homebrew upgrades it), git (a checkout: git pull) or self (install.sh or get.sh: update replaces it)."""
+    path = os.path.realpath(path or SCRIPT)
+    if '/Cellar/' in path or path.startswith(('/opt/homebrew/', '/home/linuxbrew/')):
+        return 'brew'
+    if os.path.exists(os.path.join(os.path.dirname(path), '.git')):
+        return 'git'
+    return 'self'
+
+
+def fetch(url, timeout=10):
+    req = urllib.request.Request(url, headers={'User-Agent': f'warpdrive/{VERSION}',
+                                               'Accept': 'application/vnd.github+json'})
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as r:
+            return r.read()
+    except (OSError, ValueError, http.client.HTTPException) as e:  # URLError and timeouts are OSErrors
+        raise WdError(f'could not download {no_creds(url)}: {e}')
+
+
+def latest_release():
+    """(version, {asset name: url}) of the newest published release; (None, {}) when there is none to use."""
+    url = os.environ.get('WARPDRIVE_RELEASES_URL') or RELEASES_URL  # the override is for tests
+    try:
+        rel = json.loads(fetch(url))
+    except ValueError:
+        rel = None
+    if not isinstance(rel, dict):
+        raise WdError(f'{url} did not answer with a release')
+    tag = rel.get('tag_name')
+    if rel.get('draft') or rel.get('prerelease') or not isinstance(tag, str) or not semver(tag):
+        return None, {}
+    return tag.lstrip('v'), {a.get('name'): a.get('browser_download_url') for a in rel.get('assets') or []
+                             if isinstance(a, dict)}
+
+
+def unpack(data, version, dest):
+    """Extracts a release tarball into dest and returns its warpdrive-X.Y.Z folder. Only plain files and
+    folders inside that folder are allowed (Python 3.9 has no tarfile filters)."""
+    top = f'warpdrive-{version}'
+    try:
+        with tarfile.open(fileobj=io.BytesIO(data), mode='r:gz') as tf:
+            for m in tf.getmembers():
+                parts = m.name.split('/')
+                if parts[0] != top or '..' in parts or not (m.isfile() or m.isdir()):
+                    raise WdError(f'the release tarball holds {m.name!r}, outside {top}/ or not a plain file; '
+                                  'nothing was installed')
+            if hasattr(tarfile, 'data_filter'):
+                tf.extractall(dest, filter='data')
+            else:
+                tf.extractall(dest)
+    except (tarfile.TarError, EOFError, OSError) as e:
+        raise WdError(f'could not unpack the {version} tarball ({e}); nothing was installed')
+    return os.path.join(dest, top)
+
+
+def update(check=False, as_json=False, yes=False):
+    latest, assets = latest_release()
+    how = install_kind()
+    info = {'current': VERSION, 'latest': latest, 'how': how,
+            # never a downgrade; a VERSION that is not X.Y.Z (a hand-made build) takes any release
+            'update_available': bool(latest) and (semver(VERSION) is None or semver(latest) > semver(VERSION))}
+    todo = {'brew': 'run: brew upgrade warpdrive', 'git': f'run: git -C {os.path.dirname(SCRIPT)} pull',
+            'self': 'run: warpdrive update'}[how]
+    if check or not info['update_available'] or how != 'self':
+        if as_json:
+            print(json.dumps(info))
+        elif not info['update_available']:
+            say(f'warpdrive {VERSION} is up to date' + (f' (latest release {latest})' if latest and latest != VERSION else ''))
+        else:
+            say(f'warpdrive {latest} is available (this is {VERSION}); {todo}')
+        return 1 if not check and info['update_available'] else 0  # brew or git: nothing was updated
+    if not yes:
+        if not sys.stdin.isatty():
+            raise WdError(f'warpdrive {latest} is available; run warpdrive update --yes to install it')
+        if input(f'Update warpdrive {VERSION} to {latest}? [y/N] ').strip().lower() not in ('y', 'yes'):
+            say('not updated')
+            return 1
+    name = f'warpdrive-{latest}.tar.gz'
+    if not assets.get(name) or not assets.get('SHA256SUMS'):
+        raise WdError(f'release {latest} has no {name} or SHA256SUMS; nothing was installed')
+    with locked():  # never mid-handover: go and back hold this lock
+        data = fetch(assets[name], timeout=60)
+        want = [f[0].lower() for f in (line.split() for line in fetch(assets['SHA256SUMS']).decode('utf-8', 'replace')
+                                       .splitlines()) if len(f) == 2 and f[1].lstrip('*') == name]
+        if want != [hashlib.sha256(data).hexdigest()]:
+            raise WdError(f'{name} does not match its SHA256SUMS entry, so nothing was installed')
+        with tempfile.TemporaryDirectory(prefix='warpdrive-update-') as tmp:
+            top = unpack(data, latest, tmp)
+            # Run the new script on this Python before installing it: one that cannot even start would
+            # break every command here, update included, with no way back.
+            got = run([sys.executable, os.path.join(top, 'warpdrive'), '--version'], check=False, timeout=60)
+            if got.returncode != 0 or got.stdout.strip() != latest:
+                lines = (got.stderr or got.stdout).strip().splitlines()
+                raise WdError(f'the {latest} script does not run on this Python ({sys.version.split()[0]}): '
+                              f'{lines[-1] if lines else "exit %d" % got.returncode}; nothing was installed')
+            # Files and the app bundle only: reloading launchd would kill the app that may be running us.
+            run(['sh', os.path.join(top, 'install.sh')], cwd=top, env={'WARPDRIVE_NO_RELOAD': '1'}, timeout=600)
+            try:
+                install_self(Remote(load_config()), os.path.join(top, 'warpdrive'), latest)
+            except WdError as e:
+                say(f'the remote was not updated ({e}); go and back update it before they use it')
+    say(f'updated warpdrive {VERSION} to {latest}')
+    if as_json:
+        print(json.dumps(dict(info, updated=True)))
+    return 0
 
 
 def setup_remote(cfg):
@@ -2896,6 +3048,10 @@ def main(argv=None):
     sp = cmd('history', lambda a: print(json.dumps(history(a.limit))), 'recent session events, newest first, as JSON')
     sp.add_argument('--json', action='store_true', help='the default and only format')
     sp.add_argument('--limit', type=int, default=50)
+    sp = cmd('update', lambda a: update(a.check, a.json, a.yes), 'update warpdrive to the latest release')
+    sp.add_argument('--check', action='store_true', help='only say whether an update is available')
+    sp.add_argument('--json', action='store_true', help='print the report as JSON')
+    sp.add_argument('--yes', action='store_true', help='do not ask first')
     cmd('pause', lambda a: pause(True), 'turn the lid trigger off')
     cmd('resume', lambda a: pause(False), 'turn the lid trigger back on')
     sp = cmd('hold', lambda a: hold(load_config(), a.id), 'run in the local pane while the remote owns ID')

@@ -20,4 +20,6 @@
     {"at": "2026-11-30T12:30:00+0000", "event": "brought back", "id": "9b17d4e2", "space": "portal", "tab": "billing"},
     {"at": "2026-11-30T12:00:00+0000", "event": "handed over", "id": "9b17d4e2", "space": null, "tab": null}
   ]
+,
+  "update": {"current": "0.1.0", "latest": "0.2.0", "update_available": true, "how": "self"}
 }

@@ -12,7 +12,15 @@ var printOnly = false
 var dumpMenu = false
 var jsonFile: String?
 var nowArg: String?
-let logPath = NSString(string: "~/Library/Logs/warpdrive.log").expandingTildeInPath
+/// The file our stdout goes to: install.sh's agent uses ~/Library/Logs/warpdrive.log, brew services its own var/log.
+let logPath: String = {
+    var buf = [CChar](repeating: 0, count: Int(MAXPATHLEN))
+    if fcntl(STDOUT_FILENO, F_GETPATH, &buf) != -1 {
+        let p = String(cString: buf)
+        if p.hasPrefix("/") && !p.hasPrefix("/dev/") { return p }
+    }
+    return NSString(string: "~/Library/Logs/warpdrive.log").expandingTildeInPath
+}()
 
 func fail(_ s: String) -> Never { FileHandle.standardError.write(Data((s + "\n").utf8)); exit(2) }
 var args = Array(CommandLine.arguments.dropFirst())
@@ -60,7 +68,14 @@ struct Away { var id = "", space = "", tab = "", local = "", remote = "", status
 struct Term { var id = "", tab = "", status = "" }
 struct Space { var name = ""; var terminals: [Term] = [] }
 struct Event { var at: Date?; var event = "", space = "", tab = "" }
+/// `warpdrive update --check --json`: {"current", "latest", "update_available", "how": "self"|"brew"|"git"}
+struct Update { var current = "", latest = "", available = false, how = "self" }
+func parseUpdate(_ u: Any?) -> Update? {
+    guard let u = u as? [String: Any], let latest = u["latest"] as? String else { return nil }
+    return Update(current: u["current"] as? String ?? "", latest: latest, available: u["update_available"] as? Bool ?? false, how: u["how"] as? String ?? "self")
+}
 struct Snapshot {
+    var update: Update?    // from the last update check (the app keeps it between refreshes; --dump-menu reads it from the fixture)
     var remote = "remote", lidTrigger = true
     var away: [Away] = [], spaces: [Space] = [], history: [Event] = []
     var error: String?     // list failed: nothing to show
@@ -70,7 +85,7 @@ struct Snapshot {
 // warpdrive writes times as 2026-11-30T13:02:00+0000
 let wdTime: DateFormatter = { let f = DateFormatter(); f.locale = Locale(identifier: "en_US_POSIX"); f.dateFormat = "yyyy-MM-dd'T'HH:mm:ssZ"; return f }()
 
-func parse(list: Any?, history: Any?) -> Snapshot {
+func parse(list: Any?, history: Any?, update: Any? = nil) -> Snapshot {
     var s = Snapshot()
     func str(_ d: [String: Any], _ k: String) -> String { d[k] as? String ?? "" }   // JSON null counts as empty
     if let l = list as? [String: Any] {
@@ -89,6 +104,7 @@ func parse(list: Any?, history: Any?) -> Snapshot {
             else { s.spaces.append(Space(name: name, terminals: [term])) }
         }
     }
+    s.update = parseUpdate(update)
     for h in (history as? [Any] ?? []).compactMap({ $0 as? [String: Any] }) {   // one odd line must not hide the rest
         s.history.append(Event(at: wdTime.date(from: str(h, "at")), event: str(h, "event"), space: str(h, "space"), tab: str(h, "tab")))
     }
@@ -109,7 +125,7 @@ func fetch() -> Snapshot {
 func fromFile(_ path: String) -> Snapshot {
     guard let d = FileManager.default.contents(atPath: path), let j = (try? JSONSerialization.jsonObject(with: d)) as? [String: Any]
     else { fail("cannot read JSON from \(path)") }
-    return parse(list: j["list"], history: j["history"])
+    return parse(list: j["list"], history: j["history"], update: j["update"])
 }
 
 // ---- Menu model: plain data, so --dump-menu can print what the real menu will show
@@ -119,6 +135,7 @@ enum Action {
     case toggleLid(resume: Bool)
     case showHerdr(terminal: String)
     case doctor, openLog, quit
+    case checkUpdate, update, updateHelp(how: String)
 }
 struct Item {
     enum Kind { case item, header, separator }
@@ -150,6 +167,8 @@ func buildMenu(_ s: Snapshot, busy: String?) -> [Item] {
     if let e = s.hcError { m.append(.header("herdr: \(e)")) }
     if let b = busy { m.append(.header("Working: \(b)...")) }
     let idle = busy == nil
+    let up = s.update.flatMap { $0.available ? $0 : nil }
+    if let u = up { m.append(.header("Update available: v\(u.latest)")) }
 
     m.append(.sep); m.append(.header("Away on \(s.remote)"))
     for a in s.away {
@@ -182,12 +201,20 @@ func buildMenu(_ s: Snapshot, busy: String?) -> [Item] {
     m.append(Item(title: "Lid trigger", enabled: idle && s.error == nil, checked: s.error == nil && s.lidTrigger,
                   action: .toggleLid(resume: !s.lidTrigger)))
     m.append(Item(title: "Sync config to \(s.remote)", enabled: idle, action: .run(label: "sync config", args: ["sync-config"])))
+    if let u = up {
+        // Homebrew and git checkouts update by their own tools; only a plain install updates itself.
+        if u.how == "self" { m.append(Item(title: "Update to v\(u.latest)", enabled: idle, action: .update)) }
+        else { m.append(Item(title: u.how == "brew" ? "Update with Homebrew" : "Update with git", action: .updateHelp(how: u.how))) }
+    }
+    m.append(Item(title: "Check for updates", enabled: idle, action: .checkUpdate))
     m.append(Item(title: "Run doctor", enabled: idle, action: .doctor))
     m.append(Item(title: "Open log", action: .openLog))
     m.append(.sep)
     m.append(Item(title: "Quit WarpDrive", enabled: idle, action: .quit))   // quitting would orphan the running action
     return m
 }
+
+func updateCommand(_ how: String) -> String { how == "brew" ? "brew upgrade warpdrive" : "git pull" }
 
 func dump(_ items: [Item], _ depth: Int = 0) {
     let pad = String(repeating: "  ", count: depth)
@@ -201,6 +228,9 @@ func dump(_ items: [Item], _ depth: Int = 0) {
             case .run(_, let a): line += "  -> warpdrive \(a.joined(separator: " "))"
             case .toggleLid(let r): line += "  -> warpdrive \(r ? "resume" : "pause")"
             case .doctor: line += "  -> warpdrive doctor"
+            case .checkUpdate: line += "  -> warpdrive update --check --json"
+            case .update: line += "  -> warpdrive update --yes, then exit 75"
+            case .updateHelp(let how): line += "  -> alert: \(updateCommand(how))"
             case .openLog: line += "  -> open \(logPath)"
             case .showHerdr(let t): line += "  -> herdr-app do agent.focus --terminal \(t)"
             case .quit, nil: break
@@ -337,12 +367,15 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
     var snap = Snapshot()
     var actions: [NSMenuItem: Action] = [:]
     var menuOpen = false, stale = false, fetching = false
+    var updateInfo: Update?
 
     func applicationDidFinishLaunching(_ n: Notification) {
         menu.delegate = self
         item.menu = menu
         redraw()
         refresh()
+        // Check 60 s after launch, then every 24 h.
+        RunLoop.main.add(Timer(fire: Date().addingTimeInterval(60), interval: 86400, repeats: true) { _ in self.checkUpdate(manual: false) }, forMode: .common)
         RunLoop.main.add(Timer(timeInterval: 15, repeats: true) { _ in self.refresh() }, forMode: .common)
     }
 
@@ -367,7 +400,8 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
         stale = false
         actions.removeAll()
         menu.removeAllItems()
-        add(buildMenu(snap, busy: busy), to: menu)
+        var s = snap; s.update = updateInfo
+        add(buildMenu(s, busy: busy), to: menu)
     }
 
     func add(_ items: [Item], to m: NSMenu) {
@@ -391,6 +425,10 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
         case .run(let label, let args): run(label, args)
         case .toggleLid(let resume): run(resume ? "resume lid trigger" : "pause lid trigger", [resume ? "resume" : "pause"])
         case .doctor: run("doctor", ["doctor"]) { out, err in self.show("warpdrive doctor", out + err) }
+        case .checkUpdate: checkUpdate(manual: true)
+        case .update: update()
+        case .updateHelp(let how):
+            show(how == "brew" ? "Update with Homebrew" : "Update with git", "Run this in Terminal:\n\n\(updateCommand(how))")
         case .openLog: NSWorkspace.shared.open(URL(fileURLWithPath: logPath))
         case .showHerdr(let t):
             // Focus the remote agent's pane, then bring Herdr to the front.
@@ -398,10 +436,48 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
             p.executableURL = URL(fileURLWithPath: "/usr/bin/env")
             p.arguments = ["herdr-app", "do", "agent.focus", "--terminal", t]
             p.environment = ProcessInfo.processInfo.environment.merging(
-                ["PATH": NSHomeDirectory() + "/.local/bin:/opt/homebrew/bin:/usr/bin:/bin"]) { _, new in new }
+                ["PATH": NSHomeDirectory() + "/.local/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin"]) { _, new in new }
             try? p.run()
             NSWorkspace.shared.open(URL(fileURLWithPath: "/Applications/Herdr.app"))
         case .quit: NSApp.terminate(nil)
+        }
+    }
+
+    func checkUpdate(manual: Bool) {
+        DispatchQueue.global().async {
+            let r = runProgram([warpdrive, "update", "--check", "--json"])
+            let u = r.status == 0 ? parseUpdate(try? JSONSerialization.jsonObject(with: Data(r.out.utf8))) : nil
+            DispatchQueue.main.async {
+                if let u = u { self.updateInfo = u; self.redraw() }
+                if !manual { if u == nil { log("update check failed: \(lastLines(r.err))") }; return }
+                if let u = u { self.show(u.available ? "Update available" : "WarpDrive is up to date",
+                                         u.available ? "v\(u.latest) is out; you have v\(u.current)." : "You have v\(u.current).") }
+                else { self.show("Could not check for updates", lastLines(r.out + "\n" + r.err, 8)) }
+            }
+        }
+    }
+
+    func update() {
+        guard busy == nil else { return }
+        log("run: \(warpdrive) update --yes\(dryRun ? " (dry run)" : "")")
+        if dryRun { return }
+        busy = "update"; redraw()
+        DispatchQueue.global().async {
+            let r = runProgram([warpdrive, "update", "--yes"])
+            DispatchQueue.main.async {
+                // Exit 0 also means "nothing to install" (a stale menu item): restart only after a real update.
+                if r.status == 0 && r.out.contains("updated warpdrive") {
+                    // This process still runs the old binary. launchd (KeepAlive SuccessfulExit=false) and brew
+                    // services (keep_alive) restart a job that exits non-zero, and a clean exit 0 would not
+                    // restart it. 75 (EX_TEMPFAIL) is that non-zero exit, and not a code the app uses otherwise.
+                    log("updated: restarting")
+                    exit(75)
+                }
+                busy = nil
+                if r.status == 0 { self.updateInfo = nil }
+                self.show(r.status == 0 ? "Nothing to update" : "Could not update", lastLines(r.out + "\n" + r.err, 8))
+                self.redraw()
+            }
         }
     }
 

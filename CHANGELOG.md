@@ -1,0 +1,21 @@
+# Changelog
+
+All notable changes to warpdrive are in this file. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the version numbers follow [Semantic Versioning](https://semver.org/).
+
+## [Unreleased]
+
+## [0.1.0] - 2026-11-30
+
+First release.
+
+### Added
+
+- `warpdrive go` hands running Claude Code and Codex sessions to a remote machine, with git state, ignored files that cannot be rebuilt, and the session file.
+- `warpdrive back` brings sessions home. It never overwrites a local file that changed meanwhile: the remote work lands on a `warpdrive/<id>` branch or beside the file.
+- `init`, `doctor`, `setup-remote` and `sync-config` set up and check both machines.
+- `status`, `list --json` and `history --json` show where sessions are and what moved.
+- `lid`, `pause` and `resume` apply the lid rules, and `hold` keeps the local pane attached while the remote owns a session.
+- The WarpDrive menu bar app watches the lid and shows the menu. `install.sh` builds and installs it, and loads its launchd agent.
+- `warpdrive update` installs the latest release after checking its SHA-256 sum, and `go` and `back` bring the remote up to the same version.
+- The menu bar app checks for updates when it starts and once a day, and offers "Update to vX.Y.Z".
+- Install with Homebrew (`brew install beastawakens/tap/warpdrive`) or with the curl installer.

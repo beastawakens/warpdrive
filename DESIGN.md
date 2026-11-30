@@ -132,6 +132,7 @@ warpdrive history [--json] [--limit N]               recent session events, newe
 warpdrive pause | resume                             turn the lid trigger off or on
 warpdrive hold ID                                    runs in a local pane while the remote owns ID
 warpdrive lid closed|open [--external-display]       called by the WarpDrive app; applies config rules
+warpdrive update [--check] [--json] [--yes]          update to the latest release (below)
 warpdrive remote <subcommand> ...                    runs ON the remote (same script installed there)
 ```
 
@@ -168,6 +169,13 @@ For the selected terminals (`--all`: every live LOCAL terminal, address without 
 whose `status.app` is in `agents`, excluding terminals named `wd-*` and sessions already
 owned remotely; `--space NAME`: the same, limited to terminals whose herdr space, the part of
 `hc ls` "where" before " / ", is NAME):
+
+After step 1 and before interrupting anyone, go asks the remote for its home and warpdrive
+version (`warpdrive remote info`). If ssh cannot connect (exit 255, or no answer in time),
+nothing is handed over. If its version differs from the local one, or its warpdrive is there
+but fails (a cut-off copy, say), go first installs this script there (as setup-remote step 1)
+and asks again, so an update on the Mac reaches the remote before any remote subcommand runs. back
+makes the same check before its step 1; if that fails, each session fails at its own step.
 
 1. Resolve the session.
    - claude-code: pid = `.foreground.pid` (else the terminal pid, else walk children);
@@ -372,11 +380,12 @@ the lid trigger (manual handovers stay remote until brought back by hand).
 
 A menu bar app, `app/WarpDrive.swift` (single file, AppKit, no Xcode project). `app/build.sh`
 compiles it with `swiftc -O` into `build/WarpDrive.app` (`LSUIElement` true, so no Dock icon;
-bundle id `dev.warpdrive.app`). `install.sh` copies it to `~/Applications/WarpDrive.app` and
-loads `~/Library/LaunchAgents/dev.warpdrive.app.plist` (RunAtLoad, KeepAlive only after a crash, PATH including
+bundle id `dev.warpdrive.app`). `install.sh` builds it before it touches anything, so a failed build
+changes nothing, then swaps it into `~/Applications/WarpDrive.app` with two renames (no moment without
+an app there), installs the CLI, and loads `~/Library/LaunchAgents/dev.warpdrive.app.plist` (RunAtLoad, KeepAlive only after a crash, PATH including
 ~/.local/bin and /opt/homebrew/bin, log ~/Library/Logs/warpdrive.log). It replaces lidwatch;
 install.sh removes the old `dev.warpdrive.lidwatch` agent and binary. The app holds no state:
-it runs the `warpdrive` CLI and shows what the CLI says. "Quit WarpDrive" stops the app, and so
+it runs the `warpdrive` CLI and shows what the CLI says. `app/build.sh` reads the bundle version (`CFBundleShortVersionString`, `CFBundleVersion`) from `VERSION` in the `warpdrive` script. "Quit WarpDrive" stops the app, and so
 lid watching, until the next login (launchd restarts it only after a crash). Quit is disabled
 while an action runs, because the app would lose track of it.
 
@@ -424,6 +433,8 @@ Lid trigger   checkmark; click to pause or resume
 Sync config to <remote> | Run doctor (output in an alert) | Open log | Quit WarpDrive
 ```
 
+"Open log" opens the file the app's stdout goes to (install.sh: `~/Library/Logs/warpdrive.log`; brew services: Homebrew's `var/log/warpdrive.log`), or `~/Library/Logs/warpdrive.log` when stdout is not a file.
+
 Actions run asynchronously, one at a time; while one runs the menu header says so and every
 action that would start another is disabled. A non-zero exit shows the last 8 lines of output
 in an alert, stdout then stderr: warpdrive gives most failure reasons on stdout. "Show in herdr" opens Herdr.app; it does not pick the terminal (`hc` has no focus command).
@@ -441,16 +452,26 @@ which the app groups by `space`. From `warpdrive history --json --limit 15`: `at
 `go --space=NAME` (one argument, so a name that starts with `-` works; not offered for terminals with no space), `sync-config`, `doctor`, `pause`
 and `resume`.
 
+### Updates
+
+The app runs `warpdrive update --check --json` 60 seconds after launch and every 24 hours, and from "Check for updates" (which also shows an alert with the result). The output is `{"current", "latest", "update_available", "how"}`, with `how` one of `self`, `brew` or `git`. When an update is available the menu starts with "Update available: vX.Y.Z". If `how` is `self`, an "Update to vX.Y.Z" item runs `warpdrive update --yes`; if it is `brew` or `git`, the item ("Update with Homebrew", "Update with git") shows an alert with the command to run (`brew upgrade warpdrive`, `git pull`) and runs nothing. A failed automatic check goes to the log only.
+
+After `update --yes` succeeds and its output says `updated warpdrive`, the app exits with status 75. An
+exit 0 without that line means nothing was installed (a stale menu item): the app shows "Nothing to
+update", clears the update item and keeps running. The running process is still the old binary. launchd (`KeepAlive` with `SuccessfulExit` false) and `brew services` (`keep_alive`) restart a job that exits non-zero, so the new binary starts. A clean exit 0 would not restart it. If the update fails, the app shows the last lines of output and carries on.
+
 ### Testing
 
 `WarpDrive --dump-menu [--json-file PATH] [--now TIME]` prints the menu as indented text and exits. With
-`--json-file` it reads `{"list": ..., "history": ...}` (see `app/fixtures/`); without, it runs
+`--json-file` it reads `{"list": ..., "history": ..., "update": ...}` (`update` is optional, shaped like `update --check --json`) (see `app/fixtures/`); without, it runs
 `warpdrive`. `--now` fixes the clock (for example `2026-11-30T13:30:00+0000`) so the time away is the same on every run. In the dump, `>` marks a submenu, `[x]` a checkmark, `---` a separator, `#` a
 non-clickable line, and `->` the command a click runs. Clicking in the real menu bar is not tested.
 
 ## setup-remote (idempotent)
 
-1. Install this script on the remote as ~/.local/bin/warpdrive (scp + chmod).
+1. Install this script on the remote as ~/.local/bin/warpdrive: scp to ~/.local/bin/.warpdrive.new,
+   then chmod and `mv -f` over the old one. scp writes in place, so copying straight over it would
+   leave a broken script if the copy were cut off.
 2. If path_map is the identity for the home: check the mapped home exists and is writable (if
    not, print the one sudo command the user must run); create mapped src dirs; create
    symlinks home_links -> remote home equivalents (never replace a real directory).
@@ -492,6 +513,34 @@ logs, *.sqlite).
 Then `doctor` lists programs referenced by hooks, statusLine and mcpServers commands that the
 remote lacks.
 
+## update
+
+`warpdrive update [--check] [--json] [--yes]` updates warpdrive from its GitHub releases.
+
+1. Read `https://api.github.com/repos/beastawakens/warpdrive/releases/latest` (10 s timeout,
+   no token). Drafts, pre-releases and tags that are not strict `vX.Y.Z` count as no release.
+   `WARPDRIVE_RELEASES_URL` replaces that URL; it is for tests only.
+2. Work out how this copy was installed, from the real path of the script: `brew` (under a
+   Homebrew Cellar or prefix), `git` (its folder holds `.git`) or `self` (install.sh or the
+   curl installer).
+3. `--check` stops here and reports `{current, latest, update_available, how}` (JSON with
+   `--json`). `update_available` is true only when latest is strictly newer by semver, so
+   update never downgrades. A local `VERSION` that is not strict X.Y.Z (a hand-made build)
+   counts as older than any release.
+4. With an update available: `brew` says to run `brew upgrade warpdrive` and `git` says to
+   `git pull`; both exit 1 and change nothing. `self` asks first unless `--yes` is given (with no
+   terminal to ask, it exits 1 and says to add `--yes`).
+5. Under the command lock, so never mid-handover: download the release's
+   `warpdrive-X.Y.Z.tar.gz` and `SHA256SUMS` assets and refuse unless the tarball's sha256
+   matches its entry. Extract to a temp dir, refusing any entry that is not a plain file or
+   folder under `warpdrive-X.Y.Z/`. Run the new script's `--version` with this Python and refuse
+   unless it prints X.Y.Z: a script that cannot start here would break every command, update
+   included. Run its `install.sh` with `WARPDRIVE_NO_RELOAD=1`, which installs files and the
+   app bundle and makes no launchctl call, because the app may be the one running the update.
+6. Install the new script on the remote (as setup-remote step 1). If that fails, say so and
+   carry on: go and back push it before they use the remote.
+7. Print `updated warpdrive X to Y`.
+
 ## doctor
 
 Checks and prints a fix for each failure: config valid; hc present, machine connected; ssh
@@ -517,4 +566,19 @@ runs remote subcommands as local subprocesses and pushes to local paths, with a 
 path_map. Cover slug, path mapping, session-file path extraction, snapshot and checkout
 (modified, staged, untracked, deleted, renamed, binary, executable bit, ignored untouched,
 unborn HEAD, detached HEAD, linked worktree), back fast-forward and back conflict branch,
-plain-dir return with conflicts, state locking. `make test` runs them.
+plain-dir return with conflicts, state locking. `tests/test_install.py` runs the real `install.sh`
+against a temp HOME with a fake `launchctl` and a fake app build. `make test` runs them all.
+
+## Releases
+
+The version is `VERSION` in the `warpdrive` script, and `app/build.sh` reads it. Semver: major for incompatible changes to config, state files or the command line; minor for features; patch for fixes. Tags are `vX.Y.Z`. [RELEASING.md](RELEASING.md) has the steps.
+
+Each release has `warpdrive-X.Y.Z.tar.gz` (one top folder, `warpdrive-X.Y.Z/`, holding `warpdrive`, `app/`, `launchd/`, `install.sh`, `LICENSE.md`, `README.md` and `CHANGELOG.md`) and `SHA256SUMS`. `scripts/build-tarball.sh` makes both.
+
+Three ways in, one way out of date:
+
+- Homebrew: `packaging/homebrew/warpdrive.rb` is the formula for `beastawakens/homebrew-tap`. It builds the app from the tarball, installs it in the keg and defines the `brew services` job. Its service sets `PATH` to Homebrew's bin folder first, because the app runs `warpdrive` through `PATH` and launchd gives agents only the system folders. `scripts/bump-tap.sh X.Y.Z` downloads the release's tarball and `SHA256SUMS`, refuses a mismatch, and copies the formula to the tap with the release's `url` and `sha256`.
+- `scripts/get.sh`, served as `https://beastawakens.github.io/warpdrive/install.sh`: finds the latest release from the `/releases/latest` redirect (no API token), downloads the tarball and `SHA256SUMS`, refuses on a hash mismatch, unpacks to `~/.local/share/warpdrive/X.Y.Z` and runs `install.sh`. `WARPDRIVE_VERSION` pins a version. `WARPDRIVE_RELEASES_URL` replaces the releases URL, for tests only.
+- From source: `./install.sh`.
+
+Workflows in `.github/workflows/`: `ci.yml` runs the tests on macOS and on Ubuntu with Python 3.9 and 3.12, and on macOS builds the app and dumps the menu for each fixture. `release.yml` runs only on a strict `vX.Y.Z` tag (a pre-release tag such as `v0.2.0-rc.1` would become the latest release, which nothing can install): tests on Python 3.9 and 3.12, check that the tag, `VERSION` and a `CHANGELOG.md` section agree, build, create the GitHub release, and update the tap when the `TAP_TOKEN` secret exists. `pages.yml` deploys `site/` plus `scripts/get.sh` as `install.sh` to GitHub Pages. Actions are pinned to commit SHAs, and Dependabot keeps them current.

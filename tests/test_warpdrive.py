@@ -1,6 +1,9 @@
 """Tests for ./warpdrive. No network: the remote is a temp dir ("local remote" mode)."""
 import argparse
 import fcntl
+import functools
+import hashlib
+import http.server
 import importlib.machinery
 import io
 import importlib.util
@@ -10,6 +13,7 @@ import shutil
 import stat
 import subprocess
 import sys
+import tarfile
 import tempfile
 import threading
 import time
@@ -1256,6 +1260,17 @@ class EndToEndTests(Base):
         self.assertEqual(wd.load_session(self.SID2)['owner'], 'local')
         self.assertIsNone(agent2.poll())
 
+    def test_go_and_back_update_the_remote_first(self):
+        proj = self.make_repo('proj')
+        self.claude_session(proj, working=False)
+        rbin = os.path.join(self.rhome, '.local/bin/warpdrive')
+        with mock.patch.object(wd, 'VERSION', '9.9.9'):  # the remote still reports the real one
+            self.assertEqual(wd.go(self.cfg, ['t1'], hc=self.hc), 0)
+            self.assertTrue(os.path.exists(rbin))
+            os.remove(rbin)
+            self.assertEqual(wd.back(self.cfg, [SID], hc=self.hc), 0)
+            self.assertTrue(os.path.exists(rbin))
+
     def test_finish_local_types_only_into_a_shell(self):
         agent = self.agent_process()
         wrapper = self.agent_process()  # op run -- claude: the wrapper keeps the foreground
@@ -1267,7 +1282,7 @@ class EndToEndTests(Base):
     def test_offline_go_interrupts_nobody(self):
         proj = self.make_repo('proj')
         agent, _ = self.claude_session(proj, working=True)
-        with mock.patch.object(wd.Remote, 'home', side_effect=wd.WdError('ssh: connect timed out')):
+        with mock.patch.object(wd.Remote, 'info', side_effect=wd.WdError('ssh: connect timed out')):
             self.assertEqual(wd.go(self.cfg, ['t1'], hc=self.hc), 1)
         self.assertFalse([c for c in self.hc.calls if c[0] in ('interrupt', 'run')])
         self.assertIsNone(agent.poll())
@@ -1690,6 +1705,202 @@ class TrustTests(Base):
         self.assertEqual(read(os.path.join(dst, 'f.txt')), b'hello\n')
         self.assertEqual(read(os.path.join(back, 'f.txt')), b'hello\n')
         self.assertFalse(os.path.exists(os.path.join(self.tmp, 'pwned')))
+
+
+# ---------------------------------------------------------------- update
+
+
+class QuietHandler(http.server.SimpleHTTPRequestHandler):
+    def log_message(self, *args):
+        pass
+
+
+class UpdateTests(Base):
+    """A fake GitHub on localhost: latest.json plays /releases/latest, beside the tarball and SHA256SUMS."""
+
+    def setUp(self):
+        super().setUp()
+        self.site = os.path.join(self.tmp, 'site')
+        os.makedirs(self.site)
+        srv = http.server.ThreadingHTTPServer(('127.0.0.1', 0), functools.partial(QuietHandler, directory=self.site))
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        self.addCleanup(srv.server_close)
+        self.addCleanup(srv.shutdown)
+        self.base = f'http://127.0.0.1:{srv.server_address[1]}'
+        # This copy looks like an install.sh install, not the git checkout the tests run from.
+        self.installed = os.path.join(self.lhome, '.local/bin/warpdrive')
+        write(self.installed, read(SCRIPT), 0o755)
+        for p in (mock.patch.dict(os.environ, {'WARPDRIVE_RELEASES_URL': self.base + '/latest.json'}),
+                  mock.patch.object(wd, 'SCRIPT', self.installed)):
+            p.start()
+            self.addCleanup(p.stop)
+        self.newer = f'{wd.semver(wd.VERSION)[0] + 1}.0.0'
+        self.ran = os.path.join(self.lhome, 'install-ran')
+        self.rbin = os.path.join(self.rhome, '.local/bin/warpdrive')
+
+    def release(self, version, bad_sum=False, broken=False, **fields):
+        top = f'warpdrive-{version}'
+        src = os.path.join(self.tmp, 'build', top)
+        write(os.path.join(src, 'warpdrive'), self.script(version) + ('(' if broken else ''), 0o755)
+        write(os.path.join(src, 'install.sh'), '#!/bin/sh\necho "$WARPDRIVE_NO_RELOAD" > "$HOME/install-ran"\n', 0o755)
+        name = top + '.tar.gz'
+        with tarfile.open(os.path.join(self.site, name), 'w:gz') as tf:
+            tf.add(src, top)
+        digest = '0' * 64 if bad_sum else hashlib.sha256(read(os.path.join(self.site, name))).hexdigest()
+        write(os.path.join(self.site, 'SHA256SUMS'), f'{digest}  {name}\n')
+        assets = [{'name': n, 'browser_download_url': f'{self.base}/{n}'} for n in (name, 'SHA256SUMS')]
+        write(os.path.join(self.site, 'latest.json'), json.dumps(dict(
+            {'tag_name': 'v' + version, 'draft': False, 'prerelease': False, 'assets': assets}, **fields)))
+
+    @staticmethod
+    def script(version):
+        return f'#!/usr/bin/env python3\nprint("{version}")\n'
+
+    def check(self):
+        sys.stdout.truncate(0)
+        sys.stdout.seek(0)
+        self.assertEqual(wd.main(['update', '--check', '--json']), 0)
+        return json.loads(sys.stdout.getvalue())
+
+    def test_semver(self):
+        self.assertEqual(wd.semver('v1.2.3'), (1, 2, 3))
+        self.assertEqual(wd.semver('0.10.0'), (0, 10, 0))
+        self.assertGreater(wd.semver('0.10.0'), wd.semver('0.9.9'))
+        for bad in ('1.2', '01.2.3', '1.2.3-rc.1', '1.2.3\n', 'v', None):
+            self.assertIsNone(wd.semver(bad), bad)
+
+    def test_install_kind(self):
+        cellar = os.path.join(self.tmp, 'brew/Cellar/warpdrive/0.1.0/bin/warpdrive')
+        write(cellar, '')
+        link = os.path.join(self.tmp, 'brew/bin/warpdrive')
+        os.makedirs(os.path.dirname(link))
+        os.symlink(cellar, link)
+        checkout = os.path.join(self.tmp, 'checkout')
+        os.makedirs(os.path.join(checkout, '.git'))
+        self.assertEqual(wd.install_kind(link), 'brew')
+        self.assertEqual(wd.install_kind(os.path.join(checkout, 'warpdrive')), 'git')
+        self.assertEqual(wd.install_kind(), 'self')
+
+    def test_check(self):
+        self.release(self.newer)
+        self.assertEqual(self.check(), {'current': wd.VERSION, 'latest': self.newer, 'update_available': True,
+                                        'how': 'self'})
+        self.assertFalse(os.path.exists(self.ran))
+
+    def test_drafts_and_prereleases_do_not_count(self):
+        for field in ('draft', 'prerelease'):
+            self.release(self.newer, **{field: True})
+            self.assertEqual((self.check()['latest'], self.check()['update_available']), (None, False))
+
+    def test_update(self):
+        self.release(self.newer)
+        self.assertEqual(wd.main(['update', '--yes']), 0)
+        self.assertEqual(read(self.ran), b'1\n')  # WARPDRIVE_NO_RELOAD=1: launchd left alone
+        self.assertEqual(read(self.rbin), self.script(self.newer).encode())
+        self.assertIn(f'updated warpdrive {wd.VERSION} to {self.newer}', sys.stdout.getvalue())
+
+    def test_a_bad_checksum_installs_nothing(self):
+        self.release(self.newer, bad_sum=True)
+        with mock.patch('sys.stderr', new_callable=io.StringIO) as err:
+            self.assertEqual(wd.main(['update', '--yes']), 1)
+        self.assertIn('does not match its SHA256SUMS', err.getvalue())
+        self.assertFalse(os.path.exists(self.ran))
+        self.assertFalse(os.path.exists(self.rbin))
+
+    def test_a_script_that_does_not_run_here_installs_nothing(self):
+        self.release(self.newer, broken=True)
+        with mock.patch('sys.stderr', new_callable=io.StringIO) as err:
+            self.assertEqual(wd.main(['update', '--yes']), 1)
+        self.assertIn('does not run on this Python', err.getvalue())
+        self.assertFalse(os.path.exists(self.ran))
+        self.assertFalse(os.path.exists(self.rbin))
+
+    def test_a_version_that_is_not_semver_takes_any_release(self):
+        self.release('0.0.1')
+        with mock.patch.object(wd, 'VERSION', '0.2.0-rc.1'):
+            self.assertTrue(self.check()['update_available'])
+
+    def test_up_to_date_without_a_usable_release(self):
+        self.release(self.newer, prerelease=True)
+        self.assertEqual(wd.main(['update', '--yes']), 0)
+        self.assertIn(f'warpdrive {wd.VERSION} is up to date\n', sys.stdout.getvalue())
+
+    def test_never_downgrades(self):
+        self.release('0.0.1')
+        self.assertEqual(wd.main(['update', '--yes']), 0)
+        self.assertFalse(os.path.exists(self.ran))
+        self.assertFalse(self.check()['update_available'])
+
+    def test_homebrew_and_git_copies_never_update_themselves(self):
+        self.release(self.newer)
+        for path, how in (('brew/Cellar/warpdrive/0.1.0/bin/warpdrive', 'brew upgrade warpdrive'),
+                          ('checkout/warpdrive', 'pull')):
+            path = os.path.join(self.tmp, path)
+            write(path, read(SCRIPT))
+            os.makedirs(os.path.join(self.tmp, 'checkout/.git'), exist_ok=True)
+            with mock.patch.object(wd, 'SCRIPT', path):
+                self.assertEqual(wd.main(['update', '--yes']), 1)
+            self.assertIn(how, sys.stdout.getvalue())
+        self.assertFalse(os.path.exists(self.ran))
+
+    def test_asks_first(self):
+        self.release(self.newer)
+        with mock.patch('sys.stdin', io.StringIO()), mock.patch('sys.stderr', new_callable=io.StringIO) as err:
+            self.assertEqual(wd.main(['update']), 1)
+        self.assertIn('--yes', err.getvalue())
+        self.assertFalse(os.path.exists(self.ran))
+
+    def test_unpack_refuses_links_and_escapes(self):
+        for name, kind in (('warpdrive-1.0.0/x', tarfile.SYMTYPE), ('warpdrive-1.0.0/../x', tarfile.REGTYPE),
+                           ('other/x', tarfile.REGTYPE)):
+            buf = io.BytesIO()
+            with tarfile.open(fileobj=buf, mode='w:gz') as tf:
+                ti = tarfile.TarInfo(name)
+                ti.type, ti.linkname = kind, '/etc/passwd'
+                tf.addfile(ti, io.BytesIO(b''))
+            with self.assertRaises(wd.WdError):
+                wd.unpack(buf.getvalue(), '1.0.0', os.path.join(self.tmp, 'out'))
+        self.assertFalse(os.path.exists(os.path.join(self.tmp, 'x')))
+
+    def ssh_remote(self, scp_bytes=None, ssh_exit=None):
+        """A Remote over a fake ssh and scp that act on self.rhome; scp_bytes cuts the copy off there."""
+        bin_dir = os.path.join(self.tmp, 'bin')
+        run = f'exit {ssh_exit}' if ssh_exit else f'HOME={self.rhome} exec sh -c "$*"'
+        write(os.path.join(bin_dir, 'ssh'), f'#!/bin/sh\nwhile [ "$1" = -o ]; do shift 2; done\nshift\n{run}\n', 0o755)
+        copy = f'head -c {scp_bytes}' if scp_bytes else 'cat'
+        write(os.path.join(bin_dir, 'scp'), '#!/bin/sh\nwhile [ "$1" = -q ] || [ "$1" = -o ]; do [ "$1" = -o ] && shift; shift; done\n'
+              f'{copy} "$1" > "{self.rhome}/${{2#*:}}"\n' + ('exit 1\n' if scp_bytes else ''), 0o755)
+        p = mock.patch.dict(os.environ, {'PATH': bin_dir + ':' + os.environ['PATH']})
+        p.start()
+        self.addCleanup(p.stop)
+        cfg = json.loads(json.dumps(self.cfg))
+        cfg['remote'].update(ssh='fakehost')
+        return wd.Remote(cfg)
+
+    def test_a_cut_off_push_leaves_the_old_remote_copy(self):
+        old = read(SCRIPT).replace(f"VERSION = '{wd.VERSION}'".encode(), b"VERSION = '0.0.9'")
+        write(self.rbin, old, 0o755)
+        with self.assertRaises(wd.WdError):
+            wd.remote_current(self.ssh_remote(scp_bytes=3000))
+        self.assertEqual(read(self.rbin), old)
+
+    def test_remote_current_replaces_a_broken_copy(self):
+        write(self.rbin, read(SCRIPT)[:3000], 0o755)
+        wd.remote_current(self.ssh_remote())
+        self.assertEqual(read(self.rbin), read(SCRIPT))
+        self.assertFalse(os.path.exists(os.path.join(self.rhome, '.local/bin/.warpdrive.new')))
+
+    def test_remote_current_does_not_push_to_an_unreachable_remote(self):
+        with self.assertRaises(wd.WdError):
+            wd.remote_current(self.ssh_remote(ssh_exit=255))
+        self.assertFalse(os.path.exists(self.rbin))
+
+    def test_remote_current(self):
+        wd.remote_current(self.remote)
+        self.assertFalse(os.path.exists(self.rbin))  # same version: nothing pushed
+        with mock.patch.object(wd, 'VERSION', '9.9.9'):
+            wd.remote_current(wd.Remote(self.cfg))
+        self.assertTrue(os.path.exists(self.rbin))
 
 
 if __name__ == '__main__':

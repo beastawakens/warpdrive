@@ -44,16 +44,36 @@ On the remote:
 
 ## Set up
 
-Install on the Mac:
+### Install
+
+Install on the Mac with one of these. All three need the Xcode command line tools, because the menu bar app builds on your Mac.
 
 ```sh
-./install.sh
+brew install beastawakens/tap/warpdrive
+brew services start warpdrive
+```
+
+```sh
+curl -fsSL https://beastawakens.github.io/warpdrive/install.sh | sh
+```
+
+```sh
+git clone https://github.com/beastawakens/warpdrive && cd warpdrive && ./install.sh
+```
+
+With Homebrew, `brew services start warpdrive` runs the app and starts it at login. Do not also run the launchd agent that `install.sh` loads: if you installed that way before, run `./install.sh --uninstall` first.
+
+The curl script downloads the latest release, checks its SHA-256 sum, unpacks it to `~/.local/share/warpdrive/X.Y.Z` and runs its `install.sh`. Set `WARPDRIVE_VERSION=X.Y.Z` to pick a version.
+
+Then set up warpdrive:
+
+```sh
 warpdrive init --remote spark --hc-machine spark
 ```
 
-`install.sh` builds the WarpDrive menu bar app (it needs the Xcode command line tools), copies it to `~/Applications` and `warpdrive` to `~/.local/bin`, and loads the launchd agent that starts the app at login. If the old `lidwatch` agent is there, it removes it. `./install.sh --uninstall` removes everything and keeps your config and state.
+`install.sh` builds the WarpDrive menu bar app first (it needs the Xcode command line tools), so a failed build changes nothing. It then copies it to `~/Applications` and `warpdrive` to `~/.local/bin`, and loads the launchd agent that starts the app at login. If the old `lidwatch` agent is there, it removes it. `./install.sh --uninstall` removes everything and keeps your config and state.
 
-The app watches the lid and puts a menu in the menu bar. It shows how many sessions are away and lets you bring them back, move local terminals or whole herdr spaces to the remote, pause the lid trigger, sync config, run doctor and open the log. "Quit WarpDrive" stops the app, and so the lid trigger, until you next log in. The menu needs `warpdrive list --json`, `history --json`, `pause` and `resume`; see [DESIGN.md](DESIGN.md).
+The app watches the lid and puts a menu in the menu bar. It shows how many sessions are away and lets you bring them back, move local terminals or whole herdr spaces to the remote, pause the lid trigger, sync config, run doctor and open the log. It checks for updates 60 seconds after it starts and once a day, and shows "Update available" in the menu; "Check for updates" checks at once. "Quit WarpDrive" stops the app, and so the lid trigger, until you next log in. The menu needs `warpdrive list --json`, `history --json`, `pause` and `resume`; see [DESIGN.md](DESIGN.md).
 
 `init` writes `~/.config/warpdrive/config.json` and runs `doctor`. See [config.example.json](config.example.json) for every setting. Edit `path_map` for your remote (below), then run:
 
@@ -64,6 +84,19 @@ warpdrive doctor
 ```
 
 Run `setup-remote` and `sync-config` again whenever you change your agent settings. Both are safe to repeat.
+
+### Update
+
+The menu bar app checks for a new release 60 seconds after it starts and once a day. When there is one, the menu shows "Update available: vX.Y.Z" and an "Update to vX.Y.Z" item. "Check for updates" checks at once. From the command line:
+
+```sh
+warpdrive update --check   # report only
+warpdrive update           # download, check and install
+```
+
+`warpdrive update` downloads the latest release from GitHub and checks it against the release's `SHA256SUMS` file. It refuses a download that does not match, a new script that does not run on your Python, and any older version. It installs the files and the app without reloading launchd, and the app then restarts into the new version. It also copies the new version to the remote. If that fails, `go` and `back` copy it before they next use the remote, because they check that the remote runs the same version as the Mac.
+
+A Homebrew install updates with `brew upgrade warpdrive`, and a git checkout with `git pull`. `warpdrive update` tells you which to use. [RELEASING.md](RELEASING.md) explains how to cut a release.
 
 ### A DGX Spark or other Linux machine where you have sudo
 
@@ -103,6 +136,7 @@ List each Claude account in `accounts`. If you keep a setup token in the Keychai
 | `warpdrive sync-config [--account NAME]` | Copies agent settings, hooks, skills, commands, memory and one-off consents to the remote, and has the remote install the same plugins from their marketplaces |
 | `warpdrive go [--all \| --space NAME \| TERMINAL...]` | Hands sessions over to the remote. `--space` takes every agent terminal in that Herdr space |
 | `warpdrive back [--all \| ID...]` | Brings sessions back |
+| `warpdrive update [--check] [--json] [--yes]` | Checks for a newer release and installs it. `--check` only reports |
 | `warpdrive status [--json]` | Shows which machine owns each session |
 | `warpdrive list --json` | Prints the sessions on the remote and the agent terminals that could go, as JSON |
 | `warpdrive history --json [--limit N]` | Prints recent handovers and returns as JSON, newest first (50 unless you give `--limit`) |
