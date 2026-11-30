@@ -1,0 +1,133 @@
+# warpdrive
+
+Close the lid on your Mac and your running coding agents (Claude Code and Codex) carry on on another machine you own. Open the lid and they come back, with their conversation, files and git state as the remote left them.
+
+The other machine can be a DGX Spark, a Mac mini or a VPS. warpdrive uses [Herdr](https://herdr.dev) (herdr-core, `hc`) to run and show terminals on both machines, and ssh, git and rsync to move work between them.
+
+[DESIGN.md](DESIGN.md) is the spec. This file explains how to set it up and use it.
+
+## Who it is for
+
+You need warpdrive if you:
+
+- run long Claude Code or Codex sessions in Herdr terminals on a Mac laptop
+- have another machine that is always on and that you can reach by ssh
+- want those sessions to keep working when the laptop sleeps
+
+## How it works
+
+`warpdrive go` hands sessions over:
+
+1. It finds the session running in each terminal and stops any turn in progress.
+2. For every git repo the session uses, it takes a snapshot of HEAD, branch, staged changes and the working tree without touching your copy. It pushes only the git objects the remote lacks. The remote clones from origin the first time, then checks out the exact same state.
+3. It copies ignored files the remote cannot rebuild, such as `.env` and local config. It does not copy `node_modules`, virtual environments, build output or caches: the remote installs dependencies itself in its own terminal.
+4. It copies the session file, trusts the folder on the remote and starts the agent there with `--resume`.
+5. Only when the remote agent is running does it stop the local one. Your pane then shows the remote agent, so you can keep driving it from the Mac.
+
+`warpdrive back` brings sessions home. If nobody touched the Mac copy, warpdrive moves it forward to match the remote exactly. If the Mac copy changed meanwhile, warpdrive leaves your files alone and puts the remote's work on a branch called `warpdrive/<id>`.
+
+warpdrive never deletes or overwrites a local file that changed while the session was away. When both sides changed an ignored file or a file in a non-git folder, the remote copy lands beside yours as `<name>.warpdrive-<id>`.
+
+## What you need
+
+On the Mac:
+
+- Python 3.9 or later, git and rsync (the ones macOS ships are fine)
+- herdr-core, with the remote added: `hc machine add spark`
+- ssh access to the remote with a key, so `ssh spark true` works without a prompt
+
+On the remote:
+
+- Linux or macOS with Python 3.9 or later, git and rsync
+- Claude Code and Codex installed and logged in for each account you use
+- `gh auth login` if your repos are private, so the remote can clone them
+
+## Set up
+
+Install on the Mac:
+
+```sh
+./install.sh
+warpdrive init --remote spark --hc-machine spark
+```
+
+`install.sh` builds `lidwatch` (it needs the Xcode command line tools), copies `warpdrive` and `lidwatch` to `~/.local/bin` and loads the launchd agent that watches the lid. `./install.sh --uninstall` removes them and keeps your config and state.
+
+`init` writes `~/.config/warpdrive/config.json` and runs `doctor`. See [config.example.json](config.example.json) for every setting. Edit `path_map` for your remote (below), then run:
+
+```sh
+warpdrive setup-remote
+warpdrive sync-config
+warpdrive doctor
+```
+
+Run `setup-remote` and `sync-config` again whenever you change your agent settings. Both are safe to repeat.
+
+### A DGX Spark or other Linux machine where you have sudo
+
+Keep paths the same on both machines. This is the simplest option: session folders, hooks and plugin paths keep working without any rewriting.
+
+```json
+"path_map": [["/Users/ed", "/Users/ed"]]
+```
+
+`setup-remote` prints the one command to run on the remote to create `/Users/ed`, for example `sudo mkdir -p /Users/ed && sudo chown $(id -un) /Users/ed`. Run it, then run `setup-remote` again. It links `/Users/ed/.claude`, `.claude-personal` and `.codex` to the remote home. Working trees go in `/Users/ed/src` on the remote, separate from your own checkouts there.
+
+### A Mac mini with the same user name
+
+Use the same identity map. The home folder already exists, so there is nothing to create.
+
+### A VPS without sudo
+
+Map your home to a folder you own on the remote:
+
+```json
+"path_map": [["/Users/ed", "/home/me/warpdrive"]]
+```
+
+warpdrive rewrites paths in Codex sessions and in the config it copies. Claude session files need no rewriting.
+
+### Accounts and secrets
+
+List each Claude account in `accounts`. If you keep a setup token in the Keychain, set `keychain_token` to its service name and `setup-remote` copies it to `~/.config/warpdrive/tokens/<account>` on the remote, readable only by you. `env_vars` lists variables to copy from your login shell into `~/.config/warpdrive/env.sh` on the remote, also readable only by you.
+
+## Commands
+
+| Command | What it does |
+| --- | --- |
+| `warpdrive init [--remote SSH] [--hc-machine NAME]` | Writes a starter config, then runs doctor |
+| `warpdrive doctor` | Checks both machines and prints a fix for each problem |
+| `warpdrive setup-remote` | Installs warpdrive on the remote and sets up folders, shell aliases, env.sh and tokens |
+| `warpdrive sync-config [--account NAME]` | Copies agent settings, hooks, skills, commands, memory and one-off consents to the remote, and has the remote install the same plugins from their marketplaces |
+| `warpdrive go [--all \| TERMINAL...]` | Hands sessions over to the remote |
+| `warpdrive back [--all \| ID...]` | Brings sessions back |
+| `warpdrive status [--json]` | Shows which machine owns each session |
+| `warpdrive hold ID` | Runs in the local pane while the remote owns the session |
+| `warpdrive lid closed\|open [--external-display]` | Applies the lid rules: on close, hand over sessions that are working or waiting for an answer (`lid_states`); on open, bring back the ones the lid sent |
+
+Session IDs can be shortened to their first 8 characters.
+
+In the pane that `hold` runs in, press `Ctrl+\` to detach. warpdrive then asks whether to bring the session back, attach again or leave it on the remote.
+
+Logs go to `~/.local/state/warpdrive/warpdrive.log`. Session state is in `~/.local/state/warpdrive/sessions/`.
+
+## Limits
+
+- Only the agent moves. Dev servers, test runs and watchers stop with the local terminal.
+- A turn in progress is interrupted. warpdrive tells the agent it moved and asks it to carry on.
+- Submodules keep their recorded commit, but warpdrive does not copy their contents. Untracked repos nested inside a repo are not copied at all.
+- warpdrive refuses to hand over a repo during a merge, rebase, cherry-pick or revert, and never checks out over a repo on the remote that it did not create.
+- When the Mac copy cannot be moved forward safely (it changed meanwhile, it is a sparse checkout, or the remote stopped tracking files that exist here), the remote work comes back on a `warpdrive/<id>` branch instead.
+- warpdrive does not delete local files when the remote deleted them, except tracked and untracked files in a repo it moves forward.
+- Keychain items other than the tokens you name, and other macOS-only tools, stay on the Mac.
+- With an external display attached, closing the lid does nothing unless you set `handover_with_external_display` to true.
+- The tests run the remote as a local folder. Real ssh, rsync and Herdr remote terminals have not been tested end to end yet.
+
+## Run the tests
+
+```sh
+make test
+make test PYTHON=/usr/bin/python3
+```
+
+The tests need git 2.28 or later and no network. They run the remote side in a temp folder (`remote.ssh = "local"`) and stand in for Herdr with a fake.

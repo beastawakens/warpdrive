@@ -1,0 +1,50 @@
+{
+  "remote": {
+    "name": "spark",
+    "ssh": "spark",
+    "hc_machine": "spark",
+    "home_links": [
+      ".claude",
+      ".claude-personal",
+      ".codex"
+    ]
+  },
+  "path_map": [
+    [
+      "/Users/ed",
+      "/Users/ed"
+    ]
+  ],
+  "accounts": [
+    {
+      "name": "work",
+      "local_dir": "~/.claude",
+      "local_json": "~/.claude.json",
+      "remote_dir": "~/.claude",
+      "remote_json": "~/.claude.json",
+      "keychain_token": "claude-setup-token-work"
+    },
+    {
+      "name": "personal",
+      "local_dir": "~/.claude-personal",
+      "local_json": "~/.claude-personal/.claude.json",
+      "remote_dir": "~/.claude-personal",
+      "remote_json": "~/.claude-personal/.claude.json",
+      "keychain_token": "claude-setup-token-personal"
+    }
+  ],
+  "agents": [
+    "claude-code",
+    "codex"
+  ],
+  "return_on_open": true,
+  "handover_with_external_display": false,
+  "max_repos_per_session": 8,
+  "max_plain_dir_mb": 200,
+  "max_ignored_file_mb": 10,
+  "install_deps": true,
+  "env_vars": [
+    "SHORTCUT_API_TOKEN"
+  ],
+  "notify": true
+}
