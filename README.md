@@ -134,4 +134,4 @@ The tests need git 2.28 or later and no network. They run the remote side in a t
 
 ## Licence
 
-warpdrive is source-available under the [PolyForm Noncommercial License 1.0.0](LICENSE.md). You can use, change and share it for any noncommercial purpose, including personal use and use by charities, schools and public bodies. You cannot sell it or use it to make money. For any other use, ask the author.
+warpdrive is source-available under the [PolyForm Shield License 1.0.0](LICENSE.md). You can use, change and share it for any purpose, including at work. You cannot sell it, or offer a product or service that competes with it. For anything else, ask the author.
