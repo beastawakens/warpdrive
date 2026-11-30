@@ -2,7 +2,9 @@
 # Installs warpdrive to ~/.local/bin and the WarpDrive menu bar app to ~/Applications, and loads its launchd agent.
 # --uninstall reverses it. It also removes the old lidwatch agent and binary.
 # WARPDRIVE_NO_RELOAD=1 (set by warpdrive update) installs the files only and leaves launchd alone:
-# the app that started the update may be running us, and it restarts itself into the new binary.
+# the app that started the update may be running us. The app restarts itself after its own update;
+# warpdrive update restarts it after one run from a terminal.
+# --no-build installs an app that app/build.sh already built (warpdrive update builds before it takes its lock).
 set -e
 here="$(cd "$(dirname "$0")" && pwd)"
 bin="$HOME/.local/bin"
@@ -28,7 +30,9 @@ if [ "${1:-}" = "--uninstall" ]; then
 fi
 
 # Build first, so a failed build changes nothing: not the CLI, not the running app.
-if ! "$here/app/build.sh"; then
+if [ "${1:-}" = "--no-build" ]; then
+  [ -d "$here/build/WarpDrive.app" ] || { echo "--no-build: $here/build/WarpDrive.app is missing, so nothing was installed" >&2; exit 1; }
+elif ! "$here/app/build.sh"; then
   echo "WarpDrive.app did not build (needs swiftc: xcode-select --install), so nothing was installed" >&2
   exit 1
 fi

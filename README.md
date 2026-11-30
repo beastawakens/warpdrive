@@ -94,7 +94,7 @@ warpdrive update --check   # report only
 warpdrive update           # download, check and install
 ```
 
-`warpdrive update` downloads the latest release from GitHub and checks it against the release's `SHA256SUMS` file. It refuses a download that does not match, a new script that does not run on your Python, and any older version. It installs the files and the app without reloading launchd, and the app then restarts into the new version. It also copies the new version to the remote. If that fails, `go` and `back` copy it before they next use the remote, because they check that the remote runs the same version as the Mac.
+`warpdrive update` downloads the latest release from GitHub and checks it against the release's `SHA256SUMS` file. It refuses a download that does not match, a new script that does not run on your Python, and any older version. It downloads and builds before it takes warpdrive's lock, so a lid close does not wait for it. The app then restarts into the new version, whether you updated from the menu or the terminal. It also copies the new version to the remote. If that fails, `go` and `back` copy it before they next use the remote, because they check that the remote runs the same version as the Mac.
 
 A Homebrew install updates with `brew upgrade warpdrive`, and a git checkout with `git pull`. `warpdrive update` tells you which to use. [RELEASING.md](RELEASING.md) explains how to cut a release.
 

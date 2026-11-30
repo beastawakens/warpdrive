@@ -22,8 +22,7 @@ jobs:
           make test PYTHON=python3.12
       - name: Check the tag, VERSION and CHANGELOG agree
         run: |
-          echo "$GITHUB_REF_NAME" | grep -Eq '^v[0-9]+\.[0-9]+\.[0-9]+$' || { echo "tag $GITHUB_REF_NAME is not vX.Y.Z" >&2; exit 1; }
-          version=$(sed -nE "s/^VERSION = ['\"]([^'\"]+)['\"].*/\1/p" warpdrive)
+          version=$(python3 warpdrive --version)
           [ "v$version" = "$GITHUB_REF_NAME" ] || { echo "tag $GITHUB_REF_NAME does not match VERSION $version" >&2; exit 1; }
           awk -v v="$version" '$0 ~ "^## \\[" v "\\]" {on=1; next} /^## \[/ {on=0} on' CHANGELOG.md > notes.md
           [ -s notes.md ] || { echo "CHANGELOG.md has no section for $version" >&2; exit 1; }

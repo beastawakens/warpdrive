@@ -299,8 +299,8 @@ func onPower(_ ref: UnsafeMutableRawPointer?, _ svc: io_service_t, _ msg: natura
     case 0xe0000280:   // kIOMessageSystemWillSleep
         log("will sleep")
         // Hold sleep (up to 28 s; Apple allows about 30) while a handover runs, whether the angle or this
-        // fallback started it: sleeping mid-handover leaves agents interrupted and the lock held. Measured
-        // handovers take 14 s idle and 22 s mid-task.
+        // fallback started it: sleeping mid-handover leaves agents interrupted and the lock held. A handover
+        // mid-task took about 5 s, measured on one Mac to a DGX Spark over Tailscale.
         let deadline = Date().addingTimeInterval(28)
         // A menu action holds warpdrive's lock too, so a lid command would only queue behind it.
         func waitChild() {
@@ -463,13 +463,14 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
         if dryRun { return }
         busy = "update"; redraw()
         DispatchQueue.global().async {
-            let r = runProgram([warpdrive, "update", "--yes"])
+            // WARPDRIVE_FROM_APP tells update the app restarts itself (exit 75, below). Only here: set for every
+            // command, it would reach whatever those start (hc, terminals), and a terminal update there would not restart the app.
+            let r = runProgram(["WARPDRIVE_FROM_APP=1", warpdrive, "update", "--yes"])   // runProgram runs /usr/bin/env
             DispatchQueue.main.async {
                 // Exit 0 also means "nothing to install" (a stale menu item): restart only after a real update.
                 if r.status == 0 && r.out.contains("updated warpdrive") {
-                    // This process still runs the old binary. launchd (KeepAlive SuccessfulExit=false) and brew
-                    // services (keep_alive) restart a job that exits non-zero, and a clean exit 0 would not
-                    // restart it. 75 (EX_TEMPFAIL) is that non-zero exit, and not a code the app uses otherwise.
+                    // This process still runs the old binary. launchd (KeepAlive SuccessfulExit=false) restarts
+                    // a job that exits non-zero, and a clean exit 0 would not restart it. 75 (EX_TEMPFAIL) is that non-zero exit, and not a code the app uses otherwise.
                     log("updated: restarting")
                     exit(75)
                 }

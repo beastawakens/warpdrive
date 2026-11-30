@@ -2,7 +2,7 @@
 # Builds build/WarpDrive.app from WarpDrive.swift (needs swiftc: xcode-select --install).
 set -e
 cd "$(dirname "$0")/.."
-version=$(sed -n "s/^VERSION = ['\"]\([0-9][0-9.]*\)['\"].*/\1/p" warpdrive)   # the script is the one source
+version=$(python3 warpdrive --version)   # the script is the one source
 [ -n "$version" ] || { echo "no VERSION in warpdrive" >&2; exit 1; }
 app=build/WarpDrive.app
 rm -rf "$app"

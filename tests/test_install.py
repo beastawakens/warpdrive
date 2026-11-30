@@ -42,8 +42,8 @@ class InstallShTests(unittest.TestCase):
         write(self.cli, 'old cli\n', 0o755)
         write(self.app, 'old app\n')
 
-    def install(self, **env):
-        return subprocess.run(['sh', os.path.join(self.src, 'install.sh')], capture_output=True, text=True,
+    def install(self, *args, **env):
+        return subprocess.run(['sh', os.path.join(self.src, 'install.sh'), *args], capture_output=True, text=True,
                               env=dict(os.environ, HOME=self.home, PATH=self.path, **env))
 
     def launchctl(self):
@@ -62,6 +62,18 @@ class InstallShTests(unittest.TestCase):
         self.assertIn('bootstrap', self.launchctl())
         self.assertIn(self.home + '/Applications/WarpDrive.app',
                       read(os.path.join(self.home, 'Library/LaunchAgents/dev.warpdrive.app.plist')))
+
+    def test_no_build_installs_the_app_already_built(self):
+        write(os.path.join(self.src, 'build/WarpDrive.app/Contents/MacOS/WarpDrive'), 'prebuilt app\n')
+        p = self.install('--no-build', FAIL_BUILD='1', WARPDRIVE_NO_RELOAD='1')  # a build would fail
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertEqual((read(self.cli), read(self.app)), ('new cli\n', 'prebuilt app\n'))
+
+    def test_no_build_without_a_built_app_changes_nothing(self):
+        p = self.install('--no-build', WARPDRIVE_NO_RELOAD='1')
+        self.assertEqual(p.returncode, 1)
+        self.assertIn('missing', p.stderr)
+        self.assertEqual((read(self.cli), read(self.app)), ('old cli\n', 'old app\n'))
 
     def test_a_failed_build_changes_nothing(self):
         p = self.install(FAIL_BUILD='1')

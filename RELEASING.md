@@ -2,7 +2,7 @@
 
 ## Version numbers
 
-The version lives in one place: `VERSION = 'X.Y.Z'` in the `warpdrive` script. `app/build.sh` reads it for the app bundle. Tags are `vX.Y.Z`. Pre-release tags such as `v0.2.0-rc.1` are not supported: the release workflow ignores them, because GitHub would mark the release as latest and nothing could install it.
+The version lives in one place: `VERSION = 'X.Y.Z'` in the `warpdrive` script. `app/build.sh`, `scripts/build-tarball.sh` and the release workflow read it the same way, with `python3 warpdrive --version`. Tags are `vX.Y.Z`. Pre-release tags such as `v0.2.0-rc.1` are not supported: the release workflow ignores them, because GitHub would mark the release as latest and nothing could install it.
 
 - Major: a change to the config, the state files or the command line that breaks existing setups.
 - Minor: a new feature.

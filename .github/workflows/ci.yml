@@ -29,3 +29,15 @@ jobs:
           for f in app/fixtures/*.json; do
             build/WarpDrive.app/Contents/MacOS/WarpDrive --dump-menu --json-file "$f" > /dev/null
           done
+      - name: Install the release tarball in the Homebrew formula's order
+        if: runner.os == 'macOS'
+        # packaging/homebrew/warpdrive.rb builds the app, then bin.install moves the script away.
+        run: |
+          scripts/build-tarball.sh
+          d=$(mktemp -d)
+          tar -xzf dist/warpdrive-*.tar.gz -C "$d"
+          cd "$d"/warpdrive-*/
+          app/build.sh
+          mkdir "$d/bin" && mv warpdrive "$d/bin/"
+          test -x build/WarpDrive.app/Contents/MacOS/WarpDrive
+          [ "$(/usr/libexec/PlistBuddy -c 'Print CFBundleVersion' build/WarpDrive.app/Contents/Info.plist)" = "$("$d/bin/warpdrive" --version)" ]

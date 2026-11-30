@@ -1277,6 +1277,22 @@ class EndToEndTests(Base):
             self.assertEqual(wd.back(self.cfg, [SID], hc=self.hc), 0)
             self.assertTrue(os.path.exists(rbin))
 
+    def test_back_with_the_remote_unreachable_stops_nothing(self):
+        proj, proj2 = self.make_repo('proj'), self.make_repo('proj2')
+        self.claude_session(proj, working=False)
+        self.claude_session(proj2, working=False, sid=self.SID2, term='t2')
+        self.assertEqual(wd.go(self.cfg, ['t1', 't2'], hc=self.hc), 0)
+        before = {sid: wd.load_session(sid) for sid in (SID, self.SID2)}
+        n = len(self.hc.calls)
+        with mock.patch.object(wd.Remote, 'info', side_effect=wd.WdError('ssh: connect timed out')):
+            self.assertEqual(wd.back(self.cfg, all_=True, hc=self.hc), 1)
+        self.assertEqual(self.hc.calls[n:], [])
+        for sid in (SID, self.SID2):
+            self.assertTrue(self.live_agents(sid))
+            self.assertEqual(wd.load_session(sid), before[sid])  # still owned by the remote, no event added
+            self.assertEqual(before[sid]['owner'], 'remote')
+        self.assertIn('nothing was brought back', sys.stdout.getvalue())
+
     def test_finish_local_types_only_into_a_shell(self):
         agent = self.agent_process()
         wrapper = self.agent_process()  # op run -- claude: the wrapper keeps the foreground
@@ -1742,13 +1758,41 @@ class UpdateTests(Base):
             self.addCleanup(p.stop)
         self.newer = f'{wd.semver(wd.VERSION)[0] + 1}.0.0'
         self.ran = os.path.join(self.lhome, 'install-ran')
+        self.built = os.path.join(self.lhome, 'build-ran')
         self.rbin = os.path.join(self.rhome, '.local/bin/warpdrive')
+        # A fake launchctl, so no test can restart a real WarpDrive; the job counts as loaded while self.loaded exists.
+        fake = os.path.join(self.tmp, 'fakelaunchctl')
+        self.launchctl_log, self.loaded = os.path.join(self.tmp, 'launchctl.log'), os.path.join(self.tmp, 'loaded')
+        write(os.path.join(fake, 'launchctl'), f'#!/bin/sh\necho "$*" >> {self.launchctl_log}\n'
+              f'[ "$1" != print ] || [ -e {self.loaded} ]\n', 0o755)
+        write(self.loaded, '')
+        p = mock.patch.dict(os.environ, {'PATH': fake + ':' + os.environ['PATH']})
+        p.start()
+        self.addCleanup(p.stop)
 
-    def release(self, version, bad_sum=False, broken=False, **fields):
+    def lock_state(self):
+        os.makedirs(wd.state_dir(), exist_ok=True)
+        with open(os.path.join(wd.state_dir(), 'lock'), 'a+') as f:
+            try:
+                fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                return 'held'
+            fcntl.flock(f, fcntl.LOCK_UN)
+            return 'free'
+
+    def launchctl(self):
+        return read(self.launchctl_log).decode() if os.path.exists(self.launchctl_log) else ''
+
+    def release(self, version, bad_sum=False, broken=False, bad_build=False, **fields):
         top = f'warpdrive-{version}'
         src = os.path.join(self.tmp, 'build', top)
         write(os.path.join(src, 'warpdrive'), self.script(version) + ('(' if broken else ''), 0o755)
-        write(os.path.join(src, 'install.sh'), '#!/bin/sh\necho "$WARPDRIVE_NO_RELOAD" > "$HOME/install-ran"\n', 0o755)
+        # Both record whether warpdrive's lock was held while they ran.
+        lock = (f'$({sys.executable} -c "import fcntl, sys; fcntl.flock(open(sys.argv[1], \'a\'), fcntl.LOCK_EX | fcntl.LOCK_NB)" '
+                '"$HOME/.local/state/warpdrive/lock" 2>/dev/null && echo free || echo held)')
+        write(os.path.join(src, 'app/build.sh'), f'#!/bin/sh\necho {lock} > "$HOME/build-ran"\n'
+              + ('exit 1\n' if bad_build else ''), 0o755)
+        write(os.path.join(src, 'install.sh'), f'#!/bin/sh\necho "$WARPDRIVE_NO_RELOAD $1 {lock}" > "$HOME/install-ran"\n', 0o755)
         name = top + '.tar.gz'
         with tarfile.open(os.path.join(self.site, name), 'w:gz') as tf:
             tf.add(src, top)
@@ -1800,10 +1844,40 @@ class UpdateTests(Base):
 
     def test_update(self):
         self.release(self.newer)
-        self.assertEqual(wd.main(['update', '--yes']), 0)
-        self.assertEqual(read(self.ran), b'1\n')  # WARPDRIVE_NO_RELOAD=1: launchd left alone
+        real_fetch, fetched = wd.fetch, []
+        with mock.patch.object(wd, 'fetch', side_effect=lambda *a, **k: fetched.append(self.lock_state()) or real_fetch(*a, **k)):
+            self.assertEqual(wd.main(['update', '--yes']), 0)
+        # Download and build without the lock, so a lid close need not wait; install under it.
+        self.assertEqual(fetched[1:], ['free', 'free'])  # [0] is the release lookup
+        self.assertEqual(read(self.built), b'free\n')
+        self.assertEqual(read(self.ran), b'1 --no-build held\n')  # WARPDRIVE_NO_RELOAD=1: install.sh leaves launchd alone
         self.assertEqual(read(self.rbin), self.script(self.newer).encode())
         self.assertIn(f'updated warpdrive {wd.VERSION} to {self.newer}', sys.stdout.getvalue())
+        # Run from a terminal: the old app would keep running, so update restarts its job.
+        job = f'gui/{os.getuid()}/dev.warpdrive.app'
+        self.assertEqual(self.launchctl(), f'print {job}\nkickstart -k {job}\n')
+
+    def test_the_app_restarts_itself_after_its_own_update(self):
+        self.release(self.newer)
+        with mock.patch.dict(os.environ, {'WARPDRIVE_FROM_APP': '1'}):
+            self.assertEqual(wd.main(['update', '--yes']), 0)
+        self.assertTrue(os.path.exists(self.ran))
+        self.assertEqual(self.launchctl(), '')  # a kickstart would kill the app mid-update; it exits 75 instead
+
+    def test_update_without_the_app_loaded_restarts_nothing(self):
+        os.remove(self.loaded)
+        self.release(self.newer)
+        self.assertEqual(wd.main(['update', '--yes']), 0)
+        self.assertNotIn('kickstart', self.launchctl())
+
+    def test_a_failed_build_installs_nothing(self):
+        self.release(self.newer, bad_build=True)
+        with mock.patch('sys.stderr', new_callable=io.StringIO) as err:
+            self.assertEqual(wd.main(['update', '--yes']), 1)
+        self.assertIn('did not build', err.getvalue())
+        self.assertFalse(os.path.exists(self.ran))
+        self.assertFalse(os.path.exists(self.rbin))
+        self.assertEqual(self.launchctl(), '')
 
     def test_a_bad_checksum_installs_nothing(self):
         self.release(self.newer, bad_sum=True)

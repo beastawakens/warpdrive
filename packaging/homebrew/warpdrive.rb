@@ -9,14 +9,15 @@ class Warpdrive < Formula
   depends_on :macos
 
   def install
-    bin.install "warpdrive"
+    # Build before bin.install: it moves the script, and app/build.sh reads VERSION from it.
     system "app/build.sh" # needs swiftc from the Xcode Command Line Tools
     prefix.install "build/WarpDrive.app"
+    bin.install "warpdrive"
   end
 
   service do
     run opt_prefix/"WarpDrive.app/Contents/MacOS/WarpDrive"
-    keep_alive true
+    keep_alive successful_exit: false # as the launchd template: a crash restarts, Quit stays quit
     # launchd gives agents only /usr/bin:/bin:/usr/sbin:/sbin; the app runs warpdrive through PATH.
     environment_variables PATH: std_service_path_env
     log_path var/"log/warpdrive.log"

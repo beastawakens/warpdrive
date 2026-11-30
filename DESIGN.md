@@ -175,7 +175,8 @@ version (`warpdrive remote info`). If ssh cannot connect (exit 255, or no answer
 nothing is handed over. If its version differs from the local one, or its warpdrive is there
 but fails (a cut-off copy, say), go first installs this script there (as setup-remote step 1)
 and asks again, so an update on the Mac reaches the remote before any remote subcommand runs. back
-makes the same check before its step 1; if that fails, each session fails at its own step.
+makes the same check before its step 1; if that fails, back stops nothing, every session stays on
+the remote, and it exits 1.
 
 1. Resolve the session.
    - claude-code: pid = `.foreground.pid` (else the terminal pid, else walk children);
@@ -399,8 +400,8 @@ while an action runs, because the app would lose track of it.
   CGDisplayIsBuiltin).
 - Sleep fallback: IORegisterForSystemPower. On kIOMessageCanSystemSleep (0xe0000270) allow.
   On kIOMessageSystemWillSleep (0xe0000280): if no "closed" handover ran since the last open,
-  run `warpdrive lid closed` and wait for it (max 28 s; Apple allows about 30 s, and measured
-  handovers take 14 s idle and 22 s mid-task) before IOAllowPowerChange. A running menu action
+  run `warpdrive lid closed` and wait for it (max 28 s; Apple allows about 30 s, and a handover
+  mid-task took about 5 s, measured on one Mac to a DGX Spark over Tailscale) before IOAllowPowerChange. A running menu action
   holds warpdrive's lock, so the wait covers it too, within the same 28 s. No alert opens
   during the wait: a modal alert would keep sleep waiting until someone clicked OK, so alerts
   wait until it ends.
@@ -458,7 +459,7 @@ The app runs `warpdrive update --check --json` 60 seconds after launch and every
 
 After `update --yes` succeeds and its output says `updated warpdrive`, the app exits with status 75. An
 exit 0 without that line means nothing was installed (a stale menu item): the app shows "Nothing to
-update", clears the update item and keeps running. The running process is still the old binary. launchd (`KeepAlive` with `SuccessfulExit` false) and `brew services` (`keep_alive`) restart a job that exits non-zero, so the new binary starts. A clean exit 0 would not restart it. If the update fails, the app shows the last lines of output and carries on.
+update", clears the update item and keeps running. The running process is still the old binary. launchd (`KeepAlive` with `SuccessfulExit` false) restarts a job that exits non-zero, so the new binary starts. A clean exit 0 would not restart it. If the update fails, the app shows the last lines of output and carries on.
 
 ### Testing
 
@@ -530,16 +531,22 @@ remote lacks.
 4. With an update available: `brew` says to run `brew upgrade warpdrive` and `git` says to
    `git pull`; both exit 1 and change nothing. `self` asks first unless `--yes` is given (with no
    terminal to ask, it exits 1 and says to add `--yes`).
-5. Under the command lock, so never mid-handover: download the release's
+5. Without the command lock, so a lid close never waits behind it: download the release's
    `warpdrive-X.Y.Z.tar.gz` and `SHA256SUMS` assets and refuse unless the tarball's sha256
    matches its entry. Extract to a temp dir, refusing any entry that is not a plain file or
    folder under `warpdrive-X.Y.Z/`. Run the new script's `--version` with this Python and refuse
    unless it prints X.Y.Z: a script that cannot start here would break every command, update
-   included. Run its `install.sh` with `WARPDRIVE_NO_RELOAD=1`, which installs files and the
-   app bundle and makes no launchctl call, because the app may be the one running the update.
-6. Install the new script on the remote (as setup-remote step 1). If that fails, say so and
-   carry on: go and back push it before they use the remote.
-7. Print `updated warpdrive X to Y`.
+   included. Build the app there with its `app/build.sh`; a failed build installs nothing.
+6. Under the command lock, so never mid-handover: run its `install.sh --no-build` with
+   `WARPDRIVE_NO_RELOAD=1`, which installs the script and the built app bundle and makes no
+   launchctl call, because the app may be the one running the update. Then install the new
+   script on the remote (as setup-remote step 1). If that fails, say so and carry on: go and
+   back push it before they use the remote.
+7. Still under the lock, restart the app: the app sets `WARPDRIVE_FROM_APP=1` when it runs
+   `update --yes`, and restarts itself after its own update (exit 75, above). Without that
+   variable (an update from a terminal), when `launchctl print gui/UID/dev.warpdrive.app` finds
+   the job, run `launchctl kickstart -k` on it, so the old app does not keep running.
+8. Print `updated warpdrive X to Y`.
 
 ## doctor
 
@@ -577,8 +584,8 @@ Each release has `warpdrive-X.Y.Z.tar.gz` (one top folder, `warpdrive-X.Y.Z/`, h
 
 Three ways in, one way out of date:
 
-- Homebrew: `packaging/homebrew/warpdrive.rb` is the formula for `beastawakens/homebrew-tap`. It builds the app from the tarball, installs it in the keg and defines the `brew services` job. Its service sets `PATH` to Homebrew's bin folder first, because the app runs `warpdrive` through `PATH` and launchd gives agents only the system folders. `scripts/bump-tap.sh X.Y.Z` downloads the release's tarball and `SHA256SUMS`, refuses a mismatch, and copies the formula to the tap with the release's `url` and `sha256`.
+- Homebrew: `packaging/homebrew/warpdrive.rb` is the formula for `beastawakens/homebrew-tap`. It builds the app from the tarball before `bin.install` moves the script away (`app/build.sh` reads the version from it), installs it in the keg and defines the `brew services` job, which restarts only after a non-zero exit, so Quit stays quit. Its service sets `PATH` to Homebrew's bin folder first, because the app runs `warpdrive` through `PATH` and launchd gives agents only the system folders. `scripts/bump-tap.sh X.Y.Z` downloads the release's tarball and `SHA256SUMS`, refuses a mismatch, and copies the formula to the tap with the release's `url` and `sha256`.
 - `scripts/get.sh`, served as `https://beastawakens.github.io/warpdrive/install.sh`: finds the latest release from the `/releases/latest` redirect (no API token), downloads the tarball and `SHA256SUMS`, refuses on a hash mismatch, unpacks to `~/.local/share/warpdrive/X.Y.Z` and runs `install.sh`. `WARPDRIVE_VERSION` pins a version. `WARPDRIVE_RELEASES_URL` replaces the releases URL, for tests only.
 - From source: `./install.sh`.
 
-Workflows in `.github/workflows/`: `ci.yml` runs the tests on macOS and on Ubuntu with Python 3.9 and 3.12, and on macOS builds the app and dumps the menu for each fixture. `release.yml` runs only on a strict `vX.Y.Z` tag (a pre-release tag such as `v0.2.0-rc.1` would become the latest release, which nothing can install): tests on Python 3.9 and 3.12, check that the tag, `VERSION` and a `CHANGELOG.md` section agree, build, create the GitHub release, and update the tap when the `TAP_TOKEN` secret exists. `pages.yml` deploys `site/` plus `scripts/get.sh` as `install.sh` to GitHub Pages. Actions are pinned to commit SHAs, and Dependabot keeps them current.
+Workflows in `.github/workflows/`: `ci.yml` runs the tests on macOS and on Ubuntu with Python 3.9 and 3.12, and on macOS builds the app, dumps the menu for each fixture, and installs the release tarball in the formula's order (build the app, then move the script). `release.yml` runs only on a strict `vX.Y.Z` tag (a pre-release tag such as `v0.2.0-rc.1` would become the latest release, which nothing can install): tests on Python 3.9 and 3.12, check that the tag, `VERSION` and a `CHANGELOG.md` section agree, build, create the GitHub release, and update the tap when the `TAP_TOKEN` secret exists. `pages.yml` deploys `site/` plus `scripts/get.sh` as `install.sh` to GitHub Pages. Actions are pinned to commit SHAs, and Dependabot keeps them current.

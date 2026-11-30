@@ -422,7 +422,7 @@ footer p{margin:0 0 .4rem}
     <li><div class="ico" aria-hidden="true"><svg viewBox="0 0 36 36"><path d="M5 28h26" stroke="#bdb4ec" stroke-width="4" stroke-linecap="round"/><path d="M7 28 24 11" stroke="#f3eeff" stroke-width="4" stroke-linecap="round"/><path d="M20 28a13 13 0 0 0-4-9" fill="none" stroke="#ff5fa2" stroke-width="2.5"/></svg></div>
       <h3>You start closing the lid</h3><p>warpdrive watches the lid angle sensor. At 45 degrees it starts the handover, before the lid shuts.</p></li>
     <li><div class="ico" aria-hidden="true"><svg viewBox="0 0 36 36"><path d="M24 7a12 12 0 1 0 6 16A10 10 0 0 1 24 7z" fill="#ffd98c"/><path d="M8 8l20 20" stroke="#ff9f1c" stroke-width="4" stroke-linecap="round"/></svg></div>
-      <h3>Sleep waits</h3><p>It holds off sleep until the move is done. A mid-task handover takes about 5 seconds.</p></li>
+      <h3>Sleep waits</h3><p>It holds off sleep until the move is done. A mid-task handover took about 5 seconds, measured on one Mac to a DGX Spark over Tailscale.</p></li>
     <li><div class="ico" aria-hidden="true"><svg viewBox="0 0 36 36"><rect x="9" y="8" width="6" height="20" rx="2" fill="#6bf0c0"/><rect x="21" y="8" width="6" height="20" rx="2" fill="#6bf0c0"/></svg></div>
       <h3>The agent pauses mid-turn</h3><p>warpdrive interrupts the agent's turn and packs it with your git working tree.</p></li>
     <li><div class="ico" aria-hidden="true"><svg viewBox="0 0 36 36"><ellipse cx="18" cy="18" rx="13" ry="8" fill="none" stroke="#ff5fa2" stroke-width="3"/><ellipse cx="18" cy="18" rx="6" ry="3.5" fill="#ff5fa2"/></svg></div>
@@ -556,7 +556,7 @@ footer p{margin:0 0 .4rem}
     </details>
     <details>
       <summary>Does my Mac stay awake?</summary>
-      <div class="ans"><p>Only for as long as the handover takes. warpdrive starts when the lid passes 45 degrees and holds off sleep until the work has moved, which takes about 5 seconds for an agent in the middle of a task. Then your Mac sleeps.</p></div>
+      <div class="ans"><p>Only for as long as the handover takes. warpdrive starts when the lid passes 45 degrees and holds off sleep until the work has moved, which took about 5 seconds for an agent in the middle of a task, measured on one Mac to a DGX Spark over Tailscale. Then your Mac sleeps.</p></div>
     </details>
     <details>
       <summary>What can the other machine be?</summary>

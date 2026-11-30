@@ -1976,10 +1976,12 @@ def back(cfg, ids=None, all_=False, trigger='manual', only_trigger=None, hc=None
                         f'run warpdrive back {s["id"][:8]} again')
 
     if sessions:
+        # Check the remote before stopping anything: a session stopped there but not brought back is worse.
         try:
             remote_current(remote)
-        except WdError as e:  # each session below fails with its own reason
-            log(f'back: {e}')
+        except WdError as e:
+            notify(cfg, f'nothing was brought back, because {name} is not ready: {e}')
+            return 1
     # 1-2. Stop every remote agent first, so none writes to a repo while it comes back.
     stopped = []
     for s in sessions:
@@ -2333,6 +2335,20 @@ def unpack(data, version, dest):
     return os.path.join(dest, top)
 
 
+APP_JOB = 'dev.warpdrive.app'  # install.sh's launchd agent
+
+
+def restart_app():
+    """After an update from a terminal: restart the menu bar app into the new binary, if its job is loaded.
+    Under the lock, so it never kills a handover the app started."""
+    if not shutil.which('launchctl'):
+        return
+    job = f'gui/{os.getuid()}/{APP_JOB}'
+    if run(['launchctl', 'print', job], check=False).returncode == 0:
+        if run(['launchctl', 'kickstart', '-k', job], check=False).returncode != 0:
+            say(f'could not restart WarpDrive; quit it and run: launchctl kickstart -k {job}')
+
+
 def update(check=False, as_json=False, yes=False):
     latest, assets = latest_release()
     how = install_kind()
@@ -2358,27 +2374,36 @@ def update(check=False, as_json=False, yes=False):
     name = f'warpdrive-{latest}.tar.gz'
     if not assets.get(name) or not assets.get('SHA256SUMS'):
         raise WdError(f'release {latest} has no {name} or SHA256SUMS; nothing was installed')
-    with locked():  # never mid-handover: go and back hold this lock
-        data = fetch(assets[name], timeout=60)
-        want = [f[0].lower() for f in (line.split() for line in fetch(assets['SHA256SUMS']).decode('utf-8', 'replace')
-                                       .splitlines()) if len(f) == 2 and f[1].lstrip('*') == name]
-        if want != [hashlib.sha256(data).hexdigest()]:
-            raise WdError(f'{name} does not match its SHA256SUMS entry, so nothing was installed')
-        with tempfile.TemporaryDirectory(prefix='warpdrive-update-') as tmp:
-            top = unpack(data, latest, tmp)
-            # Run the new script on this Python before installing it: one that cannot even start would
-            # break every command here, update included, with no way back.
-            got = run([sys.executable, os.path.join(top, 'warpdrive'), '--version'], check=False, timeout=60)
-            if got.returncode != 0 or got.stdout.strip() != latest:
-                lines = (got.stderr or got.stdout).strip().splitlines()
-                raise WdError(f'the {latest} script does not run on this Python ({sys.version.split()[0]}): '
-                              f'{lines[-1] if lines else "exit %d" % got.returncode}; nothing was installed')
+    # Download, check and build without the lock, so a lid close never waits behind them; only the
+    # install and the remote push below take it.
+    data = fetch(assets[name], timeout=60)
+    want = [f[0].lower() for f in (line.split() for line in fetch(assets['SHA256SUMS']).decode('utf-8', 'replace')
+                                   .splitlines()) if len(f) == 2 and f[1].lstrip('*') == name]
+    if want != [hashlib.sha256(data).hexdigest()]:
+        raise WdError(f'{name} does not match its SHA256SUMS entry, so nothing was installed')
+    with tempfile.TemporaryDirectory(prefix='warpdrive-update-') as tmp:
+        top = unpack(data, latest, tmp)
+        # Run the new script on this Python before installing it: one that cannot even start would
+        # break every command here, update included, with no way back.
+        got = run([sys.executable, os.path.join(top, 'warpdrive'), '--version'], check=False, timeout=60)
+        if got.returncode != 0 or got.stdout.strip() != latest:
+            lines = (got.stderr or got.stdout).strip().splitlines()
+            raise WdError(f'the {latest} script does not run on this Python ({sys.version.split()[0]}): '
+                          f'{lines[-1] if lines else "exit %d" % got.returncode}; nothing was installed')
+        try:
+            run(['sh', os.path.join(top, 'app/build.sh')], cwd=top, timeout=600)
+        except WdError as e:
+            raise WdError(f'WarpDrive.app did not build ({e}); nothing was installed')
+        with locked():  # never mid-handover: go and back hold this lock
             # Files and the app bundle only: reloading launchd would kill the app that may be running us.
-            run(['sh', os.path.join(top, 'install.sh')], cwd=top, env={'WARPDRIVE_NO_RELOAD': '1'}, timeout=600)
+            run(['sh', os.path.join(top, 'install.sh'), '--no-build'], cwd=top, env={'WARPDRIVE_NO_RELOAD': '1'},
+                timeout=120)
             try:
                 install_self(Remote(load_config()), os.path.join(top, 'warpdrive'), latest)
             except WdError as e:
                 say(f'the remote was not updated ({e}); go and back update it before they use it')
+            if not os.environ.get('WARPDRIVE_FROM_APP'):
+                restart_app()  # the app restarts itself after its own update (exit 75)
     say(f'updated warpdrive {VERSION} to {latest}')
     if as_json:
         print(json.dumps(dict(info, updated=True)))
