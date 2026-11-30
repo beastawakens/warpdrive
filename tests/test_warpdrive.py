@@ -1098,6 +1098,12 @@ class EndToEndTests(Base):
                          ['remote', 'remote', None])
         self.assertEqual(wd.load_session(self.SID2)['tab'], 'y')
 
+    def test_events_hide_credentials(self):
+        s = {'id': SID}
+        wd.event(s, 'clone of https://me:tok3n@github.com/o/r failed')
+        self.assertNotIn('tok3n', json.dumps(s))
+        self.assertNotIn('tok3n', read(wd.events_path()).decode())
+
     def test_history(self):
         self.assertEqual(wd.history(5), [])
         proj = self.make_repo('proj')
