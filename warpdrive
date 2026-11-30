@@ -1413,7 +1413,9 @@ def place_session(cfg, remote, s):
                          (f'{ldir}/file-history/{sid}', f'{rdir}/file-history/{sid}'),
                          (f'{ldir}/projects/{lslug}/memory', f'{rproj}/memory')):
             if os.path.isdir(src):
-                remote.rsync(['-rltu', src + '/', remote.rsync_url(dst + '/')])
+                # Sessions in one folder share its memory dir; two rsyncs into it at once collide on temp files.
+                with dest_lock(dst):
+                    remote.rsync(['-rltu', src + '/', remote.rsync_url(dst + '/')])
         remote.run(['trust', acc['remote_json'], rreal])
         s['remote_session_file'] = f'{rproj}/{sid}.jsonl'
     else:
@@ -1423,6 +1425,14 @@ def place_session(cfg, remote, s):
         push_mapped(remote, os.path.join(codex_home(), 'sessions'), [(rel, rel)], rroot,
                     transform=None if is_identity(pm) else (lambda _: True), pairs=pm)
         s['remote_session_file'] = f'{rroot}/{rel}'
+
+
+_dest_locks, _dest_locks_guard = {}, threading.Lock()
+
+
+def dest_lock(path):
+    with _dest_locks_guard:
+        return _dest_locks.setdefault(path, threading.Lock())
 
 
 def launch(cfg, hc, s, deps):

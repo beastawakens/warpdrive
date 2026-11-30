@@ -5,6 +5,7 @@ import functools
 import hashlib
 import http.server
 import importlib.machinery
+import collections
 import io
 import importlib.util
 import json
@@ -105,6 +106,7 @@ class FakeHc:
 
     def __init__(self):
         self.terms, self.calls, self.n = {}, [], 100
+        self.lock = threading.Lock()  # go starts agents from several threads
         self.start_state = 'live'
         self.on_attach = None
 
@@ -129,8 +131,9 @@ class FakeHc:
         self.calls.append(('run', args))
         m = args[args.index('--on') + 1] if '--on' in args else None
         name = args[args.index('--name') + 1] if '--name' in args else None
-        self.n += 1
-        addr = f't{self.n}'
+        with self.lock:
+            self.n += 1
+            addr = f't{self.n}'
         full = f'{m}/{addr}' if m else addr
         labels = dict([args[args.index('--label') + 1].split('=', 1)]) if '--label' in args else {}
         agent = name and name.startswith('wd-') and not name.startswith('wd-deps')
@@ -1101,6 +1104,27 @@ class EndToEndTests(Base):
         self.assertEqual([(wd.load_session(x) or {}).get('owner') for x in (SID, self.SID2, self.SID3)],
                          ['remote', 'remote', None])
         self.assertEqual(wd.load_session(self.SID2)['tab'], 'y')
+
+    def test_sessions_in_one_folder_copy_its_memory_one_at_a_time(self):
+        proj = self.make_repo('proj')
+        for sid, t in ((SID, 't1'), (self.SID2, 't2')):
+            self.claude_session(proj, working=False, sid=sid, term=t)
+        busy, worst, guard, real = collections.Counter(), [0], threading.Lock(), wd.Remote.rsync
+
+        def slow_rsync(remote, args):
+            dst = args[-1]
+            with guard:
+                busy[dst] += 1
+                worst[0] = max(worst[0], busy[dst])
+            try:
+                time.sleep(0.3)
+                return real(remote, args)
+            finally:
+                with guard:
+                    busy[dst] -= 1
+        with mock.patch.object(wd.Remote, 'rsync', slow_rsync):
+            self.assertEqual(wd.go(self.cfg, ['t1', 't2'], hc=self.hc), 0)
+        self.assertEqual(worst[0], 1)
 
     def test_events_hide_credentials(self):
         s = {'id': SID}
