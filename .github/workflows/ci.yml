@@ -1,6 +1,7 @@
 name: ci
 on:
   push:
+    branches: [main]  # branches with a pull request are tested by the pull_request run
   pull_request:
 permissions:
   contents: read
