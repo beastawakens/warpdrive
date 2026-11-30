@@ -51,7 +51,9 @@ Install on the Mac:
 warpdrive init --remote spark --hc-machine spark
 ```
 
-`install.sh` builds `lidwatch` (it needs the Xcode command line tools), copies `warpdrive` and `lidwatch` to `~/.local/bin` and loads the launchd agent that watches the lid. `./install.sh --uninstall` removes them and keeps your config and state.
+`install.sh` builds the WarpDrive menu bar app (it needs the Xcode command line tools), copies it to `~/Applications` and `warpdrive` to `~/.local/bin`, and loads the launchd agent that starts the app at login. If the old `lidwatch` agent is there, it removes it. `./install.sh --uninstall` removes everything and keeps your config and state.
+
+The app watches the lid and puts a menu in the menu bar. It shows how many sessions are away and lets you bring them back, move local terminals or whole herdr spaces to the remote, pause the lid trigger, sync config, run doctor and open the log. "Quit WarpDrive" stops the app, and so the lid trigger, until you next log in. The menu needs `warpdrive list --json`, `history --json`, `pause` and `resume`; see [DESIGN.md](DESIGN.md).
 
 `init` writes `~/.config/warpdrive/config.json` and runs `doctor`. See [config.example.json](config.example.json) for every setting. Edit `path_map` for your remote (below), then run:
 
@@ -99,9 +101,12 @@ List each Claude account in `accounts`. If you keep a setup token in the Keychai
 | `warpdrive doctor` | Checks both machines and prints a fix for each problem |
 | `warpdrive setup-remote` | Installs warpdrive on the remote and sets up folders, shell aliases, env.sh and tokens |
 | `warpdrive sync-config [--account NAME]` | Copies agent settings, hooks, skills, commands, memory and one-off consents to the remote, and has the remote install the same plugins from their marketplaces |
-| `warpdrive go [--all \| TERMINAL...]` | Hands sessions over to the remote |
+| `warpdrive go [--all \| --space NAME \| TERMINAL...]` | Hands sessions over to the remote. `--space` takes every agent terminal in that Herdr space |
 | `warpdrive back [--all \| ID...]` | Brings sessions back |
 | `warpdrive status [--json]` | Shows which machine owns each session |
+| `warpdrive list --json` | Prints the sessions on the remote and the agent terminals that could go, as JSON |
+| `warpdrive history --json [--limit N]` | Prints recent handovers and returns as JSON, newest first (50 unless you give `--limit`) |
+| `warpdrive pause` and `warpdrive resume` | Turn the lid trigger off and on again. While it is off, closing or opening the lid does nothing |
 | `warpdrive hold ID` | Runs in the local pane while the remote owns the session |
 | `warpdrive lid closed\|open [--external-display]` | Applies the lid rules: on close, hand over sessions that are working or waiting for an answer (`lid_states`); on open, bring back the ones the lid sent |
 
@@ -109,7 +114,7 @@ Session IDs can be shortened to their first 8 characters.
 
 In the pane that `hold` runs in, press `Ctrl+\` to detach. warpdrive then asks whether to bring the session back, attach again or leave it on the remote.
 
-Logs go to `~/.local/state/warpdrive/warpdrive.log`. Session state is in `~/.local/state/warpdrive/sessions/`.
+Logs go to `~/.local/state/warpdrive/warpdrive.log`. Session state is in `~/.local/state/warpdrive/sessions/`, and every session event is also in `~/.local/state/warpdrive/events.jsonl`. When that file passes 1 MB, warpdrive moves it to `events.jsonl.1` and starts a new one.
 
 ## Limits
 

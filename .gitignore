@@ -1,5 +1,4 @@
 __pycache__/
 *.pyc
 /build/
-/lidwatch/lidwatch
 .DS_Store

@@ -1,0 +1,11 @@
+{
+  "list": {
+    "remote": {"name": "spark", "hc_machine": "spark"},
+    "lid": {"paused": true, "state": "unknown"},
+    "away": [],
+    "here": [
+      {"space": "daily", "tab": "review", "terminal": "t16", "agent": "claude-code", "status": "idle"}
+    ]
+  },
+  "history": []
+}
