@@ -1,0 +1,1277 @@
+"""Tests for ./warpdrive. No network: the remote is a temp dir ("local remote" mode)."""
+import importlib.machinery
+import io
+import importlib.util
+import json
+import os
+import shutil
+import stat
+import subprocess
+import sys
+import tempfile
+import time
+import unittest
+from unittest import mock
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+SCRIPT = os.path.join(ROOT, 'warpdrive')
+
+
+def load():
+    loader = importlib.machinery.SourceFileLoader('warpdrive', SCRIPT)
+    spec = importlib.util.spec_from_loader('warpdrive', loader)
+    mod = importlib.util.module_from_spec(spec)
+    loader.exec_module(mod)
+    return mod
+
+
+wd = load()
+SID = '11111111-2222-3333-4444-555555555555'
+CODEX_ID = '01a21299-db9c-7450-b56d-08a329065b26'
+
+
+def sh(cwd, *args):
+    return subprocess.run(args, cwd=cwd, check=True, capture_output=True, text=True).stdout
+
+
+def g(repo, *args):
+    return sh(repo, 'git', *args)
+
+
+def write(path, data, mode=None):
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with open(path, 'wb' if isinstance(data, bytes) else 'w') as f:
+        f.write(data)
+    if mode is not None:
+        os.chmod(path, mode)
+
+
+def read(path):
+    with open(path, 'rb') as f:
+        return f.read()
+
+
+def repo_state(repo):
+    """Everything git shows about a repo: HEAD, branch, status, staged and unstaged diffs, file bytes and modes."""
+    files = {}
+    for rel in g(repo, 'ls-files', '-z', '-co', '--exclude-standard').split('\0'):
+        if not rel:
+            continue
+        p = os.path.join(repo, rel)
+        if os.path.islink(p):
+            files[rel] = ('link', os.readlink(p))
+        elif os.path.exists(p):
+            files[rel] = (read(p), bool(os.stat(p).st_mode & 0o111))
+        else:
+            files[rel] = None
+    head = subprocess.run(['git', '-C', repo, 'rev-parse', '-q', '--verify', 'HEAD'], capture_output=True, text=True)
+    branch = subprocess.run(['git', '-C', repo, 'symbolic-ref', '-q', 'HEAD'], capture_output=True, text=True)
+    return {'head': head.stdout.strip(), 'branch': branch.stdout.strip(), 'files': files,
+            'status': g(repo, 'status', '--porcelain=v1', '-z', '--untracked-files=all'),
+            'staged': g(repo, 'diff', '--cached', '--binary'), 'unstaged': g(repo, 'diff', '--binary')}
+
+
+def fingerprint(repo):
+    """Bytes and mtimes of every file outside .git, plus the index, HEAD and refs (not refs/warpdrive)."""
+    out = {}
+    for d, dirs, files in os.walk(repo):
+        dirs[:] = [x for x in dirs if x != '.git']
+        for f in files:
+            p = os.path.join(d, f)
+            st = os.lstat(p)
+            out[os.path.relpath(p, repo)] = (st.st_mtime_ns, st.st_mode,
+                                             os.readlink(p) if os.path.islink(p) else read(p))
+    idx = g(repo, 'rev-parse', '--git-path', 'index').strip()
+    idx = os.path.join(repo, idx)
+    out['<index>'] = read(idx) if os.path.exists(idx) else None
+    out['<head>'] = g(repo, 'symbolic-ref', '-q', 'HEAD') if subprocess.run(
+        ['git', '-C', repo, 'symbolic-ref', '-q', 'HEAD'], capture_output=True).returncode == 0 else \
+        g(repo, 'rev-parse', 'HEAD')
+    out['<refs>'] = [r for r in g(repo, 'for-each-ref', '--format=%(refname) %(objectname)').splitlines()
+                     if not r.startswith(('refs/warpdrive/', 'refs/heads/warpdrive/'))]
+    return out
+
+
+class FakeHc:
+    """Stands in for hc: terminals are dicts; launched agents come up idle unless start_state says otherwise."""
+
+    def __init__(self):
+        self.terms, self.calls, self.n = {}, [], 100
+        self.start_state = 'live'
+        self.on_attach = None
+
+    def add(self, addr, **kw):
+        self.terms[addr] = dict({'address': addr, 'state': 'live', 'keep': True, 'status': None,
+                                 'pid': 1, 'name': None}, **kw)
+
+    def get(self, t):
+        self.calls.append(('get', t))
+        x = self.terms.get(t)
+        x = json.loads(json.dumps(x)) if x else None
+        if x and (x.get('foreground') or {}).get('pid') and not wd.pid_alive(x['foreground']['pid']):
+            x['foreground'] = None  # the program ended: the shell is back in front
+        return x
+
+    def ls(self):
+        return [{'address': a, 'agent': (x.get('status') or {}).get('app'), 'name': x.get('name')}
+                for a, x in self.terms.items() if x['state'] == 'live']
+
+    def run(self, args):
+        self.calls.append(('run', args))
+        m = args[args.index('--on') + 1] if '--on' in args else None
+        name = args[args.index('--name') + 1] if '--name' in args else None
+        self.n += 1
+        addr = f't{self.n}'
+        full = f'{m}/{addr}' if m else addr
+        labels = dict([args[args.index('--label') + 1].split('=', 1)]) if '--label' in args else {}
+        agent = name and name.startswith('wd-') and not name.startswith('wd-deps')
+        app = 'codex' if '--agent codex' in args[-1] else 'claude-code'
+        self.add(full, name=name, state=self.start_state, argv=args[-1], keep='--keep' in args, labels=labels,
+                 status={'app': app, 'state': 'idle'} if agent else None)
+        return {'address': addr}
+
+    def interrupt(self, t):
+        self.calls.append(('interrupt', t))
+
+    def kill(self, t):
+        self.calls.append(('kill', t))
+        self.terms[t]['state'] = 'finished'
+
+    def keep(self, t, on=True):
+        self.calls.append(('keep', t, on))
+        if self.terms[t]['state'] != 'live':  # as real hc does
+            raise wd.HcError('only live terminals can be kept')
+
+    def send(self, t, text):
+        self.calls.append(('send', t, text))
+
+    def rm(self, t):
+        self.calls.append(('rm', t))
+        self.terms.pop(t, None)
+
+    def attach(self, t):
+        self.calls.append(('attach', t))
+        if self.on_attach:
+            self.on_attach(t)
+        return 0
+
+
+class Base(unittest.TestCase):
+    extra_config = {}
+
+    def setUp(self):
+        self.tmp = os.path.realpath(tempfile.mkdtemp(prefix='wdtest-'))
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+        self.lhome = os.path.join(self.tmp, 'local')
+        self.rhome = os.path.join(self.tmp, 'remote')
+        self.work = os.path.join(self.lhome, 'work')
+        self.mirror = os.path.join(self.rhome, 'mirror')
+        for d in (self.work, self.mirror):
+            os.makedirs(d)
+        env = {'HOME': self.lhome, 'GIT_CONFIG_GLOBAL': '/dev/null', 'GIT_CONFIG_NOSYSTEM': '1',
+               'GIT_AUTHOR_NAME': 'Test', 'GIT_AUTHOR_EMAIL': 'test@example.com',
+               'GIT_COMMITTER_NAME': 'Test', 'GIT_COMMITTER_EMAIL': 'test@example.com'}
+        p = mock.patch.dict(os.environ, env)
+        p.start()
+        self.addCleanup(p.stop)
+        cfg = {'remote': {'name': 'spark', 'ssh': 'local', 'hc_machine': 'spark', 'local_home': self.rhome},
+               'path_map': [[self.work, self.mirror]],
+               'accounts': [{'name': 'default', 'local_dir': '~/.claude', 'local_json': '~/.claude.json'},
+                            {'name': 'personal', 'local_dir': '~/.claude-personal',
+                             'local_json': '~/.claude-personal/.claude.json'}],
+               'notify': False, 'install_deps': False, 'max_ignored_file_mb': 1}
+        cfg.update(self.extra_config)
+        write(os.path.join(self.lhome, '.config/warpdrive/config.json'), json.dumps(cfg))
+        self.cfg = wd.load_config()
+        self.remote = wd.Remote(self.cfg)
+        self.hc = FakeHc()
+        self.quiet = mock.patch('sys.stdout', new_callable=io.StringIO)
+        self.quiet.start()
+        self.addCleanup(self.quiet.stop)
+
+    def make_repo(self, name='proj'):
+        repo = os.path.join(self.work, name)
+        os.makedirs(repo)
+        g(repo, 'init', '-q', '-b', 'main')
+        write(os.path.join(repo, 'a.txt'), 'one\n')
+        write(os.path.join(repo, 'b.txt'), 'two\n')
+        write(os.path.join(repo, 'bin.dat'), bytes(range(256)))
+        write(os.path.join(repo, 'run.sh'), '#!/bin/sh\necho hi\n', 0o755)
+        write(os.path.join(repo, '.gitignore'), 'node_modules/\n.env\n*.log\nbig.bin\n')
+        g(repo, 'add', '-A')
+        g(repo, 'commit', '-q', '-m', 'init')
+        return repo
+
+    def mirror_of(self, path):
+        return wd.map_path(path, self.cfg['path_map'])
+
+    def agent_process(self):
+        p = subprocess.Popen(['sleep', '300'])
+        self.addCleanup(lambda: (p.kill(), p.wait()))
+        return p
+
+
+# ---------------------------------------------------------------- paths
+
+
+class PathTests(unittest.TestCase):
+    def test_slug(self):
+        self.assertEqual(wd.slug('/Users/ed/.claude/handoffs/x'), '-Users-ed--claude-handoffs-x')
+
+    def test_map_path_first_match_wins_and_reverse(self):
+        pm = [['/Users/ed/src', '/srv/src'], ['/Users/ed', '/home/me/wd']]
+        self.assertEqual(wd.map_path('/Users/ed/src/a', pm), '/srv/src/a')
+        self.assertEqual(wd.map_path('/Users/ed/notes', pm), '/home/me/wd/notes')
+        self.assertEqual(wd.map_path('/Users/ed', pm), '/home/me/wd')
+        self.assertIsNone(wd.map_path('/Users/edward/x', pm))
+        self.assertEqual(wd.map_path('/home/me/wd/x', pm, reverse=True), '/Users/ed/x')
+
+    def test_map_text(self):
+        pm = [['/Users/ed', '/home/me/wd']]
+        text = '{"cwd":"/Users/ed/src/x","other":"/Users/edward/y","home":"/Users/ed"}'
+        out = wd.map_text(text, pm)
+        self.assertEqual(out, '{"cwd":"/home/me/wd/src/x","other":"/Users/edward/y","home":"/home/me/wd"}')
+        self.assertEqual(wd.map_text(out, pm, reverse=True), text)
+        self.assertEqual(wd.map_text(text, [['/Users/ed', '/Users/ed']]), text)
+
+    def test_map_slug(self):
+        pm = [['/Users/ed', '/home/me/wd']]
+        self.assertEqual(wd.map_slug('-Users-ed-src-x', pm), '-home-me-wd-src-x')
+        self.assertIsNone(wd.map_slug('-Users-edward-x', pm))
+        self.assertEqual(wd.map_slug('-home-me-wd-src-x', pm, reverse=True), '-Users-ed-src-x')
+
+    def test_https_url(self):
+        self.assertEqual(wd.https_url('git@github.com:o/r.git'), 'https://github.com/o/r.git')
+        self.assertEqual(wd.https_url('https://github.com/o/r'), 'https://github.com/o/r')
+        self.assertEqual(wd.https_url('/srv/repo.git'), '/srv/repo.git')
+
+    def test_extract_paths(self):
+        with tempfile.TemporaryDirectory() as td:
+            f = os.path.join(td, 's.jsonl')
+            lines = [
+                {'type': 'assistant', 'message': {'content': [
+                    {'type': 'tool_use', 'input': {'file_path': '/w/a/x.py'}},
+                    {'type': 'tool_use', 'input': {'command': 'cd /w/b && make; cd "/w/c d"'}},
+                    {'type': 'tool_use', 'input': {'notebook_path': '/elsewhere/n.ipynb'}}]}},
+                {'type': 'response_item', 'payload': {'type': 'function_call',
+                                                      'arguments': json.dumps({'workdir': '/w/e', 'cmd': ['bash', '-lc', 'cd /w/f']})}},
+                'not json /w/zzz',
+            ]
+            write(f, '\n'.join(x if isinstance(x, str) else json.dumps(x) for x in lines) + '\n')
+            self.assertEqual(sorted(wd.extract_paths(f, ['/w'])), ['/w/a/x.py', '/w/b', '/w/e', '/w/f'])
+
+
+# ---------------------------------------------------------------- snapshot and checkout
+
+
+def case_modified(repo):
+    write(os.path.join(repo, 'a.txt'), 'one changed\n')
+
+
+def case_staged(repo):
+    write(os.path.join(repo, 'b.txt'), 'staged\n')
+    g(repo, 'add', 'b.txt')
+    write(os.path.join(repo, 'b.txt'), 'staged then edited\n')
+
+
+def case_untracked(repo):
+    write(os.path.join(repo, 'new.txt'), 'new\n')
+    write(os.path.join(repo, 'dir/deep/new2.txt'), 'new2\n')
+
+
+def case_deleted(repo):
+    os.remove(os.path.join(repo, 'a.txt'))
+    g(repo, 'rm', '-q', 'b.txt')
+
+
+def case_renamed(repo):
+    g(repo, 'mv', 'a.txt', 'renamed.txt')
+
+
+def case_binary(repo):
+    write(os.path.join(repo, 'bin.dat'), bytes(reversed(range(256))) + b'\0\0')
+
+
+def case_exec_bit(repo):
+    os.chmod(os.path.join(repo, 'a.txt'), 0o755)
+    os.chmod(os.path.join(repo, 'run.sh'), 0o644)
+    write(os.path.join(repo, 'tool.sh'), '#!/bin/sh\n', 0o755)
+
+
+def case_symlink(repo):
+    os.symlink('a.txt', os.path.join(repo, 'link'))
+
+
+def case_detached(repo):
+    write(os.path.join(repo, 'a.txt'), 'second\n')
+    g(repo, 'commit', '-q', '-am', 'second')
+    g(repo, 'checkout', '-q', '--detach', 'HEAD~1')
+    write(os.path.join(repo, 'b.txt'), 'edited while detached\n')
+
+
+def case_mixed(repo):
+    case_modified(repo)
+    case_staged(repo)
+    case_untracked(repo)
+    case_binary(repo)
+    os.remove(os.path.join(repo, 'run.sh'))
+
+
+CASES = {'modified': case_modified, 'staged': case_staged, 'untracked': case_untracked,
+         'deleted': case_deleted, 'renamed': case_renamed, 'binary': case_binary,
+         'exec_bit': case_exec_bit, 'symlink': case_symlink, 'detached': case_detached, 'mixed': case_mixed}
+
+
+def remote_edit(rpath):
+    """What an agent on the remote might do: edit, stage, add and delete files."""
+    write(os.path.join(rpath, 'remote_new.txt'), 'from the remote\n')
+    write(os.path.join(rpath, 'remote_staged.txt'), 'staged on the remote\n')
+    g(rpath, 'add', 'remote_staged.txt')
+    tracked = [f for f in g(rpath, 'ls-files').split() if os.path.isfile(os.path.join(rpath, f))]
+    if 'a.txt' in tracked:
+        write(os.path.join(rpath, 'a.txt'), 'remote edit of a\n')
+    if 'bin.dat' in tracked:
+        os.remove(os.path.join(rpath, 'bin.dat'))
+
+
+class SnapshotTests(Base):
+    def roundtrip(self, root):
+        before = fingerprint(root)
+        entry = wd.sync_repo(self.cfg, self.remote, self.hc, root)
+        self.assertEqual(fingerprint(root), before, 'go must not touch the local repo')
+        rpath = self.mirror_of(root)
+        self.assertEqual(repo_state(rpath), repo_state(root))
+        remote_edit(rpath)
+        msgs = wd.back_repo(self.cfg, self.remote, root, entry, 'abcd1234')
+        self.assertEqual(msgs, [])
+        self.assertEqual(repo_state(root), repo_state(rpath))
+        self.assertEqual(wd.snapshot(root)['head'], entry['baseline']['head'])
+        return entry
+
+    def test_cases(self):
+        for name, fn in CASES.items():
+            with self.subTest(name):
+                root = self.make_repo(name)
+                fn(root)
+                self.roundtrip(root)
+
+    def test_unborn_head(self):
+        repo = os.path.join(self.work, 'unborn')
+        os.makedirs(repo)
+        g(repo, 'init', '-q', '-b', 'trunk')
+        write(os.path.join(repo, 'staged.txt'), 'staged\n')
+        g(repo, 'add', 'staged.txt')
+        write(os.path.join(repo, 'loose.txt'), 'untracked\n')
+        entry = self.roundtrip(repo)
+        self.assertIsNone(entry['baseline']['head'])
+        self.assertEqual(entry['baseline']['branch'], 'trunk')
+
+    def test_remote_commits_come_back(self):
+        root = self.make_repo()
+        entry = wd.sync_repo(self.cfg, self.remote, self.hc, root)
+        rpath = self.mirror_of(root)
+        write(os.path.join(rpath, 'a.txt'), 'committed remotely\n')
+        g(rpath, 'commit', '-q', '-am', 'remote commit')
+        g(rpath, 'checkout', '-q', '-b', 'feature')
+        write(os.path.join(rpath, 'f.txt'), 'feature\n')
+        g(rpath, 'add', 'f.txt')
+        g(rpath, 'commit', '-q', '-m', 'feature commit')
+        write(os.path.join(rpath, 'wip.txt'), 'uncommitted\n')
+        self.assertEqual(wd.back_repo(self.cfg, self.remote, root, entry, 'abcd1234'), [])
+        self.assertEqual(repo_state(root), repo_state(rpath))
+        self.assertEqual(g(root, 'rev-parse', 'feature'), g(rpath, 'rev-parse', 'feature'))
+
+    def test_linked_worktree(self):
+        root = self.make_repo()
+        wt = os.path.join(self.work, 'proj-wt')
+        g(root, 'worktree', 'add', '-q', wt, '-b', 'feature')
+        write(os.path.join(wt, 'a.txt'), 'edited in the worktree\n')
+        write(os.path.join(wt, 'wt-new.txt'), 'new\n')
+        main_before = fingerprint(root)
+        self.roundtrip(wt)
+        self.assertEqual(fingerprint(root), main_before, 'the main checkout is untouched')
+        self.assertEqual(g(wt, 'symbolic-ref', '--short', 'HEAD').strip(), 'feature')
+
+    def test_ignored_files(self):
+        root = self.make_repo()
+        write(os.path.join(root, '.env'), 'SECRET=1\n')
+        write(os.path.join(root, 'app.log'), 'log\n')
+        write(os.path.join(root, 'node_modules/dep/index.js'), 'regenerable\n')
+        write(os.path.join(root, 'big.bin'), b'x' * (1024 * 1024 + 1))
+        entry = wd.sync_repo(self.cfg, self.remote, self.hc, root)
+        rpath = self.mirror_of(root)
+        self.assertEqual(read(os.path.join(rpath, '.env')), b'SECRET=1\n')
+        self.assertTrue(os.path.exists(os.path.join(rpath, 'app.log')))
+        self.assertFalse(os.path.exists(os.path.join(rpath, 'node_modules')))
+        self.assertFalse(os.path.exists(os.path.join(rpath, 'big.bin')))
+        self.assertEqual(sorted(entry['ignored']), ['.env', 'app.log'])
+        # The remote installs its own node_modules; a second checkout keeps it.
+        write(os.path.join(rpath, 'node_modules/dep/index.js'), 'installed remotely\n')
+        write(os.path.join(root, 'a.txt'), 'second go\n')
+        entry = wd.sync_repo(self.cfg, self.remote, self.hc, root)
+        self.assertEqual(read(os.path.join(rpath, 'node_modules/dep/index.js')), b'installed remotely\n')
+        self.assertEqual(g(rpath, 'for-each-ref', 'refs/warpdrive/saved'), '', 'nothing unreturned to save')
+        # back: .env changed only remotely -> in place; app.log changed on both -> beside.
+        write(os.path.join(rpath, '.env'), 'SECRET=2\n')
+        write(os.path.join(rpath, 'app.log'), 'remote log\n')
+        write(os.path.join(root, 'app.log'), 'local log\n')
+        write(os.path.join(rpath, 'new.log'), 'new remote log\n')
+        msgs = wd.back_repo(self.cfg, self.remote, root, entry, 'abcd1234')
+        self.assertEqual(read(os.path.join(root, '.env')), b'SECRET=2\n')
+        self.assertEqual(read(os.path.join(root, 'app.log')), b'local log\n')
+        self.assertEqual(read(os.path.join(root, 'app.log.warpdrive-abcd1234')), b'remote log\n')
+        self.assertEqual(read(os.path.join(root, 'new.log')), b'new remote log\n')
+        self.assertEqual(read(os.path.join(root, 'node_modules/dep/index.js')), b'regenerable\n')
+        self.assertEqual(len(msgs), 1)
+        self.assertIn('app.log', msgs[0])
+
+    def test_back_conflict_branch(self):
+        root = self.make_repo()
+        entry = wd.sync_repo(self.cfg, self.remote, self.hc, root)
+        base = dict(entry['baseline'])
+        rpath = self.mirror_of(root)
+        remote_edit(rpath)
+        remote_state = repo_state(rpath)
+        write(os.path.join(root, 'b.txt'), 'edited on the Mac meanwhile\n')
+        before = fingerprint(root)
+        msgs = wd.back_repo(self.cfg, self.remote, root, entry, 'abcd1234')
+        self.assertIn('warpdrive/abcd1234', msgs[0])
+        self.assertIn('Mac copy changed', msgs[0])
+        self.assertEqual(fingerprint(root), before, 'the working tree, index and HEAD are untouched')
+        self.assertEqual(entry['baseline'], base)
+        self.assertEqual(g(root, 'show', 'warpdrive/abcd1234:a.txt'), 'remote edit of a\n')
+        self.assertEqual(g(root, 'show', 'warpdrive/abcd1234:remote_new.txt'), 'from the remote\n')
+        self.assertEqual(g(root, 'rev-parse', 'warpdrive/abcd1234^'), remote_state['head'] + '\n')
+        msgs = wd.back_repo(self.cfg, self.remote, root, entry, 'abcd1234')
+        self.assertIn('warpdrive/abcd1234-2', msgs[0])
+
+    def test_back_refuses_to_overwrite_ignored_local_file(self):
+        root = self.make_repo()
+        write(os.path.join(root, 'keep.log'), 'local, ignored\n')
+        entry = wd.sync_repo(self.cfg, self.remote, self.hc, root)
+        rpath = self.mirror_of(root)
+        write(os.path.join(rpath, '.gitignore'), 'node_modules/\n.env\nbig.bin\n')  # stops ignoring *.log
+        write(os.path.join(rpath, 'keep.log'), 'remote, now tracked\n')
+        before = fingerprint(root)
+        msgs = wd.back_repo(self.cfg, self.remote, root, entry, 'abcd1234')
+        self.assertTrue(any('could not fast-forward' in m and 'warpdrive/abcd1234' in m for m in msgs), msgs)
+        self.assertEqual(fingerprint(root), before)
+        self.assertEqual(g(root, 'show', 'warpdrive/abcd1234:keep.log'), 'remote, now tracked\n')
+
+    def test_back_unchanged(self):
+        root = self.make_repo()
+        case_mixed(root)
+        entry = wd.sync_repo(self.cfg, self.remote, self.hc, root)
+        base = dict(entry['baseline'])
+        before = fingerprint(root)
+        self.assertEqual(wd.back_repo(self.cfg, self.remote, root, entry, 'abcd1234'), [])
+        self.assertEqual(entry['baseline'], base)
+        self.assertEqual(fingerprint(root), before)
+
+    def test_unreturned_remote_changes_are_saved(self):
+        root = self.make_repo()
+        wd.sync_repo(self.cfg, self.remote, self.hc, root)
+        rpath = self.mirror_of(root)
+        write(os.path.join(rpath, 'lost.txt'), 'never brought back\n')
+        write(os.path.join(root, 'a.txt'), 'second go\n')
+        wd.sync_repo(self.cfg, self.remote, self.hc, root)
+        saved = g(rpath, 'for-each-ref', '--format=%(refname)', 'refs/warpdrive/saved').split()
+        self.assertEqual(len(saved), 1)
+        self.assertEqual(g(rpath, 'show', saved[0] + ':lost.txt'), 'never brought back\n')
+        self.assertFalse(os.path.exists(os.path.join(rpath, 'lost.txt')))
+        self.assertEqual(repo_state(rpath), repo_state(root))
+
+    def test_clone_from_origin(self):
+        origin = os.path.join(self.tmp, 'origin.git')
+        root = self.make_repo()
+        g(self.tmp, 'clone', '-q', '--bare', root, origin)
+        g(root, 'remote', 'add', 'origin', origin)
+        case_mixed(root)
+        wd.sync_repo(self.cfg, self.remote, self.hc, root)
+        rpath = self.mirror_of(root)
+        self.assertEqual(g(rpath, 'remote', 'get-url', 'origin').strip(), origin)
+        self.assertEqual(repo_state(rpath), repo_state(root))
+
+    def test_unmerged_index_is_refused(self):
+        root = self.make_repo()
+        g(root, 'checkout', '-q', '-b', 'other')
+        write(os.path.join(root, 'a.txt'), 'other\n')
+        g(root, 'commit', '-q', '-am', 'other')
+        g(root, 'checkout', '-q', 'main')
+        write(os.path.join(root, 'a.txt'), 'main\n')
+        g(root, 'commit', '-q', '-am', 'main')
+        subprocess.run(['git', '-C', root, 'merge', '-q', 'other'], capture_output=True)
+        with self.assertRaisesRegex(wd.WdError, 'merge conflicts'):
+            wd.snapshot(root)
+
+
+    def test_remote_branch_commits_come_back(self):
+        root = self.make_repo()
+        H = g(root, 'rev-parse', 'HEAD').strip()
+        g(root, 'branch', 'side')
+        entry = wd.sync_repo(self.cfg, self.remote, self.hc, root)
+        rpath = self.mirror_of(root)
+        write(os.path.join(rpath, 'a.txt'), 'on main remotely\n')
+        g(rpath, 'commit', '-q', '-am', 'remote main')
+        c1 = g(rpath, 'rev-parse', 'HEAD').strip()
+        g(rpath, 'checkout', '-q', '-b', 'side', H)  # the mirror only has the branches go checked out
+        write(os.path.join(rpath, 's.txt'), 'side remotely\n')
+        g(rpath, 'add', 's.txt')
+        g(rpath, 'commit', '-q', '-m', 'remote side')
+        g(rpath, 'checkout', '-q', '-b', 'fix', H)
+        write(os.path.join(rpath, 'f.txt'), 'fix\n')
+        g(rpath, 'add', 'f.txt')
+        g(rpath, 'commit', '-q', '-m', 'fix')
+        # Meanwhile the Mac moved side on its own.
+        tree = g(root, 'rev-parse', 'HEAD^{tree}').strip()
+        mine = sh(root, 'git', 'commit-tree', tree, '-p', H, '-m', 'local side').strip()
+        g(root, 'update-ref', 'refs/heads/side', mine)
+        msgs = wd.back_repo(self.cfg, self.remote, root, entry, 'abcd1234')
+        self.assertEqual(g(root, 'symbolic-ref', '--short', 'HEAD').strip(), 'fix')
+        self.assertEqual(g(root, 'rev-parse', 'main').strip(), c1, 'main fast-forwarded: no longer checked out')
+        self.assertEqual(g(root, 'rev-parse', 'side').strip(), mine)
+        self.assertEqual(len(msgs), 1, msgs)
+        self.assertIn('warpdrive/abcd1234-side', msgs[0])
+        self.assertEqual(g(root, 'show', 'warpdrive/abcd1234-side:s.txt'), 'side remotely\n')
+        # The next go puts main back on the remote without losing anything.
+        g(root, 'checkout', '-q', 'main')
+        wd.sync_repo(self.cfg, self.remote, self.hc, root)
+        self.assertEqual(g(rpath, 'rev-parse', 'main').strip(), c1)
+
+    def test_go_saves_a_remote_branch_it_would_reset(self):
+        root = self.make_repo()
+        wd.sync_repo(self.cfg, self.remote, self.hc, root)
+        rpath = self.mirror_of(root)
+        write(os.path.join(rpath, 'a.txt'), 'never brought back\n')
+        g(rpath, 'commit', '-q', '-am', 'remote only')
+        lost = g(rpath, 'rev-parse', 'HEAD').strip()
+        write(os.path.join(root, 'b.txt'), 'second go\n')
+        wd.sync_repo(self.cfg, self.remote, self.hc, root)
+        self.assertTrue(g(rpath, 'for-each-ref', '--contains', lost, 'refs/warpdrive/saved').strip())
+
+    def test_gitignore_change_keeps_untracked_files(self):
+        root = self.make_repo()
+        write(os.path.join(root, 'out/report.pdf'), 'report\n')
+        write(os.path.join(root, 'data.csv'), b'x' * (2 * 1024 * 1024))
+        entry = wd.sync_repo(self.cfg, self.remote, self.hc, root)
+        rpath = self.mirror_of(root)
+        with open(os.path.join(rpath, '.gitignore'), 'a') as f:
+            f.write('out/\n*.csv\n')
+        msgs = wd.back_repo(self.cfg, self.remote, root, entry, 'abcd1234')
+        self.assertTrue(any('could not fast-forward' in m for m in msgs), msgs)
+        self.assertTrue(os.path.exists(os.path.join(root, 'out/report.pdf')))
+        self.assertTrue(os.path.exists(os.path.join(root, 'data.csv')))
+
+    def test_local_excludes_reach_the_remote(self):
+        root = self.make_repo()
+        write(os.path.join(root, '.git/info/exclude'), '.env.local\n')
+        write(os.path.join(root, '.env.local'), 'SECRET=1\n')
+        gx = os.path.join(self.tmp, 'global-ignore')
+        write(gx, 'mine.txt\n')
+        g(root, 'config', 'core.excludesFile', gx)
+        write(os.path.join(root, 'mine.txt'), 'private\n')
+        entry = wd.sync_repo(self.cfg, self.remote, self.hc, root)
+        rpath = self.mirror_of(root)
+        self.assertEqual(read(os.path.join(rpath, '.env.local')), b'SECRET=1\n')
+        self.assertEqual(g(rpath, 'status', '--porcelain'), '', 'hidden there as here')
+        remote_edit(rpath)
+        g(rpath, 'add', '-A')
+        self.assertEqual(wd.back_repo(self.cfg, self.remote, root, entry, 'abcd1234'), [])
+
+    def test_fast_forward_refuses_a_branch_checked_out_elsewhere(self):
+        root = self.make_repo()
+        wt = os.path.join(self.work, 'proj-wt')
+        g(root, 'worktree', 'add', '-q', wt, '-b', 'feature')
+        entry = wd.sync_repo(self.cfg, self.remote, self.hc, root)
+        rpath = self.mirror_of(root)
+        g(rpath, 'checkout', '-q', '-b', 'feature')
+        write(os.path.join(rpath, 'a.txt'), 'remote feature\n')
+        g(rpath, 'commit', '-q', '-am', 'feature')
+        before = fingerprint(wt)
+        msgs = wd.back_repo(self.cfg, self.remote, root, entry, 'abcd1234')
+        self.assertEqual(len(msgs), 1, msgs)
+        self.assertIn('checked out in another worktree', msgs[0])
+        self.assertEqual(g(root, 'symbolic-ref', '--short', 'HEAD').strip(), 'main')
+        self.assertEqual(fingerprint(wt), before)
+
+    def test_sparse_checkout_is_not_fast_forwarded(self):
+        root = self.make_repo()
+        write(os.path.join(root, 'sub/x.txt'), 'x\n')
+        g(root, 'add', '-A')
+        g(root, 'commit', '-q', '-m', 'sub')
+        g(root, 'sparse-checkout', 'set', '--no-cone', '/*.txt', '/.gitignore')
+        entry = wd.sync_repo(self.cfg, self.remote, self.hc, root)
+        remote_edit(self.mirror_of(root))
+        status = g(root, 'status', '--porcelain')
+        msgs = wd.back_repo(self.cfg, self.remote, root, entry, 'abcd1234')
+        self.assertTrue(any('sparse' in m for m in msgs), msgs)
+        self.assertEqual(g(root, 'status', '--porcelain'), status)
+
+    def test_merge_in_progress_is_refused(self):
+        root = self.make_repo()
+        g(root, 'checkout', '-q', '-b', 'other')
+        write(os.path.join(root, 'a.txt'), 'other\n')
+        g(root, 'commit', '-q', '-am', 'other')
+        g(root, 'checkout', '-q', 'main')
+        write(os.path.join(root, 'a.txt'), 'main\n')
+        g(root, 'commit', '-q', '-am', 'main')
+        subprocess.run(['git', '-C', root, 'merge', '-q', 'other'], capture_output=True)
+        write(os.path.join(root, 'a.txt'), 'resolved\n')
+        g(root, 'add', 'a.txt')
+        with self.assertRaisesRegex(wd.WdError, 'in progress'):
+            wd.sync_repo(self.cfg, self.remote, self.hc, root)
+
+    def test_staging_done_here_blocks_the_fast_forward(self):
+        root = self.make_repo()
+        entry = wd.sync_repo(self.cfg, self.remote, self.hc, root)
+        remote_edit(self.mirror_of(root))
+        write(os.path.join(root, 'b.txt'), 'staged here\n')
+        g(root, 'add', 'b.txt')
+        write(os.path.join(root, 'b.txt'), 'two\n')  # the file is back as it was; only the index differs
+        msgs = wd.back_repo(self.cfg, self.remote, root, entry, 'abcd1234')
+        self.assertTrue(any('Mac copy changed' in m for m in msgs), msgs)
+        self.assertIn('staged here', g(root, 'diff', '--cached'))
+
+    def test_baselines_are_pinned_per_worktree(self):
+        root = self.make_repo()
+        wt = os.path.join(self.work, 'proj-wt')
+        g(root, 'worktree', 'add', '-q', wt, '-b', 'feature')
+        write(os.path.join(root, 'only-main.txt'), 'main\n')
+        write(os.path.join(wt, 'only-wt.txt'), 'wt\n')
+        entry = wd.sync_repo(self.cfg, self.remote, self.hc, root)
+        wd.sync_repo(self.cfg, self.remote, self.hc, wt)
+        g(root, 'gc', '-q', '--prune=now')
+        remote_edit(self.mirror_of(root))
+        self.assertEqual(wd.back_repo(self.cfg, self.remote, root, entry, 'abcd1234'), [])
+        self.assertEqual(read(os.path.join(root, 'remote_new.txt')), b'from the remote\n')
+
+    def test_untracked_nested_repo_is_left_out(self):
+        root = self.make_repo()
+        lib = os.path.join(root, 'lib')
+        os.makedirs(lib)
+        g(lib, 'init', '-q')
+        write(os.path.join(lib, 'x.c'), 'int x;\n')
+        entry = wd.sync_repo(self.cfg, self.remote, self.hc, root)
+        rpath = self.mirror_of(root)
+        self.assertFalse(os.path.exists(os.path.join(rpath, 'lib')))
+        remote_edit(rpath)
+        self.assertEqual(wd.back_repo(self.cfg, self.remote, root, entry, 'abcd1234'), [])
+        self.assertEqual(read(os.path.join(lib, 'x.c')), b'int x;\n')
+
+    def test_ensure_repo_fetches_origin(self):
+        origin = os.path.join(self.tmp, 'origin.git')
+        root = self.make_repo()
+        g(self.tmp, 'clone', '-q', '--bare', root, origin)
+        g(root, 'remote', 'add', 'origin', origin)
+        g(root, 'fetch', '-q', 'origin')
+        wd.sync_repo(self.cfg, self.remote, self.hc, root)
+        other = os.path.join(self.tmp, 'other')
+        g(self.tmp, 'clone', '-q', origin, other)
+        write(os.path.join(other, 'up.txt'), 'upstream\n')
+        g(other, 'add', 'up.txt')
+        g(other, 'commit', '-q', '-m', 'upstream')
+        g(other, 'push', '-q', 'origin', 'HEAD:main')
+        g(root, 'pull', '-q', 'origin', 'main')
+        wd.sync_repo(self.cfg, self.remote, self.hc, root)
+        rpath = self.mirror_of(root)
+        self.assertEqual(g(rpath, 'rev-parse', 'refs/remotes/origin/main'), g(root, 'rev-parse', 'HEAD'),
+                         'the remote fetched from origin itself')
+
+    def test_foreign_repo_is_never_checked_out_over(self):
+        root = self.make_repo()
+        rpath = self.mirror_of(root)
+        os.makedirs(rpath)
+        g(rpath, 'init', '-q')
+        write(os.path.join(rpath, 'theirs.txt'), 'the remote user\'s own work\n')
+        with self.assertRaisesRegex(wd.WdError, 'did not create'):
+            wd.sync_repo(self.cfg, self.remote, self.hc, root)
+        self.assertTrue(os.path.exists(os.path.join(rpath, 'theirs.txt')))
+
+    def test_plain_dir_deleted_file_stays_deleted(self):
+        notes = os.path.join(self.work, 'notes')
+        write(os.path.join(notes, 'keep.md'), 'keep\n')
+        write(os.path.join(notes, 'secret.md'), 'secret\n')
+        wd.sync_plain(self.cfg, self.remote, notes)
+        os.remove(os.path.join(notes, 'secret.md'))
+        manifest = wd.sync_plain(self.cfg, self.remote, notes)
+        rnotes = self.mirror_of(notes)
+        rfiles = self.remote.json(['manifest', rnotes], wd.ignored_payload(self.cfg))['files']
+        self.assertEqual(wd.pull_changed(self.remote, notes, rnotes, rfiles, manifest, 'abcd1234', 'files'), [])
+        self.assertFalse(os.path.exists(os.path.join(notes, 'secret.md')))
+        write(os.path.join(rnotes, 'secret.md'), 'edited remotely\n')
+        rfiles = self.remote.json(['manifest', rnotes], wd.ignored_payload(self.cfg))['files']
+        wd.pull_changed(self.remote, notes, rnotes, rfiles, manifest, 'abcd1234', 'files')
+        self.assertFalse(os.path.exists(os.path.join(notes, 'secret.md')))
+        self.assertTrue(os.path.exists(os.path.join(notes, 'secret.md.warpdrive-abcd1234')))
+
+
+# ---------------------------------------------------------------- sessions, go and back end to end
+
+
+class EndToEndTests(Base):
+    extra_config = {'install_deps': True}
+
+    def claude_session(self, cwd, account_dir='.claude', working=True, extra_lines=(), sid=SID, term='t1'):
+        agent = self.agent_process()
+        ldir = os.path.join(self.lhome, account_dir)
+        write(os.path.join(ldir, 'sessions', f'{agent.pid}.json'), json.dumps(
+            {'pid': agent.pid, 'sessionId': sid, 'cwd': cwd, 'procStart': wd.pid_started(agent.pid)}))
+        lines = [{'type': 'user', 'cwd': cwd, 'sessionId': sid, 'message': {'content': 'hi'}}] + list(extra_lines)
+        sfile = os.path.join(ldir, 'projects', wd.slug(cwd), f'{sid}.jsonl')
+        write(sfile, ''.join(json.dumps(x) + '\n' for x in lines))
+        write(os.path.join(ldir, 'projects', wd.slug(cwd), 'memory', 'MEMORY.md'), 'remember\n')
+        write(os.path.join(ldir, 'file-history', sid, 'v1'), 'history\n')
+        self.hc.add(term, pid=999999, foreground={'pid': agent.pid, 'cwd': cwd}, cwd=cwd,
+                    status={'app': 'claude-code', 'state': 'working' if working else 'idle'})
+        return agent, sfile
+
+    def test_go_and_back(self):
+        proj = self.make_repo('proj')
+        lib = self.make_repo('lib')
+        case_mixed(proj)
+        write(os.path.join(proj, '.env'), 'TOKEN=x\n')
+        agent, sfile = self.claude_session(proj, extra_lines=[
+            {'type': 'assistant', 'message': {'content': [
+                {'type': 'tool_use', 'name': 'Edit', 'input': {'file_path': os.path.join(lib, 'a.txt')}}]}}])
+        before = fingerprint(proj)
+
+        self.assertEqual(wd.go(self.cfg, ['t1'], hc=self.hc), 0)
+
+        self.assertEqual(fingerprint(proj), before)
+        rproj, rlib = self.mirror_of(proj), self.mirror_of(lib)
+        self.assertEqual(repo_state(rproj), repo_state(proj))
+        self.assertEqual(repo_state(rlib), repo_state(lib))
+        self.assertEqual(read(os.path.join(rproj, '.env')), b'TOKEN=x\n')
+        rfile = os.path.join(self.rhome, '.claude/projects', wd.slug(os.path.realpath(rproj)), f'{SID}.jsonl')
+        self.assertEqual(read(rfile), read(sfile))
+        self.assertTrue(os.path.exists(os.path.join(os.path.dirname(rfile), 'memory', 'MEMORY.md')))
+        self.assertTrue(os.path.exists(os.path.join(self.rhome, '.claude/file-history', SID, 'v1')))
+        trust = json.loads(read(os.path.join(self.rhome, '.claude.json')))
+        self.assertTrue(trust['projects'][os.path.realpath(rproj)]['hasTrustDialogAccepted'])
+        agent.wait(timeout=2)  # stopped
+        self.assertIn(('interrupt', 't1'), self.hc.calls)
+        self.assertIn(('send', 't1', f'warpdrive hold {SID}'), self.hc.calls)
+        runs = [c[1] for c in self.hc.calls if c[0] == 'run']
+        deps = [r for r in runs if 'install-deps' in r[-1]]
+        self.assertEqual(len(deps), 2)
+        launch = [r for r in runs if '--label' in r][0]
+        self.assertIn(f'warpdrive={SID}', launch)
+        self.assertNotIn('--keep', launch)  # hold must see the terminal finish when the agent exits
+        self.assertEqual(launch[launch.index('--cwd') + 1], rproj)
+        self.assertIn('--prompt', launch[-1])
+        self.assertIn('hc wait spark/t', launch[-1])
+        s = wd.load_session(SID)
+        self.assertEqual(s['owner'], 'remote')
+        self.assertEqual(s['repos'], [proj, lib])
+        repos = wd.load_repos()
+        self.assertEqual(repos[proj]['owner'], 'remote')
+        self.assertEqual(repos[proj]['sessions'], [SID])
+
+        # A second go refuses: the remote owns it.
+        agent2, _ = self.claude_session(proj)
+        self.assertEqual(wd.go(self.cfg, ['t1'], hc=self.hc), 1)
+        self.assertIsNone(agent2.poll())
+
+        # The remote agent works, then we bring it back.
+        remote_edit(rproj)
+        with open(rfile, 'a') as f:
+            f.write(json.dumps({'type': 'assistant', 'message': {'content': 'done on spark'}}) + '\n')
+        write(os.path.join(os.path.dirname(rfile), 'memory', 'MEMORY.md'), 'remember more\n')
+        rt = s['remote_terminal']
+        self.hc.terms[rt]['status']['state'] = 'working'
+        self.assertEqual(wd.back(self.cfg, [SID[:8]], hc=self.hc), 0)
+
+        self.assertEqual(repo_state(proj), repo_state(rproj))
+        self.assertEqual(read(sfile), read(rfile))
+        self.assertEqual(read(os.path.join(os.path.dirname(sfile), 'memory', 'MEMORY.md')), b'remember more\n')
+        self.assertTrue(os.listdir(os.path.join(self.lhome, '.local/state/warpdrive/backups')))
+        self.assertIn(('kill', rt), self.hc.calls)
+        # No hold ran in t1 (only a shell), so the session was started in a new local terminal.
+        self.assertTrue(any(c[0] == 'run' and '--on' not in c[1] and f'claude --resume {SID}' in c[1][-1]
+                            for c in self.hc.calls))
+        s = wd.load_session(SID)
+        self.assertEqual(s['owner'], 'local')
+        local_run = [c[1] for c in self.hc.calls if c[0] == 'run' and '--on' not in c[1]][-1]
+        self.assertIn('while you were working', local_run[-1])
+        self.assertEqual(wd.load_repos()[proj]['owner'], 'local')
+        # Bringing back a local session is refused.
+        self.assertEqual(wd.back(self.cfg, [SID], hc=self.hc), 1)
+
+    def test_launch_failure_rolls_back(self):
+        proj = self.make_repo('proj')
+        agent, _ = self.claude_session(proj, working=False)
+        self.hc.start_state = 'finished'
+        self.assertEqual(wd.go(self.cfg, ['t1'], hc=self.hc), 1)
+        self.assertIsNone(agent.poll(), 'the local agent keeps running')
+        self.assertFalse([c for c in self.hc.calls if c[0] == 'send'])
+        self.assertEqual(wd.load_session(SID)['owner'], 'local')
+        self.assertEqual(wd.load_repos(), {})
+        # Both remote terminals (agent and deps) ended at start: removed, never kept or killed (hc refuses keep).
+        self.assertEqual(sorted(c[1] for c in self.hc.calls if c[0] == 'rm'), ['spark/t101', 'spark/t102'])
+        self.assertFalse([c for c in self.hc.calls if c[0] in ('keep', 'kill')])
+        self.assertEqual(g(proj, 'for-each-ref', 'refs/warpdrive/base'), '', 'no pin left for a failed handover')
+
+    def test_account_detection_and_stale_pid(self):
+        proj = self.make_repo('proj')
+        agent, _ = self.claude_session(proj, account_dir='.claude-personal')
+        s = wd.resolve(self.cfg, self.hc, 't1')
+        self.assertEqual((s['id'], s['account'], s['pid']), (SID, 'personal', agent.pid))
+        f = os.path.join(self.lhome, '.claude-personal/sessions', f'{agent.pid}.json')
+        d = json.loads(read(f))
+        d['procStart'] = 'Mon Jan  1 00:00:00 2001'
+        write(f, json.dumps(d))
+        with self.assertRaisesRegex(wd.WdError, 'no live Claude session'):
+            wd.resolve(self.cfg, self.hc, 't1')
+
+    def test_two_sessions_under_one_terminal_is_refused(self):
+        shell = subprocess.Popen(['sh', '-c', 'sleep 300 & sleep 300 & wait'])
+        deadline = time.time() + 5
+        while len(wd.descendants(shell.pid)) < 2 and time.time() < deadline:
+            time.sleep(0.05)
+        kids = wd.descendants(shell.pid)
+        self.addCleanup(lambda: (shell.kill(), shell.wait(), [os.kill(k, 9) for k in kids]))
+        for i, pid in enumerate(wd.descendants(shell.pid)):
+            write(os.path.join(self.lhome, '.claude/sessions', f'{pid}.json'),
+                  json.dumps({'pid': pid, 'sessionId': f'{i}' * 8 + SID[8:], 'cwd': self.work}))
+        self.hc.add('t1', pid=shell.pid, foreground={'pid': shell.pid}, status={'app': 'claude-code', 'state': 'idle'})
+        with self.assertRaisesRegex(wd.WdError, 'several Claude sessions'):
+            wd.resolve(self.cfg, self.hc, 't1')
+
+    def test_placement_uses_remote_realpath(self):
+        proj = self.make_repo('proj')
+        os.makedirs(os.path.join(self.mirror, 'real'))
+        os.symlink(os.path.join(self.mirror, 'real'), self.mirror_of(proj))
+        self.claude_session(proj, working=False)
+        self.assertEqual(wd.go(self.cfg, ['t1'], hc=self.hc), 0)
+        real = os.path.join(self.mirror, 'real')
+        self.assertTrue(os.path.exists(os.path.join(self.rhome, '.claude/projects', wd.slug(real), f'{SID}.jsonl')))
+        self.assertTrue(os.path.exists(os.path.join(real, 'a.txt')))
+
+    def test_codex_rollout_is_rewritten_both_ways(self):
+        proj = self.make_repo('proj')
+        agent = self.agent_process()
+        rel = f'2026/11/30/rollout-2026-11-30T09-00-00-{CODEX_ID}.jsonl'
+        lfile = os.path.join(self.lhome, '.codex/sessions', rel)
+        lines = [{'type': 'session_meta', 'payload': {'id': CODEX_ID, 'cwd': proj}},
+                 {'type': 'response_item', 'payload': {'type': 'function_call',
+                                                       'arguments': json.dumps({'workdir': proj})}}]
+        write(lfile, ''.join(json.dumps(x) + '\n' for x in lines))
+        self.hc.add('t1', pid=999999, foreground={'pid': agent.pid, 'cwd': proj}, cwd=proj,
+                    status={'app': 'codex', 'state': 'idle'})
+        self.assertEqual(wd.go(self.cfg, ['t1'], hc=self.hc), 0)
+        rfile = os.path.join(self.rhome, '.codex/sessions', rel)
+        text = read(rfile).decode()
+        self.assertNotIn(proj, text)
+        self.assertIn(self.mirror_of(proj), text)
+        with open(rfile, 'a') as f:
+            f.write(json.dumps({'type': 'event', 'payload': {'cwd': self.mirror_of(proj)}}) + '\n')
+        self.assertEqual(wd.back(self.cfg, [CODEX_ID], hc=self.hc), 0)
+        back = read(lfile).decode()
+        self.assertNotIn(self.mirror, back)
+        self.assertEqual(back.count(proj), 3)
+
+    def test_plain_dir_return_with_conflicts(self):
+        notes = os.path.join(self.work, 'notes')
+        for n in ('f1', 'f2', 'f4'):
+            write(os.path.join(notes, n), f'{n} local\n')
+        write(os.path.join(notes, 'node_modules/x'), 'junk\n')
+        self.claude_session(notes, working=False)
+        self.assertEqual(wd.go(self.cfg, ['t1'], hc=self.hc), 0)
+        rnotes = self.mirror_of(notes)
+        self.assertEqual(sorted(os.listdir(rnotes)), ['f1', 'f2', 'f4'])
+        write(os.path.join(rnotes, 'f1'), 'f1 remote\n')
+        write(os.path.join(rnotes, 'f2'), 'f2 remote\n')
+        write(os.path.join(rnotes, 'f3'), 'f3 remote\n')
+        os.remove(os.path.join(rnotes, 'f4'))
+        write(os.path.join(notes, 'f2'), 'f2 changed here too\n')
+        self.assertEqual(wd.back(self.cfg, [SID], hc=self.hc), 0)
+        self.assertEqual(read(os.path.join(notes, 'f1')), b'f1 remote\n')
+        self.assertEqual(read(os.path.join(notes, 'f2')), b'f2 changed here too\n')
+        self.assertEqual(read(os.path.join(notes, f'f2.warpdrive-{SID[:8]}')), b'f2 remote\n')
+        self.assertEqual(read(os.path.join(notes, 'f3')), b'f3 remote\n')
+        self.assertEqual(read(os.path.join(notes, 'f4')), b'f4 local\n')
+
+    def test_hold_brings_back_when_the_remote_agent_ends(self):
+        proj = self.make_repo('proj')
+        self.claude_session(proj, working=False)
+        self.assertEqual(wd.go(self.cfg, ['t1'], hc=self.hc), 0)
+        rt = wd.load_session(SID)['remote_terminal']
+        self.addCleanup(os.chdir, os.getcwd())
+        self.hc.on_attach = lambda t: self.hc.terms[t].update(state='finished')
+
+        class Exec(Exception):
+            pass
+
+        with mock.patch.object(wd.os, 'execvpe', side_effect=Exec) as ex:
+            with self.assertRaises(Exec):
+                wd.hold(self.cfg, SID[:8], hc=self.hc)
+        self.assertIn(('attach', rt), self.hc.calls)
+        self.assertEqual(ex.call_args[0][1], ['claude', '--resume', SID])
+        self.assertEqual(wd.load_session(SID)['owner'], 'local')
+        self.assertFalse([c for c in self.hc.calls if c[0] == 'run' and '--on' not in c[1]], 'hold resumes it')
+
+    def test_hold_waits_out_a_lock_held_by_another_back(self):
+        proj = self.make_repo('proj')
+        self.claude_session(proj, working=False)
+        self.assertEqual(wd.go(self.cfg, ['t1'], hc=self.hc), 0)
+        self.addCleanup(os.chdir, os.getcwd())
+        self.hc.on_attach = lambda t: self.hc.terms[t].update(state='finished')
+
+        def busy(timeout=120):
+            # lid open's back --all holds the lock past the timeout, and brings the session back meanwhile
+            wd.back(self.cfg, [SID], hc=self.hc)
+            raise wd.WdError('another warpdrive command still holds the lock')
+
+        class Exec(Exception):
+            pass
+
+        with mock.patch.object(wd, 'locked', side_effect=busy), \
+                mock.patch.object(wd.os, 'execvpe', side_effect=Exec) as ex:
+            with self.assertRaises(Exec):
+                wd.hold(self.cfg, SID, hc=self.hc)
+        self.assertEqual(ex.call_args[0][1], ['claude', '--resume', SID])
+
+    def test_lid(self):
+        self.assertEqual(wd.lid(self.cfg, 'closed', True, hc=self.hc), 0)
+        self.assertEqual(self.hc.calls, [])
+        self.assertEqual(json.loads(read(os.path.join(wd.state_dir(), 'lid.json')))['state'], 'closed')
+        proj = self.make_repo('proj')
+        self.claude_session(proj, working=False)
+        self.assertEqual(wd.lid(self.cfg, 'closed', False, hc=self.hc), 0)
+        self.assertEqual(wd.load_session(SID)['trigger'], 'lid')
+        self.assertEqual(wd.lid(self.cfg, 'open', False, hc=self.hc), 0)
+        self.assertEqual(wd.load_session(SID)['owner'], 'local')
+
+
+    SID2 = '22222222-2222-3333-4444-555555555555'
+    SID3 = '33333333-2222-3333-4444-555555555555'
+
+    def test_two_sessions_in_one_repo_back_all(self):
+        proj = self.make_repo('proj')
+        self.claude_session(proj, working=False)
+        self.claude_session(proj, working=False, sid=self.SID2, term='t2')
+        self.assertEqual(wd.go(self.cfg, ['t1', 't2'], hc=self.hc), 0)
+        remote_edit(self.mirror_of(proj))
+        self.assertEqual(wd.back(self.cfg, all_=True, hc=self.hc), 0)
+        self.assertEqual([wd.load_session(x)['owner'] for x in (SID, self.SID2)], ['local', 'local'])
+        self.assertEqual((wd.load_repos()[proj]['owner'], wd.load_repos()[proj]['sessions']), ('local', []))
+        write(os.path.join(proj, 'b.txt'), 'newer here\n')
+        self.claude_session(proj, working=False, sid=self.SID3, term='t3')
+        self.assertEqual(wd.go(self.cfg, ['t3'], hc=self.hc), 0)
+        self.assertEqual(read(os.path.join(self.mirror_of(proj), 'b.txt')), b'newer here\n')
+
+    def test_go_interrupted_before_repos_are_saved(self):
+        proj = self.make_repo('proj')
+        agent, _ = self.claude_session(proj, working=False)
+        with mock.patch.object(wd, 'save_repos', side_effect=KeyboardInterrupt):
+            with self.assertRaises(KeyboardInterrupt):
+                wd.go(self.cfg, ['t1'], hc=self.hc)
+        self.assertIsNone(agent.poll(), 'the local agent keeps running')
+        self.assertFalse([c for c in self.hc.calls if c[0] == 'send'])
+        self.assertEqual(wd.load_session(SID)['owner'], 'local')
+        self.assertIn(('rm', 'spark/t102'), self.hc.calls)
+        # A session whose repo has no record is not "brought back" silently.
+        s = wd.load_session(SID)
+        s.update(owner='remote', repos=[proj], remote_session_file=os.path.join(self.tmp, 'gone.jsonl'))
+        write(s['remote_session_file'], '{}\n')
+        wd.save_session(s)
+        self.assertEqual(wd.back(self.cfg, [SID], hc=self.hc), 1)
+        self.assertEqual(wd.load_session(SID)['owner'], 'remote')
+
+    def test_same_session_from_two_terminals_is_skipped(self):
+        proj = self.make_repo('proj')
+        agent, _ = self.claude_session(proj, working=False)
+        self.hc.add('t2', pid=999999, foreground={'pid': agent.pid, 'cwd': proj}, cwd=proj,
+                    status={'app': 'claude-code', 'state': 'idle'})
+        self.assertEqual(wd.go(self.cfg, ['t1', 't2'], hc=self.hc), 1)
+        self.assertFalse([c for c in self.hc.calls if c[0] in ('run', 'send', 'interrupt')])
+        self.assertIsNone(agent.poll())
+        self.assertIsNone(wd.load_session(SID))
+
+    def test_codex_fallback_does_not_guess(self):
+        proj = self.make_repo('proj')
+        agent = self.agent_process()
+        time.sleep(1.1)  # rollouts written after the process started (ps start times are whole seconds)
+        for n, cid in enumerate([CODEX_ID, CODEX_ID[:-1] + '7']):
+            write(os.path.join(self.lhome, '.codex/sessions/2026/11/30', f'rollout-2026-11-30T09-00-0{n}-{cid}.jsonl'),
+                  json.dumps({'type': 'session_meta', 'payload': {'id': cid, 'cwd': proj}}) + '\n')
+        self.hc.add('t1', pid=999999, foreground={'pid': agent.pid, 'cwd': proj}, cwd=proj,
+                    status={'app': 'codex', 'state': 'idle'})
+        with self.assertRaisesRegex(wd.WdError, 'cannot tell which Codex rollout'):
+            wd.resolve(self.cfg, self.hc, 't1')
+
+    def test_back_when_the_pane_is_not_holding(self):
+        proj = self.make_repo('proj')
+        self.claude_session(proj, working=False)
+        self.assertEqual(wd.go(self.cfg, ['t1'], hc=self.hc), 0)
+        real_get = self.hc.get
+
+        def flaky(t):
+            if t == 't1':
+                raise wd.HcError('hc is restarting')
+            return real_get(t)
+
+        with mock.patch.object(self.hc, 'get', side_effect=flaky):
+            self.assertEqual(wd.back(self.cfg, [SID], hc=self.hc), 0)
+        self.assertEqual(wd.load_session(SID)['owner'], 'local')
+        self.assertFalse([c for c in self.hc.calls if c[0] == 'run' and '--on' not in c[1]],
+                         'hc could not tell: no second local agent')
+
+    def test_back_leaves_a_terminal_that_is_not_ours(self):
+        proj = self.make_repo('proj')
+        self.claude_session(proj, working=True)
+        self.assertEqual(wd.go(self.cfg, ['t1'], hc=self.hc), 0)
+        rt = wd.load_session(SID)['remote_terminal']
+        self.hc.terms[rt].update(name='users-own', labels={}, status={'app': 'claude-code', 'state': 'working'})
+        self.assertEqual(wd.back(self.cfg, [SID], hc=self.hc), 1)
+        self.assertFalse([c for c in self.hc.calls if c[0] in ('interrupt', 'kill', 'keep', 'rm') and c[1] == rt])
+        self.assertEqual(wd.load_session(SID)['owner'], 'remote')
+
+    def test_back_failing_after_the_stop_says_so(self):
+        proj = self.make_repo('proj')
+        self.claude_session(proj, working=False)
+        self.assertEqual(wd.go(self.cfg, ['t1'], hc=self.hc), 0)
+        shutil.rmtree(os.path.join(self.mirror_of(proj), '.git'))
+        self.assertEqual(wd.back(self.cfg, [SID], hc=self.hc), 1)
+        s = wd.load_session(SID)
+        self.assertEqual((s['owner'], s['remote_terminal']), ('remote', None))
+        self.assertTrue(any('stopped' in h['event'] for h in s['history']))
+        self.assertIn('not brought back', sys.stdout.getvalue())
+
+    def test_go_keeps_history(self):
+        proj = self.make_repo('proj')
+        self.claude_session(proj, working=False)
+        self.assertEqual(wd.go(self.cfg, ['t1'], hc=self.hc), 0)
+        self.assertEqual(wd.back(self.cfg, [SID], hc=self.hc), 0)
+        n = len(wd.load_session(SID)['history'])
+        self.claude_session(proj, working=False)
+        self.assertEqual(wd.go(self.cfg, ['t1'], hc=self.hc), 0)
+        self.assertGreater(len(wd.load_session(SID)['history']), n)
+
+    def test_go_refuses_when_a_shared_repo_changed_here(self):
+        proj = self.make_repo('proj')
+        self.claude_session(proj, working=False)
+        self.assertEqual(wd.go(self.cfg, ['t1'], hc=self.hc), 0)
+        write(os.path.join(proj, 'a.txt'), 'edited here meanwhile\n')
+        agent2, _ = self.claude_session(proj, working=False, sid=self.SID2, term='t2')
+        self.assertEqual(wd.go(self.cfg, ['t2'], hc=self.hc), 1)
+        self.assertEqual(wd.load_session(self.SID2)['owner'], 'local')
+        self.assertIsNone(agent2.poll())
+
+    def test_finish_local_types_only_into_a_shell(self):
+        agent = self.agent_process()
+        wrapper = self.agent_process()  # op run -- claude: the wrapper keeps the foreground
+        self.hc.add('t1', pid=999999, foreground={'pid': wrapper.pid})
+        with self.assertRaisesRegex(wd.WdError, 'warpdrive hold'):
+            wd.finish_local(self.hc, {'local_terminal': 't1', 'pid': agent.pid, 'id': SID})
+        self.assertFalse([c for c in self.hc.calls if c[0] == 'send'])
+
+    def test_offline_go_interrupts_nobody(self):
+        proj = self.make_repo('proj')
+        agent, _ = self.claude_session(proj, working=True)
+        with mock.patch.object(wd.Remote, 'home', side_effect=wd.WdError('ssh: connect timed out')):
+            self.assertEqual(wd.go(self.cfg, ['t1'], hc=self.hc), 1)
+        self.assertFalse([c for c in self.hc.calls if c[0] in ('interrupt', 'run')])
+        self.assertIsNone(agent.poll())
+
+# ---------------------------------------------------------------- remote helpers
+
+
+class RemoteSideTests(Base):
+    def test_install_deps(self):
+        repo = self.make_repo()
+        write(os.path.join(repo, 'package-lock.json'), '{}')
+        write(os.path.join(repo, 'yarn.lock'), '')  # second JS lockfile in the same dir: ignored
+        write(os.path.join(repo, 'svc/Cargo.lock'), '')
+        bin_dir = os.path.join(self.tmp, 'bin')
+        calls = os.path.join(self.tmp, 'calls')
+        write(os.path.join(bin_dir, 'npm'), f'#!/bin/sh\necho "npm $*" >> {calls}\nmkdir -p node_modules\n', 0o755)
+        with mock.patch.dict(os.environ, {'PATH': bin_dir + ':/usr/bin:/bin'}):
+            self.assertEqual(wd.install_deps(repo, wd.REGENERABLE), 0)
+            self.assertEqual(wd.install_deps(repo, wd.REGENERABLE), 0)
+            self.assertEqual(read(calls).decode(), 'npm ci\n')
+            write(os.path.join(repo, 'package-lock.json'), '{"changed": true}')
+            wd.install_deps(repo, wd.REGENERABLE)
+        self.assertEqual(read(calls).decode(), 'npm ci\nnpm ci\n')
+
+    def test_launch_sources_env_and_switches_account(self):
+        bin_dir = os.path.join(self.tmp, 'bin')
+        out = os.path.join(self.tmp, 'out')
+        write(os.path.join(bin_dir, 'claude'),
+              f'#!/bin/sh\n{{ echo "$@"; echo "dir=$CLAUDE_CONFIG_DIR"; echo "token=$CLAUDE_CODE_OAUTH_TOKEN"; '
+              f'echo "foo=$FOO"; }} > {out}\n', 0o755)
+        write(os.path.join(self.rhome, '.config/warpdrive/env.sh'), 'export FOO=bar\nexport CLAUDE_CODE_OAUTH_TOKEN=t\n')
+        env = dict(os.environ, HOME=self.rhome, PATH=bin_dir + ':/usr/bin:/bin')
+        subprocess.run([sys.executable, SCRIPT, 'remote', 'launch', '--agent', 'claude-code', '--id', SID,
+                        '--config-dir', '~/.claude-personal', '--prompt', 'carry on'], env=env, check=True)
+        self.assertEqual(read(out).decode().splitlines(),
+                         [f'--resume {SID} carry on', f'dir={self.rhome}/.claude-personal', 'token=', 'foo=bar'])
+
+    def test_setup_remote_is_idempotent(self):
+        self.cfg['env_vars'] = ['WD_TEST_VAR']
+        with mock.patch.dict(os.environ, {'WD_TEST_VAR': "it's set"}):
+            self.assertEqual(wd.setup_remote(self.cfg), 0)
+            self.assertEqual(wd.setup_remote(self.cfg), 0)
+        self.assertTrue(os.access(os.path.join(self.rhome, '.local/bin/warpdrive'), os.X_OK))
+        rc = read(os.path.join(self.rhome, '.bashrc')).decode()
+        self.assertEqual(rc.count('warpdrive/shell.sh'), 2)  # one line: the test and the source
+        shell = read(os.path.join(self.rhome, '.config/warpdrive/shell.sh')).decode()
+        self.assertIn("alias claude-personal='env -u CLAUDE_CODE_OAUTH_TOKEN", shell)
+        env_sh = os.path.join(self.rhome, '.config/warpdrive/env.sh')
+        self.assertEqual(stat.S_IMODE(os.stat(env_sh).st_mode), 0o600)
+        out = subprocess.run(['sh', '-c', f'. {env_sh}; printf %s "$WD_TEST_VAR"'], capture_output=True, text=True)
+        self.assertEqual(out.stdout, "it's set")
+
+    def test_sync_config(self):
+        ldir = os.path.join(self.lhome, '.claude')
+        proj = os.path.join(self.work, 'proj')
+        write(os.path.join(ldir, 'settings.json'), json.dumps({'statusLine': {'command': f'{self.work}/bin/sl.sh'}}))
+        write(os.path.join(ldir, 'CLAUDE.md'), 'be nice\n')
+        write(os.path.join(ldir, 'hooks/pre.sh'), '#!/bin/sh\n', 0o755)
+        write(os.path.join(ldir, 'plugins/m/node_modules/x.js'), 'junk')
+        write(os.path.join(ldir, 'plugins/installed_plugins.json'), '{"version": 2, "plugins": {}}')
+        write(os.path.join(ldir, 'plugins/known_marketplaces.json'), json.dumps(
+            {'gh': {'source': {'source': 'github', 'repo': 'o/r'}}, 'mine': {'source': {'source': 'directory', 'path': '/x'}}}))
+        write(os.path.join(ldir, 'plugins/cache/gh/p/1.0/plugin.json'), '{}')
+        write(os.path.join(ldir, 'plugins/cache/mine/p/1.0/plugin.json'), '{}')
+        write(os.path.join(ldir, 'plugins/marketplaces/gh/README.md'), 'clone\n')
+        write(os.path.join(self.tmp, 'shared-skill/SKILL.md'), 'skill\n')
+        os.makedirs(os.path.join(ldir, 'skills'), exist_ok=True)
+        os.symlink(os.path.join(self.tmp, 'shared-skill'), os.path.join(ldir, 'skills/linked'))
+        write(os.path.join(ldir, 'projects', wd.slug(proj), 'memory/MEMORY.md'), 'local memory\n')
+        write(os.path.join(ldir, 'projects', wd.slug(proj), f'{SID}.jsonl'), '{}\n')
+        write(os.path.join(self.lhome, '.claude.json'), json.dumps(
+            {'mcpServers': {'m': {'command': 'mcp-thing'}}, 'oauthAccount': 'local',
+             'projects': {proj: {'hasTrustDialogAccepted': True, 'allowedTools': ['x'], 'history': ['secret']}}}))
+        rdir = os.path.join(self.rhome, '.claude')
+        rmem = os.path.join(rdir, 'projects', wd.slug(self.mirror_of(proj)), 'memory')
+        write(os.path.join(rmem, 'remote-only.md'), 'from the remote\n')
+        write(os.path.join(self.rhome, '.claude.json'), json.dumps({'oauthAccount': 'remote', 'userID': 'r'}))
+        self.assertEqual(wd.sync_config(self.cfg), 0)
+        self.assertIn(f'{self.mirror}/bin/sl.sh', read(os.path.join(rdir, 'settings.json')).decode())
+        self.assertEqual(read(os.path.join(rdir, 'CLAUDE.md')), b'be nice\n')
+        self.assertTrue(os.access(os.path.join(rdir, 'hooks/pre.sh'), os.X_OK))
+        self.assertFalse(os.path.exists(os.path.join(rdir, 'plugins/m/node_modules')))
+        # Only what the remote cannot download: the lists and plugins from a local-directory marketplace.
+        self.assertTrue(os.path.exists(os.path.join(rdir, 'plugins/installed_plugins.json')))
+        self.assertTrue(os.path.exists(os.path.join(rdir, 'plugins/cache/mine/p/1.0/plugin.json')))
+        self.assertFalse(os.path.exists(os.path.join(rdir, 'plugins/cache/gh')))
+        self.assertFalse(os.path.exists(os.path.join(rdir, 'plugins/marketplaces')))
+        self.assertTrue(os.path.islink(os.path.join(rdir, 'skills/linked')))
+        self.assertEqual(read(os.path.join(rmem, 'MEMORY.md')), b'local memory\n')
+        self.assertFalse(os.path.exists(os.path.join(os.path.dirname(rmem), f'{SID}.jsonl')))
+        self.assertEqual(read(os.path.join(ldir, 'projects', wd.slug(proj), 'memory/remote-only.md')),
+                         b'from the remote\n')
+        rj = json.loads(read(os.path.join(self.rhome, '.claude.json')))
+        self.assertEqual((rj['oauthAccount'], rj['userID']), ('remote', 'r'))
+        self.assertEqual(rj['mcpServers'], {'m': {'command': 'mcp-thing'}})
+        self.assertEqual(rj['projects'][self.mirror_of(proj)],
+                         {'hasTrustDialogAccepted': True, 'allowedTools': ['x']})
+
+    def test_lock_is_exclusive(self):
+        os.makedirs(wd.state_dir(), exist_ok=True)
+        holder = subprocess.Popen([sys.executable, '-c', (
+            'import fcntl,sys,time; f=open(sys.argv[1],"a+"); fcntl.flock(f, fcntl.LOCK_EX); '
+            'print("held", flush=True); time.sleep(5)'), os.path.join(wd.state_dir(), 'lock')],
+            stdout=subprocess.PIPE, text=True)
+        self.addCleanup(lambda: (holder.kill(), holder.wait(), holder.stdout.close()))
+        self.assertEqual(holder.stdout.readline().strip(), 'held')
+        with self.assertRaisesRegex(wd.WdError, 'lock'):
+            with wd.locked(timeout=0.5):
+                pass
+        holder.kill()
+        holder.wait()
+        with wd.locked(timeout=2):
+            pass
+
+
+# ---------------------------------------------------------------- checks on what comes from outside
+
+
+class TrustTests(Base):
+    def test_remote_snapshot_is_checked(self):
+        root = self.make_repo()
+        good = wd.snapshot(root)
+        self.assertEqual(wd.checked_snapshot(root, good), good)
+        for bad in ({'worktree': '--output=/tmp/x'}, {'head': 'HEAD'}, {'branch': 'a..b'}, {'branch': '-x'}):
+            with self.subTest(bad), self.assertRaises(wd.WdError):
+                wd.checked_snapshot(root, dict(good, **bad))
+
+    def test_remote_paths_stay_inside(self):
+        root = os.path.join(self.work, 'proj')
+        staged = os.path.join(self.tmp, 'staged')
+        write(os.path.join(staged, 'x'), 'x\n')
+        for rel in ('../outside', '/etc/x', 'a/../../b', 'a\nb'):
+            with self.subTest(rel), self.assertRaises(wd.WdError):
+                wd.place_back(root, [rel], staged, {}, 'abcd1234')
+        self.assertFalse(os.path.exists(os.path.join(self.work, 'outside')))
+        # Nor through a symlinked directory.
+        os.makedirs(root)
+        os.symlink(self.tmp, os.path.join(root, 'link'))
+        write(os.path.join(staged, 'link/evil'), 'x\n')
+        self.assertEqual(wd.place_back(root, ['link/evil'], staged, {}, 'abcd1234'), ([], []))
+        self.assertFalse(os.path.exists(os.path.join(self.tmp, 'evil')))
+
+    def test_regenerable(self):
+        names = wd.REGENERABLE
+        for rel, want in (('pkg.egg-info/PKG-INFO', True), ('.yarn/cache/x.zip', True), ('.yarn/releases/y.js', False),
+                          ('_build/dev/lib.beam', True), ('src/.env', False), ('deps/x', False)):
+            with self.subTest(rel):
+                self.assertEqual(wd.is_regenerable(rel, names), want)
+        repo = self.make_repo()
+        write(os.path.join(repo, '.gitignore'), 'deps/\n*.dat2\n')
+        write(os.path.join(repo, 'mix.lock'), '')
+        write(os.path.join(repo, 'deps/jason/mix.exs'), 'x')
+        write(os.path.join(repo, 'small.dat2'), b'x' * 10)
+        write(os.path.join(repo, 'large.dat2'), b'x' * 900000)
+        write(os.path.join(repo, 'large2.dat2'), b'x' * 900000)
+        files, dropped = wd.ignored_manifest(repo, names, 1, total_mb=1)
+        self.assertEqual(sorted(files), ['large.dat2', 'small.dat2'])
+        self.assertTrue(any('large2.dat2' in d and 'total' in d for d in dropped), dropped)
+
+    def test_bad_session_id_and_config_values(self):
+        agent = self.agent_process()
+        write(os.path.join(self.lhome, '.claude/sessions', f'{agent.pid}.json'),
+              json.dumps({'pid': agent.pid, 'sessionId': 'x; rm -rf ~', 'cwd': self.work}))
+        self.hc.add('t1', foreground={'pid': agent.pid}, status={'app': 'claude-code', 'state': 'idle'})
+        with self.assertRaisesRegex(wd.WdError, 'unexpected Claude session id'):
+            wd.resolve(self.cfg, self.hc, 't1')
+        cfgp = wd.config_path()
+        good = read(cfgp)
+        for patch in ({'env_vars': ['A;B']}, {'accounts': [{'name': 'x y', 'local_dir': '~/.c', 'local_json': '~/.j'}]}):
+            with self.subTest(patch):
+                write(cfgp, json.dumps(dict(json.loads(good), **patch)))
+                with self.assertRaises(wd.WdError):
+                    wd.load_config()
+        write(cfgp, json.dumps({k: v for k, v in json.loads(good).items() if k != 'accounts'}))
+        self.assertEqual(wd.load_config()['remote']['home_links'], ['.claude', '.codex'])
+
+    def test_timeouts_and_missing_hc(self):
+        with self.assertRaisesRegex(wd.WdError, 'no answer'):
+            wd.run(['sleep', '5'], timeout=0.3)
+        with mock.patch.dict(os.environ, {'PATH': self.tmp}):
+            with self.assertRaisesRegex(wd.HcError, 'hc not found'):
+                wd.Hc().get('t1')
+
+    def test_rsync_paths_with_spaces_and_quotes(self):
+        bin_dir = os.path.join(self.tmp, 'bin')
+        # Stands in for ssh as sshd runs it: the remote command goes through a shell.
+        write(os.path.join(bin_dir, 'ssh'), '#!/bin/sh\nwhile [ "$1" = -o ]; do shift 2; done\nshift\nexec sh -c "$*"\n', 0o755)
+        cfg = json.loads(json.dumps(self.cfg))
+        cfg['remote'].update(ssh='fakehost')
+        remote = wd.Remote(cfg)
+        src = os.path.join(self.tmp, 'src')
+        write(os.path.join(src, 'f.txt'), 'hello\n')
+        dst = os.path.join(self.tmp, "my repo", "it's $(touch pwned)")
+        os.makedirs(dst)
+        back = os.path.join(self.tmp, 'back')
+        with mock.patch.dict(os.environ, {'PATH': bin_dir + ':' + os.environ['PATH']}):
+            wd.push_files(remote, src, ['f.txt'], dst)
+            wd.pull_files(remote, dst, ['f.txt'], back)
+        self.assertEqual(read(os.path.join(dst, 'f.txt')), b'hello\n')
+        self.assertEqual(read(os.path.join(back, 'f.txt')), b'hello\n')
+        self.assertFalse(os.path.exists(os.path.join(self.tmp, 'pwned')))
+
+
+if __name__ == '__main__':
+    unittest.main()

@@ -222,7 +222,7 @@ owned remotely):
    - codex: copy the rollout to the same relative path under the remote ~/.codex/sessions,
      applying path_map to its contents when the map is not the identity.
 7. Start it on the remote:
-   `hc run --on <hc_machine> --bg --name wd-<id8> --outlive-parent --no-parent --keep --cwd <remote cwd> --label warpdrive=<id> warpdrive remote launch --account A --agent X --id ID [--continue]`
+   `hc run --on <hc_machine> --bg --name wd-<id8> --outlive-parent --no-parent --cwd <remote cwd> --label warpdrive=<id> warpdrive remote launch --account A --agent X --id ID [--continue]`
    `remote launch` sources ~/.config/warpdrive/env.sh, sets CLAUDE_CONFIG_DIR for non-default
    accounts (unset CLAUDE_CODE_OAUTH_TOKEN), and execs `claude --resume ID [PROMPT]` or
    `codex resume ID [PROMPT]`. PROMPT (only when was_working): "warpdrive moved this session
