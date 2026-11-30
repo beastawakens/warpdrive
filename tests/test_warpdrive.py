@@ -1,4 +1,6 @@
 """Tests for ./warpdrive. No network: the remote is a temp dir ("local remote" mode)."""
+import argparse
+import fcntl
 import importlib.machinery
 import io
 import importlib.util
@@ -9,7 +11,9 @@ import stat
 import subprocess
 import sys
 import tempfile
+import threading
 import time
+import _thread
 import unittest
 from unittest import mock
 
@@ -732,6 +736,29 @@ class SnapshotTests(Base):
         self.assertFalse(os.path.exists(os.path.join(notes, 'secret.md')))
         self.assertTrue(os.path.exists(os.path.join(notes, 'secret.md.warpdrive-abcd1234')))
 
+    def test_conflict_copies_are_never_overwritten(self):
+        notes = os.path.join(self.work, 'notes')
+        write(os.path.join(notes, 'f'), 'local\n')
+        manifest = wd.sync_plain(self.cfg, self.remote, notes)
+        rnotes = self.mirror_of(notes)
+        copy = os.path.join(notes, 'f.warpdrive-abcd1234')
+
+        def pull(remote_text):
+            write(os.path.join(rnotes, 'f'), remote_text)
+            rfiles = self.remote.json(['manifest', rnotes], wd.ignored_payload(self.cfg))['files']
+            return wd.pull_changed(self.remote, notes, rnotes, rfiles, manifest, 'abcd1234', 'files')
+
+        write(os.path.join(notes, 'f'), 'changed here\n')
+        msgs = pull('remote 1\n')
+        self.assertEqual(read(copy), b'remote 1\n')
+        self.assertTrue(msgs[0].endswith('the remote copy is f.warpdrive-abcd1234'), msgs)
+        write(copy, 'my edits to the copy\n')
+        msgs = pull('remote 2\n')  # a retry, or a later return
+        self.assertEqual(read(copy), b'my edits to the copy\n')
+        self.assertEqual(read(copy + '-2'), b'remote 2\n')
+        self.assertTrue(msgs[0].endswith('the remote copy is f.warpdrive-abcd1234-2'), msgs)
+        self.assertEqual(sorted(os.listdir(notes)), ['f', 'f.warpdrive-abcd1234', 'f.warpdrive-abcd1234-2'])
+
 
 # ---------------------------------------------------------------- sessions, go and back end to end
 
@@ -752,6 +779,10 @@ class EndToEndTests(Base):
         self.hc.add(term, pid=999999, foreground={'pid': agent.pid, 'cwd': cwd}, cwd=cwd,
                     status={'app': 'claude-code', 'state': 'working' if working else 'idle'})
         return agent, sfile
+
+    def live_agents(self, sid):
+        return [a for a, x in self.hc.terms.items() if (x.get('labels') or {}).get('warpdrive') == sid
+                and x['state'] == 'live']
 
     def test_go_and_back(self):
         proj = self.make_repo('proj')
@@ -794,6 +825,9 @@ class EndToEndTests(Base):
         repos = wd.load_repos()
         self.assertEqual(repos[proj]['owner'], 'remote')
         self.assertEqual(repos[proj]['sessions'], [SID])
+        logged = read(os.path.join(wd.state_dir(), 'warpdrive.log')).decode()
+        for phase in ('go: planned', f'go: synced {proj}', 'placed', 'started on spark', 'stopped here'):
+            self.assertIn(phase, logged)
 
         # A second go refuses: the remote owns it.
         agent2, _ = self.claude_session(proj)
@@ -945,7 +979,12 @@ class EndToEndTests(Base):
         self.addCleanup(os.chdir, os.getcwd())
         self.hc.on_attach = lambda t: self.hc.terms[t].update(state='finished')
 
+        real_locked, seen = wd.locked, []
+
         def busy(timeout=120):
+            if seen:
+                return real_locked(timeout)
+            seen.append(1)
             # lid open's back --all holds the lock past the timeout, and brings the session back meanwhile
             wd.back(self.cfg, [SID], hc=self.hc)
             raise wd.WdError('another warpdrive command still holds the lock')
@@ -958,6 +997,35 @@ class EndToEndTests(Base):
             with self.assertRaises(Exec):
                 wd.hold(self.cfg, SID, hc=self.hc)
         self.assertEqual(ex.call_args[0][1], ['claude', '--resume', SID])
+
+    def test_hold_resumes_only_under_the_lock(self):
+        # back holds the lock while it decides whether to start a new local terminal; hold must decide
+        # under the same lock, or both start the agent.
+        proj = self.make_repo('proj')
+        self.claude_session(proj, working=False)
+        self.assertEqual(wd.go(self.cfg, ['t1'], hc=self.hc), 0)
+        s = wd.load_session(SID)
+        s['owner'] = 'local'
+        wd.save_session(s)
+        self.addCleanup(os.chdir, os.getcwd())
+
+        class Exec(Exception):
+            pass
+
+        def at_exec(*a):
+            with open(os.path.join(wd.state_dir(), 'lock'), 'a+') as f:
+                try:
+                    fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    fcntl.flock(f, fcntl.LOCK_UN)
+                    held = False
+                except BlockingIOError:
+                    held = True
+            raise Exec(held)
+
+        with mock.patch.object(wd.os, 'execvpe', side_effect=at_exec):
+            with self.assertRaises(Exec) as cm:
+                wd.hold(self.cfg, SID, hc=self.hc)
+        self.assertTrue(cm.exception.args[0], 'the lock is held when hold starts the agent')
 
     def test_lid(self):
         self.assertEqual(wd.lid(self.cfg, 'closed', True, hc=self.hc), 0)
@@ -1105,6 +1173,140 @@ class EndToEndTests(Base):
         self.assertFalse([c for c in self.hc.calls if c[0] in ('interrupt', 'run')])
         self.assertIsNone(agent.poll())
 
+    def test_go_interrupted_while_saving_a_session(self):
+        proj, proj2 = self.make_repo('proj'), self.make_repo('proj2')
+        agent, _ = self.claude_session(proj, working=False)
+        agent2, _ = self.claude_session(proj2, working=False, sid=self.SID2, term='t2')
+        real_save = wd.save_session
+
+        def save(s):
+            if s['id'] == self.SID2 and s.get('owner') == 'remote':
+                raise KeyboardInterrupt
+            real_save(s)
+
+        with mock.patch.object(wd, 'save_session', side_effect=save):
+            with self.assertRaises(KeyboardInterrupt):
+                wd.go(self.cfg, ['t1', 't2'], hc=self.hc)
+        # The first handover was complete: it stands.
+        self.assertEqual(wd.load_session(SID)['owner'], 'remote')
+        agent.wait(timeout=2)
+        self.assertEqual(wd.load_repos()[proj]['sessions'], [SID])
+        # The second was not: its remote agent is stopped, its repo record and baseline pin are gone.
+        self.assertTrue(any(f'warpdrive={self.SID2}' in c[1] for c in self.hc.calls if c[0] == 'run'))
+        self.assertFalse(self.live_agents(self.SID2))
+        self.assertTrue(self.live_agents(SID))
+        self.assertIsNone(agent2.poll(), 'the local agent keeps running')
+        self.assertEqual(wd.load_session(self.SID2)['owner'], 'local')
+        self.assertNotIn(proj2, wd.load_repos())
+        self.assertEqual(g(proj2, 'for-each-ref', 'refs/warpdrive/base'), '')
+
+    def test_local_agent_not_stopped_rolls_back(self):
+        proj = self.make_repo('proj')
+        agent, _ = self.claude_session(proj, working=False)
+        real_get = self.hc.get
+
+        def flaky(t):  # hc fails once go starts stopping the local agent
+            if t == 't1' and (wd.load_session(SID) or {}).get('owner') == 'remote':
+                raise wd.HcError('hc is restarting')
+            return real_get(t)
+
+        with mock.patch.object(self.hc, 'get', side_effect=flaky):
+            self.assertEqual(wd.go(self.cfg, ['t1'], hc=self.hc), 1)
+        self.assertIsNone(agent.poll(), 'the local agent keeps running')
+        s = wd.load_session(SID)
+        self.assertEqual((s['owner'], s['remote_terminal']), ('local', None))
+        self.assertTrue(any(f'warpdrive={SID}' in c[1] for c in self.hc.calls if c[0] == 'run'))
+        self.assertFalse(self.live_agents(SID), 'the remote agent is stopped')
+        self.assertEqual(wd.load_repos(), {})
+        self.assertEqual(g(proj, 'for-each-ref', 'refs/warpdrive/base'), '')
+        self.assertFalse([c for c in self.hc.calls if c[0] == 'send'])
+
+    def test_hold_not_typed_keeps_the_handover(self):
+        proj = self.make_repo('proj')
+        agent, _ = self.claude_session(proj, working=False)
+        with mock.patch.object(self.hc, 'send', side_effect=wd.HcError('hc is restarting')):
+            self.assertEqual(wd.go(self.cfg, ['t1'], hc=self.hc), 0)
+        agent.wait(timeout=2)
+        self.assertEqual(wd.load_session(SID)['owner'], 'remote')
+        self.assertIn('was not switched to hold', sys.stdout.getvalue())
+
+    def test_go_skips_a_session_it_could_not_interrupt(self):
+        proj = self.make_repo('proj')
+        agent, _ = self.claude_session(proj, working=True)
+        agent2, _ = self.claude_session(proj, working=False, sid=self.SID2, term='t2')
+        with mock.patch.object(self.hc, 'interrupt', side_effect=wd.HcError('hc is restarting')):
+            self.assertEqual(wd.go(self.cfg, ['t1', 't2'], hc=self.hc), 1)
+        self.assertIsNone(agent.poll())
+        self.assertIsNone(agent2.poll(), 'shares the repo with an agent still working: stays too')
+        self.assertFalse([c for c in self.hc.calls if c[0] == 'run'])
+        self.assertFalse(os.path.exists(self.mirror_of(proj)), 'the repo was never snapshotted')
+        self.assertEqual([wd.load_session(x)['owner'] for x in (SID, self.SID2)], ['local', 'local'])
+
+    def busy_and_unplanned(self, busy_cwd, other_cwd):
+        agent, _ = self.claude_session(busy_cwd, working=True)
+        self.claude_session(other_cwd, working=False, sid=self.SID2, term='t2')
+        real_plan = wd.plan
+
+        def plan(cfg, s):  # the working agent deleted a file while go walked its folder
+            if s['id'] == SID:
+                raise FileNotFoundError(2, 'No such file', os.path.join(busy_cwd, 'tmp.swp'))
+            real_plan(cfg, s)
+
+        with mock.patch.object(self.hc, 'interrupt', side_effect=wd.HcError('hc is restarting')), \
+                mock.patch.object(wd, 'plan', side_effect=plan):
+            self.assertEqual(wd.go(self.cfg, ['t1', 't2'], hc=self.hc), 1)
+        self.assertFalse([c for c in self.hc.calls if c[0] == 'run'])
+        self.assertFalse(os.path.exists(self.mirror_of(other_cwd)), 'snapshotted while an agent works in it')
+        self.assertEqual(wd.load_session(self.SID2)['owner'], 'local')
+        self.assertIsNone(agent.poll())
+
+    def test_go_guards_the_repo_of_a_busy_session_it_could_not_plan(self):
+        proj = self.make_repo('proj')
+        os.makedirs(os.path.join(proj, 'src'))
+        self.busy_and_unplanned(os.path.join(proj, 'src'), proj)
+
+    def test_go_guards_the_plain_dir_of_a_busy_session_it_could_not_plan(self):
+        notes = os.path.join(self.work, 'notes')
+        write(os.path.join(notes, 'x.md'), 'hi\n')
+        self.busy_and_unplanned(notes, notes)
+
+    def test_go_interrupted_while_starting_on_the_remote(self):
+        proj = self.make_repo('proj')
+        agent, _ = self.claude_session(proj, working=False)
+        real_launch = wd.launch
+
+        def launch(*a, **k):  # Ctrl-C while go waits for the remote agent to start
+            real_launch(*a, **k)
+            _thread.interrupt_main()
+            time.sleep(0.5)
+
+        with mock.patch.object(wd, 'launch', side_effect=launch):
+            with self.assertRaises(KeyboardInterrupt):
+                wd.go(self.cfg, ['t1'], hc=self.hc)
+        self.assertTrue(any(f'warpdrive={SID}' in c[1] for c in self.hc.calls if c[0] == 'run'))
+        self.assertFalse(self.live_agents(SID), 'the remote agent is stopped')
+        self.assertIsNone(agent.poll(), 'the local agent keeps running')
+        self.assertEqual(wd.load_session(SID)['owner'], 'local')
+        self.assertEqual(wd.load_repos(), {})
+        self.assertEqual(g(proj, 'for-each-ref', 'refs/warpdrive/base'), '')
+
+    def test_back_leaves_a_repo_another_running_session_uses(self):
+        proj = self.make_repo('proj')
+        self.claude_session(proj, working=False)
+        self.claude_session(proj, working=False, sid=self.SID2, term='t2')
+        self.assertEqual(wd.go(self.cfg, ['t1', 't2'], hc=self.hc), 0)
+        rproj = self.mirror_of(proj)
+        remote_edit(rproj)
+        before = fingerprint(proj)
+        self.assertEqual(wd.back(self.cfg, [SID], hc=self.hc), 0)
+        self.assertEqual(wd.load_session(SID)['owner'], 'local')
+        self.assertEqual(fingerprint(proj), before, 'SID2 may still be editing it there')
+        self.assertEqual((wd.load_repos()[proj]['owner'], wd.load_repos()[proj]['sessions']), ('remote', [self.SID2]))
+        self.assertIn('still runs', sys.stdout.getvalue())
+        self.assertEqual(wd.back(self.cfg, [self.SID2], hc=self.hc), 0)
+        self.assertEqual(repo_state(proj), repo_state(rproj))
+        self.assertEqual(wd.load_repos()[proj]['owner'], 'local')
+
 # ---------------------------------------------------------------- remote helpers
 
 
@@ -1198,6 +1400,78 @@ class RemoteSideTests(Base):
         self.assertEqual(rj['projects'][self.mirror_of(proj)],
                          {'hasTrustDialogAccepted': True, 'allowedTools': ['x']})
 
+    def test_sync_config_copies_links_when_paths_differ(self):
+        ldir, rdir = os.path.join(self.lhome, '.claude'), os.path.join(self.rhome, '.claude')
+        dot = os.path.join(self.tmp, 'dotfiles')
+        write(os.path.join(ldir, 'CLAUDE.md'), 'be nice\n')
+        write(os.path.join(dot, 'settings.json'), json.dumps({'statusLine': {'command': f'{self.work}/bin/sl.sh'}}))
+        write(os.path.join(dot, 'style.md'), 'style\n')
+        os.symlink(os.path.join(dot, 'settings.json'), os.path.join(ldir, 'settings.json'))
+        os.makedirs(os.path.join(ldir, 'skills'))
+        os.symlink(os.path.join(dot, 'style.md'), os.path.join(ldir, 'skills/style.md'))
+        os.symlink('../CLAUDE.md', os.path.join(ldir, 'skills/rel.md'))
+        os.symlink(os.path.join(ldir, 'CLAUDE.md'), os.path.join(ldir, 'skills/abs.md'))
+        self.assertEqual(wd.sync_config(self.cfg), 0)
+        self.assertFalse(os.path.islink(os.path.join(rdir, 'settings.json')))
+        self.assertIn(f'{self.mirror}/bin/sl.sh', read(os.path.join(rdir, 'settings.json')).decode())
+        self.assertFalse(os.path.islink(os.path.join(rdir, 'skills/style.md')))
+        self.assertEqual(read(os.path.join(rdir, 'skills/style.md')), b'style\n')
+        self.assertEqual(os.readlink(os.path.join(rdir, 'skills/rel.md')), '../CLAUDE.md')
+        self.assertFalse(os.path.islink(os.path.join(rdir, 'skills/abs.md')), 'a local absolute path means nothing there')
+        self.assertEqual(read(os.path.join(rdir, 'skills/abs.md')), b'be nice\n')
+
+    def test_memory_pull_never_follows_links(self):
+        ldir, rdir = os.path.join(self.lhome, '.claude'), os.path.join(self.rhome, '.claude')
+        proj, proj2 = os.path.join(self.work, 'proj'), os.path.join(self.work, 'proj2')
+        rmem = os.path.join(rdir, 'projects', wd.slug(self.mirror_of(proj)), 'memory')
+        secret = os.path.join(self.tmp, 'id_ed25519')
+        write(secret, 'PRIVATE KEY\n')
+        write(os.path.join(rmem, 'ok.md'), 'fine\n')
+        os.symlink(secret, os.path.join(rmem, 'leak.md'))
+        # Here, a project dir that is a link to somewhere else.
+        outside = os.path.join(self.tmp, 'outside')
+        os.makedirs(outside)
+        os.makedirs(os.path.join(ldir, 'projects'))
+        os.symlink(outside, os.path.join(ldir, 'projects', wd.slug(proj2)))
+        write(os.path.join(rdir, 'projects', wd.slug(self.mirror_of(proj2)), 'memory/x.md'), 'x\n')
+        wd.sync_memory(self.cfg, self.remote, ldir, rdir)
+        lmem = os.path.join(ldir, 'projects', wd.slug(proj), 'memory')
+        self.assertEqual(read(os.path.join(lmem, 'ok.md')), b'fine\n')
+        self.assertFalse(os.path.lexists(os.path.join(lmem, 'leak.md')), 'a remote link must not copy a local secret')
+        self.assertFalse(os.path.exists(os.path.join(outside, 'memory/x.md')))
+
+    def test_trust_keeps_entries_written_in_parallel(self):
+        p = os.path.join(self.tmp, 'account.json')
+        real_read = wd.read_json
+
+        def slow(path, default=None):  # widen the read-modify-write window
+            d = real_read(path, default)
+            time.sleep(0.2)
+            return d
+
+        with mock.patch.object(wd, 'read_json', side_effect=slow):
+            ts = [threading.Thread(target=wd.r_trust, args=(argparse.Namespace(json=p, path=f'/p{i}'),))
+                  for i in range(4)]
+            for t in ts:
+                t.start()
+            for t in ts:
+                t.join()
+        self.assertEqual(sorted(json.loads(read(p))['projects']), ['/p0', '/p1', '/p2', '/p3'])
+
+    def test_trust_takes_claude_codes_config_lock(self):
+        p = os.path.join(self.tmp, '.claude.json')
+        os.mkdir(p + '.lock')  # Claude Code is saving its config (proper-lockfile makes this directory)
+        threading.Timer(0.3, os.rmdir, [p + '.lock']).start()
+        t = time.time()
+        wd.r_trust(argparse.Namespace(json=p, path='/p'))
+        self.assertGreater(time.time() - t, 0.25, 'waited for Claude to finish')
+        self.assertFalse(os.path.lexists(p + '.lock'), 'leaves nothing that blocks the next Claude save')
+        write(p + '.lock', '')  # left by an older warpdrive
+        os.utime(p + '.lock', (time.time() - 60,) * 2)
+        wd.r_trust(argparse.Namespace(json=p, path='/q'))
+        self.assertEqual(sorted(json.loads(read(p))['projects']), ['/p', '/q'])
+        self.assertFalse(os.path.lexists(p + '.lock'))
+
     def test_lock_is_exclusive(self):
         os.makedirs(wd.state_dir(), exist_ok=True)
         holder = subprocess.Popen([sys.executable, '-c', (
@@ -1255,9 +1529,25 @@ class TrustTests(Base):
         write(os.path.join(repo, 'small.dat2'), b'x' * 10)
         write(os.path.join(repo, 'large.dat2'), b'x' * 900000)
         write(os.path.join(repo, 'large2.dat2'), b'x' * 900000)
-        files, dropped = wd.ignored_manifest(repo, names, 1, total_mb=1)
+        with mock.patch.object(wd, 'file_sig', wraps=wd.file_sig) as sig:
+            files, dropped = wd.ignored_manifest(repo, names, 1, total_mb=1)
         self.assertEqual(sorted(files), ['large.dat2', 'small.dat2'])
         self.assertTrue(any('large2.dat2' in d and 'total' in d for d in dropped), dropped)
+        self.assertEqual(sorted(os.path.basename(c[0][0]) for c in sig.call_args_list), ['large.dat2', 'small.dat2'],
+                         'files over the total are never read')
+
+    def test_credentials_never_reach_logs(self):
+        url = 'https://user:s3cr3t-token@127.0.0.1:9/x.git'
+        out = self.remote.run(['ensure-repo', os.path.join(self.mirror, 'cloned'), url])
+        self.assertIn('clone of https://127.0.0.1:9/x.git', out)
+        rlog = read(os.path.join(self.rhome, '.local/state/warpdrive/warpdrive.log')).decode()
+        self.assertIn('clone of https://127.0.0.1:9/x.git', rlog)
+        with self.assertRaises(wd.WdError) as cm:
+            wd.run(['git', 'ls-remote', url], env=wd.GIT_ENV)
+        wd.say(f'origin {url}')
+        for text in (out, rlog, str(cm.exception), sys.stdout.getvalue(),
+                     read(os.path.join(wd.state_dir(), 'warpdrive.log')).decode()):
+            self.assertNotIn('s3cr3t', text)
 
     def test_bad_session_id_and_config_values(self):
         agent = self.agent_process()

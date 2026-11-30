@@ -86,9 +86,10 @@ func onPower(_ ref: UnsafeMutableRawPointer?, _ svc: io_service_t, _ msg: natura
         IOAllowPowerChange(rootPort, id)
     case 0xe0000280:   // kIOMessageSystemWillSleep
         log("will sleep")
-        // Hold sleep (up to 20 s) while a handover runs, whether the angle or this fallback started it:
-        // sleeping mid-handover leaves agents interrupted and the lock held.
-        let deadline = Date().addingTimeInterval(20)
+        // Hold sleep (up to 28 s; Apple allows about 30) while a handover runs, whether the angle or this
+        // fallback started it: sleeping mid-handover leaves agents interrupted and the lock held. Measured
+        // handovers take 14 s idle and 22 s mid-task.
+        let deadline = Date().addingTimeInterval(28)
         func waitChild() { while let c = child, c.isRunning, Date() < deadline { RunLoop.current.run(until: Date().addingTimeInterval(0.1)) } }
         waitChild()
         if !handedOver || pending == "closed" {

@@ -24,7 +24,7 @@ import sys
 import tempfile
 import threading
 import time
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ThreadPoolExecutor, wait as wait_all
 
 VERSION = '0.1.0'
 SCRIPT = os.path.realpath(__file__)
@@ -71,6 +71,10 @@ class FFRefused(WdError):
     """The fast-forward could not start; nothing local was changed."""
 
 
+class NotStopped(WdError):
+    """go 8 failed before the local agent was stopped: it still runs here."""
+
+
 # ---------------------------------------------------------------- basics
 
 _log_lock = threading.Lock()
@@ -88,7 +92,13 @@ def now_iso():
     return time.strftime('%Y-%m-%dT%H:%M:%S%z')
 
 
+def no_creds(text):
+    """URLs without their user:token@ part, so tokens in an origin never reach a log or the screen."""
+    return re.sub(r'([a-zA-Z][\w+.-]*://)[^/@\s]+@', r'\1', str(text))
+
+
 def log(msg):
+    msg = no_creds(msg)
     with _log_lock:
         try:
             os.makedirs(state_dir(), exist_ok=True)
@@ -100,7 +110,14 @@ def log(msg):
 
 def say(msg):
     log(msg)
-    print(msg, flush=True)
+    print(no_creds(msg), flush=True)
+
+
+def lap(what, t0):
+    """Log how long a step took (to find slow steps in a handover); returns now for the next step."""
+    t = time.time()
+    log(f'{what}: {t - t0:.1f} s')
+    return t
 
 
 def run(cmd, cwd=None, env=None, input=None, check=True, timeout=None):
@@ -110,14 +127,14 @@ def run(cmd, cwd=None, env=None, input=None, check=True, timeout=None):
         full_env.update(env)
     # stdin is closed unless we feed it: ssh must never eat keystrokes meant for the hold pane.
     extra = {'input': input} if input is not None else {'stdin': subprocess.DEVNULL}
-    shown = ' '.join(c for c in cmd if not c.startswith('core.hooksPath') and c != '-c')[:120]
+    shown = no_creds(' '.join(c for c in cmd if not c.startswith('core.hooksPath') and c != '-c'))[:120]
     try:
         p = subprocess.run(cmd, cwd=cwd, env=full_env, capture_output=True, text=True, timeout=timeout, **extra)
     except subprocess.TimeoutExpired:
         raise WdError(f'{shown}: no answer after {timeout} s')
     if check and p.returncode != 0:
         lines = (p.stderr or p.stdout or '').strip().splitlines()
-        raise WdError(f'{shown}: {lines[-1] if lines else "exit %d" % p.returncode}')
+        raise WdError(f'{shown}: {no_creds(lines[-1]) if lines else "exit %d" % p.returncode}')
     return p
 
 
@@ -181,7 +198,7 @@ def locked(timeout=120):
 def notify(cfg, msg):
     say(msg)
     if cfg.get('notify') and sys.platform == 'darwin' and shutil.which('osascript'):
-        script = 'display notification %s with title "warpdrive"' % json.dumps(msg)
+        script = 'display notification %s with title "warpdrive"' % json.dumps(no_creds(msg))
         run(['osascript', '-e', script], check=False)
 
 
@@ -385,18 +402,19 @@ def pull_files(remote, src_root, rels, dst_root):
         os.unlink(f.name)
 
 
-def push_mapped(remote, src_root, items, dst_root, transform=None, pairs=None, update=False):
-    """items: (src_rel, dst_rel) pairs. Stages a copy when names or contents must change."""
+def push_mapped(remote, src_root, items, dst_root, transform=None, pairs=None, update=False, follow=False):
+    """items: (src_rel, dst_rel) pairs. Stages a copy when names or contents must change.
+    follow: copy what links point at, never the links."""
     if not items:
         return
     if all(a == b for a, b in items) and transform is None:
-        push_files(remote, src_root, [a for a, _ in items], dst_root, update)
+        push_files(remote, src_root, [a for a, _ in items], dst_root, update, follow)
         return
     with tempfile.TemporaryDirectory() as td:
         for a, b in items:
             src, dst = os.path.join(src_root, a), os.path.join(td, b)
             os.makedirs(os.path.dirname(dst), exist_ok=True)
-            if os.path.islink(src):
+            if os.path.islink(src) and not follow:
                 os.symlink(os.readlink(src), dst)  # copy links as links, as rsync -l does
             elif transform and transform(a):
                 with open(src, errors='surrogateescape') as f:
@@ -460,7 +478,8 @@ class Hc:
         return self.call('run', *args)
 
     def interrupt(self, t):
-        return self.call('interrupt', t)
+        # hc watches 10 s for an effect by default; the lid gives us about 28 s for everything.
+        return self.call('interrupt', t, '--timeout', '3')
 
     def kill(self, t):
         return self.call('kill', t)
@@ -831,8 +850,8 @@ def walk_files(root, rel_dir, names):
                 yield os.path.relpath(os.path.join(d, f), root)
 
 
-def build_manifest(root, rels, max_mb):
-    files, dropped = {}, []
+def build_manifest(root, rels, max_mb, total_mb=None):
+    sizes, dropped = [], []
     for rel in rels:
         p = os.path.join(root, rel)
         try:
@@ -844,7 +863,18 @@ def build_manifest(root, rels, max_mb):
         if stat.S_ISREG(st.st_mode) and st.st_size > max_mb * 1024 * 1024:
             dropped.append(f'{rel} (over {max_mb} MB)')
             continue
-        files[rel] = file_sig(p)
+        sizes.append((st.st_size, rel))
+    # Choose by size before hashing: a big ignored data dir must not cost gigabytes of reads.
+    files, room = {}, total_mb * 1024 * 1024 if total_mb else float('inf')
+    for size, rel in sorted(sizes):  # smallest first: keep the most files
+        room -= size
+        if room < 0:
+            dropped.append(f'{rel} (over the {total_mb} MB total)')
+            continue
+        try:
+            files[rel] = file_sig(os.path.join(root, rel))
+        except FileNotFoundError:  # rotated or deleted since it was listed
+            dropped.append(f'{rel} (gone while listing)')
     return files, dropped
 
 
@@ -864,14 +894,7 @@ def ignored_manifest(repo, names, max_mb, total_mb=None):
             rels.extend(walk_files(repo, e, names))
         else:
             rels.append(e)
-    files, big = build_manifest(repo, rels, max_mb)
-    if total_mb:
-        room = total_mb * 1024 * 1024
-        for rel in sorted(files, key=lambda r: files[r][0]):  # smallest first: keep the most files
-            room -= files[rel][0]
-            if room < 0:
-                big.append(f'{rel} (over the {total_mb} MB total)')
-                del files[rel]
+    files, big = build_manifest(repo, rels, max_mb, total_mb)
     return files, dropped + big
 
 
@@ -879,18 +902,23 @@ def dir_manifest(root, names, max_mb):
     return build_manifest(root, list(walk_files(root, '', names)), max_mb)
 
 
+def link_parent(root, rel):
+    """The first directory of rel (under root) that is a symlink, or '': never write through one."""
+    d = os.path.dirname(rel)
+    while d and not os.path.islink(os.path.join(root, d)):
+        d = os.path.dirname(d)
+    return d
+
+
 def place_back(local_root, rels, staged_root, old, id8):
-    """Put files the remote changed into place, or beside the local file if that changed too."""
+    """Put files the remote changed into place, or beside the local file if that changed too.
+    Returns placed rels and (rel, rel of the copy beside it) pairs."""
     placed, beside = [], []
     for rel in check_rels(rels, local_root):
         src, dst = os.path.join(staged_root, rel), os.path.join(local_root, rel)
         if not os.path.lexists(src):
             continue
-        d = os.path.dirname(rel)
-        while d:  # never write through a symlinked directory: it can point anywhere
-            if os.path.islink(os.path.join(local_root, d)):
-                break
-            d = os.path.dirname(d)
+        d = link_parent(local_root, rel)
         if d:
             log(f'{local_root}: not bringing back {rel}: {d} is a symlink here')
             continue
@@ -901,14 +929,25 @@ def place_back(local_root, rels, staged_root, old, id8):
             unchanged = before is not None and file_sig(dst)[2] == before[2]
         else:
             unchanged = before is None  # new on the remote and still absent here
-        target = dst if unchanged else f'{dst}.warpdrive-{id8}'
+        target, n = dst if unchanged else f'{dst}.warpdrive-{id8}', 1
+        while not unchanged and os.path.lexists(target):  # an earlier copy may hold edits: never overwrite it
+            n += 1
+            target = f'{dst}.warpdrive-{id8}-{n}'
         os.makedirs(os.path.dirname(target), exist_ok=True)
-        tmp = target + '.wd-tmp'
-        if os.path.lexists(tmp):
-            os.unlink(tmp)
-        shutil.copy2(src, tmp, follow_symlinks=False)
-        os.replace(tmp, target)
-        (placed if unchanged else beside).append(rel)
+        fd, tmp = tempfile.mkstemp(dir=os.path.dirname(target), prefix='.wd-tmp-')
+        os.close(fd)
+        try:
+            os.unlink(tmp)  # copy2 writes a link as a new link, and that needs a free name
+            shutil.copy2(src, tmp, follow_symlinks=False)
+            os.replace(tmp, target)
+        except BaseException:
+            with contextlib.suppress(OSError):
+                os.unlink(tmp)
+            raise
+        if unchanged:
+            placed.append(rel)
+        else:
+            beside.append((rel, os.path.relpath(target, local_root)))
     return placed, beside
 
 
@@ -1239,6 +1278,7 @@ def sync_repo(cfg, remote, hc, root):
     for n in ('MERGE_HEAD', 'CHERRY_PICK_HEAD', 'REVERT_HEAD', 'rebase-merge', 'rebase-apply'):
         if os.path.exists(git_path(root, n)):
             raise WdError(f'{root}: a merge, rebase, cherry-pick or revert is in progress; finish or abort it first')
+    t0 = time.time()
     snap = snapshot(root)
     if os.path.exists(os.path.join(root, '.gitmodules')):
         log(f'{root}: submodules are recorded as gitlinks but their contents are not synced (v1)')
@@ -1259,6 +1299,7 @@ def sync_repo(cfg, remote, hc, root):
     push_files(remote, root, sorted(files), rpath)
     files = with_stale(files, remote.json(['ignored', rpath], ignored_payload(cfg))['files'])
     deps = start_deps(cfg, hc, rpath) if cfg['install_deps'] else None
+    lap(f'go: synced {root}', t0)
     return {'remote_path': rpath, 'baseline': snap, 'owner': 'remote', 'ignored': files,
             'deps_terminal': deps}
 
@@ -1354,11 +1395,16 @@ def launch(cfg, hc, s, deps):
 def finish_local(hc, s):
     """go 8: stop the local agent, then put the hold loop in its pane."""
     t = s['local_terminal']
-    info = hc.get(t) or {}
-    own = info.get('pid') == s['pid']  # the agent is the terminal's program: no shell under it
-    if own and not info.get('keep'):
-        hc.keep(t)
+    try:
+        info = hc.get(t) or {}
+        own = info.get('pid') == s['pid']  # the agent is the terminal's program: no shell under it
+        if own and not info.get('keep'):
+            hc.keep(t)
+    except WdError as e:
+        raise NotStopped(f'the local agent was not stopped: {e}')
     stop_pid(s['pid'])
+    if pid_alive(s['pid']):
+        raise NotStopped('the local agent did not exit after SIGKILL')
     # Type only into a shell: after a wrapper (op run -- claude) another program may hold the foreground.
     deadline = time.time() + 5
     while True:
@@ -1389,8 +1435,32 @@ def kill_remote(hc, t, wait=10):
             hc.rm(t)
 
 
+def in_parallel(fn, items):
+    """([(item, result, error)], crash) for fn over items, 8 at a time. On Ctrl-C (crash) the calls already
+    running are still waited for, so the caller can undo what they did; the ones not started never run."""
+    ex = ThreadPoolExecutor(max_workers=8)
+    futs = [(x, ex.submit(fn, x)) for x in items]
+    ex.shutdown(wait=False)  # wait on futures, not threads: a Ctrl-C mid Thread.join can hang the next join
+    crash = None
+    try:
+        wait_all([f for _, f in futs])
+    except BaseException as e:
+        crash = e
+        for _, f in futs:
+            f.cancel()
+        wait_all([f for _, f in futs])
+    out = []
+    for x, f in futs:
+        try:
+            out.append((x, None, crash) if f.cancelled() else (x, f.result(), None))
+        except Exception as e:
+            out.append((x, None, e))
+    return out, crash
+
+
 def go(cfg, terminals=None, all_=False, trigger='manual', hc=None, states=None):
     hc = hc or HC
+    t0 = time.time()
     remote = Remote(cfg)
     name = cfg['remote']['name']
     if not all_ and not terminals:
@@ -1425,6 +1495,7 @@ def go(cfg, terminals=None, all_=False, trigger='manual', hc=None, states=None):
     if not sessions:
         say('nothing to hand over')
         return 1 if skipped and not all_ else 0
+    lap('go: resolve', t0)
     # Check the remote answers before interrupting anyone: offline, every agent keeps its turn.
     try:
         remote.home()
@@ -1433,18 +1504,35 @@ def go(cfg, terminals=None, all_=False, trigger='manual', hc=None, states=None):
         return 1
 
     # Resolve and interrupt everything first; the lid is closing.
+    failed, busy = [], []
     for s in sessions:
         if s['was_working']:
-            with contextlib.suppress(WdError):
+            try:
                 hc.interrupt(s['local_terminal'])
+            except WdError as e:
+                busy.append(s)
+                failed.append((s, WdError(f'could not interrupt it, so it keeps working here: {e}')))
+    sessions = [s for s in sessions if s not in busy]
+    lap('go: reach remote and interrupt', t0)
     settle([s['local_session_file'] for s in sessions])
-    failed = []
-    for s in list(sessions):
+    lap('go: session files settled', t0)
+    for s in sessions + busy:
         try:
             plan(cfg, s)
         except Exception as e:
-            failed.append((s, e))
+            if s in sessions:
+                failed.append((s, e))
+                sessions.remove(s)
+            else:  # still working here, its paths unknown: guard at least the folder it runs in
+                s['plain_dirs'] = [s['local_cwd']]
+    # An agent still working here may be mid-edit: never snapshot a repo or dir it shares with another session.
+    active = {p for s in busy for p in s.get('repos', []) + s.get('plain_dirs', [])}
+    for s in list(sessions):
+        shared = [p for p in s['repos'] + s['plain_dirs'] if any(a == p or a.startswith(p + '/') for a in active)]
+        if shared:
+            failed.append((s, WdError(f'{shared[0]} is also used by a session still working here')))
             sessions.remove(s)
+    lap('go: planned', t0)
 
     repos = load_repos()
     before = json.loads(json.dumps(repos))
@@ -1471,61 +1559,83 @@ def go(cfg, terminals=None, all_=False, trigger='manual', hc=None, states=None):
             if r not in todo and not held_remotely(r):
                 todo.append(r)
     synced, repo_err = {}, {}
-    with ThreadPoolExecutor(max_workers=8) as ex:
-        futs = {r: ex.submit(sync_repo, cfg, remote, hc, r) for r in todo}
-    for r, f in futs.items():
-        try:
-            synced[r] = f.result()
-        except Exception as e:  # one repo failing fails only the sessions that use it
+    res, crash = in_parallel(lambda r: sync_repo(cfg, remote, hc, r), todo)
+    for r, v, e in res:
+        if e:  # one repo failing fails only the sessions that use it
             repo_err[r] = e
+        else:
+            synced[r] = v
 
     def place_and_start(s):
         bad = [r for r in s['repos'] if r in repo_err]
         if bad:
             raise WdError(f'{bad[0]}: {repo_err[bad[0]]}')
+        t = time.time()
         s['plain_manifests'] = {d: sync_plain(cfg, remote, d) for d in s['plain_dirs']}
         place_session(cfg, remote, s)
         s['deps_terminals'] = [synced[r]['deps_terminal'] for r in s['repos']
                                if r in synced and synced[r].get('deps_terminal')]
+        t = lap(f'go: {s["id"][:8]} placed', t)
         launch(cfg, hc, s, s['deps_terminals'])
+        lap(f'go: {s["id"][:8]} started on {name}', t)
 
-    with ThreadPoolExecutor(max_workers=8) as ex:
-        futs = [(s, ex.submit(place_and_start, s)) for s in sessions]
+    res, crash = in_parallel(place_and_start, sessions) if not crash else ([(s, None, crash) for s in sessions], crash)
     ok = []
-    for s, f in futs:
-        try:
-            f.result()
+    for s, _, e in res:
+        if e or crash:  # after a Ctrl-C even a started session is undone: nothing records it yet
+            failed.append((s, e or crash))
+        else:
             ok.append(s)
-        except Exception as e:
-            failed.append((s, e))
+
+    def record(ok):
+        """repos.json with the sessions in ok handed over."""
+        out = json.loads(json.dumps(before))
+        for r in set(synced) | {r for s in ok for r in s['repos']}:
+            users = {s['id'] for s in ok if r in s['repos']}
+            if r in synced and not users:
+                continue
+            entry = synced.get(r) or out[r]
+            if r not in synced:
+                users |= set(entry.get('sessions', []))
+            out[r] = dict(entry, owner='remote', sessions=sorted(users))
+            out[r].pop('deps_terminal', None)
+        return out
 
     # repos.json goes to disk before any local agent stops: back needs it to bring the work home.
-    for r in set(synced) | {r for s in ok for r in s['repos']}:
-        users = {s['id'] for s in ok if r in s['repos']}
-        if r in synced and not users:
-            continue
-        entry = synced.get(r) or repos[r]
-        if r not in synced:
-            users |= set(entry.get('sessions', []))
-        repos[r] = dict(entry, owner='remote', sessions=sorted(users))
-        repos[r].pop('deps_terminal', None)
-    crash = None
+    undone, n, repos_saved = [], 0, False
     try:
-        save_repos(repos)
-    except BaseException as e:  # Ctrl-C or a full disk: undo the whole handover
+        save_repos(record(ok))
+        repos_saved = True
+        for s in ok:
+            # Save before finish_local: it types "warpdrive hold", which reads this state at once.
+            s.update(owner='remote', trigger=trigger, handed_at=now_iso())
+            event(s, f'handed over to {name} as {s["remote_terminal"]} ({trigger})')
+            save_session(s)
+            try:
+                t0 = time.time()
+                finish_local(hc, s)
+                lap(f'go: {s["id"][:8]} stopped here', t0)
+            except NotStopped as e:
+                undone.append((s, e))
+            except WdError as e:
+                say(f'{s["id"][:8]}: running on {name}, but the local pane was not switched to hold: {e}')
+            n += 1
+    except BaseException as e:  # Ctrl-C or a full disk: undo every handover not yet complete
         crash = e
-        failed += [(s, e) for s in ok]
-        ok = []
-
-    for s in ok:
-        # Save before finish_local: it types "warpdrive hold", which reads this state at once.
-        s.update(owner='remote', trigger=trigger, handed_at=now_iso())
-        event(s, f'handed over to {name} as {s["remote_terminal"]} ({trigger})')
-        save_session(s)
-        try:
-            finish_local(hc, s)
-        except WdError as e:
-            say(f'{s["id"][:8]}: running on {name}, but the local pane was not switched to hold: {e}')
+        for i, s in enumerate(ok[n:]):
+            st = load_session(s['id']) or {}
+            # Complete only if its state was saved and the local agent is gone.
+            if i or st.get('owner') != 'remote' or st.get('remote_terminal') != s['remote_terminal'] \
+                    or pid_alive(s['pid']):
+                undone.append((s, e))
+    if undone:
+        ok = [s for s in ok if all(s is not x for x, _ in undone)]
+        failed += undone
+        if repos_saved:
+            try:
+                save_repos(record(ok))
+            except Exception as e:
+                log(f'could not take undone handovers out of {repos_path()}: {e}')
 
     # Repos synced only for sessions that failed (repos.json kept their old record): old baseline pinned, deps stopped.
     used = {r for s in ok for r in s['repos']}
@@ -1539,9 +1649,12 @@ def go(cfg, terminals=None, all_=False, trigger='manual', hc=None, states=None):
 
     for s, e in failed:
         if s.get('remote_terminal'):
-            with contextlib.suppress(WdError):
+            try:
                 kill_remote(hc, s['remote_terminal'])
-        if (load_session(s['id']) or {}).get('owner') == 'remote':
+            except WdError as ke:
+                e = f'{e}; {s["remote_terminal"]} may still run on {name} ({ke})'
+        st = load_session(s['id']) or {}
+        if st.get('owner') == 'remote' and st.get('remote_terminal') != s.get('remote_terminal'):
             log(f'{s["id"][:8]}: handover failed ({e}) but the state says it is on {name}; left as it is')
             continue
         s['owner'] = 'local'
@@ -1602,7 +1715,7 @@ def pull_changed(remote, local_root, remote_root, remote_files, old, id8, what):
         placed, beside = place_back(local_root, changed, td, old, id8)
     if placed:
         log(f'{local_root}: {what} brought back: {", ".join(placed)}')
-    return [f'{local_root}: both sides changed {r}; the remote copy is {r}.warpdrive-{id8}' for r in beside]
+    return [f'{local_root}: both sides changed {r}; the remote copy is {b}' for r, b in beside]
 
 
 def checked_snapshot(repo, d):
@@ -1739,8 +1852,12 @@ def resume_here(cfg, hc, s):
         notify(cfg, f'{sid[:8]} is back, but hc could not say whether {lt} is there ({e}); run '
                     f'warpdrive hold {sid} in it, or {" ".join(argv)}')
         return
-    if linfo and linfo.get('state') == 'live' and hold_running(sid):
-        return
+    if linfo and linfo.get('state') == 'live':
+        deadline = time.time() + 5  # go typed "warpdrive hold" moments ago: give the shell time to start it
+        while not hold_running(sid) and time.time() < deadline:
+            time.sleep(0.2)
+        if hold_running(sid):
+            return
     argv, env, unset = resume_command(cfg, s, s.pop('resume_prompt', None))
     prefix = ['env'] + [f'-u{u}' for u in unset] + [f'{k}={v}' for k, v in env.items()] if env else []
     info = hc.run(['--bg', '--outlive-parent', '--no-parent', '--cwd', s['local_cwd'],
@@ -1787,6 +1904,7 @@ def back(cfg, ids=None, all_=False, trigger='manual', only_trigger=None, hc=None
     # 1-2. Stop every remote agent first, so none writes to a repo while it comes back.
     stopped = []
     for s in sessions:
+        t0 = time.time()
         try:
             if s.get('remote_terminal'):  # a retry after a stop keeps what the first attempt saw
                 s['remote_was_working'] = False
@@ -1799,17 +1917,27 @@ def back(cfg, ids=None, all_=False, trigger='manual', only_trigger=None, hc=None
             stopped.append(s)
         except WdError as e:
             fail(s, e)
-    # 3. Each repo once.
+        lap(f'back: {s["id"][:8]} stopped and copied back', t0)
+    # 3. Each repo once, and only when no session left running on the remote may still be editing it.
     repo_msgs, repo_err = {}, {}
+    done = {s['id'] for s in stopped}
     for s in stopped:
         for r in s.get('repos', []):
             if r in repo_msgs or r in repo_err:
                 continue
+            running = [x for x in repos[r].get('sessions', [])
+                       if x not in done and (load_session(x) or {}).get('owner') == 'remote']
+            if running:
+                repo_msgs[r] = [f'{r}: left on {name}, where session {running[0][:8]} still runs; '
+                                'it comes back with that session']
+                continue
+            t0 = time.time()
             try:
                 repo_msgs[r] = back_repo(cfg, remote, r, repos[r], s['id'][:8])
             except WdError as e:
                 repo_err[r] = e
             save_repos(repos)
+            lap(f'back: returned {r}', t0)
     ok = 0
     for s in stopped:
         try:
@@ -1818,6 +1946,12 @@ def back(cfg, ids=None, all_=False, trigger='manual', only_trigger=None, hc=None
                 raise WdError(f'{bad[0]}: {repo_err[bad[0]]}')
             msgs = [m for r in s.get('repos', []) for m in repo_msgs.pop(r, [])]
             for d in s.get('plain_dirs', []):  # 4
+                others = [x['id'] for x in all_sessions() if x['id'] not in done and x.get('owner') == 'remote'
+                          and d in x.get('plain_dirs', [])]
+                if others:  # same rule as repos: another remote session may still be writing here
+                    msgs.append(f'{d}: left on {name}, where session {others[0][:8]} still runs; '
+                                'it comes back with that session')
+                    continue
                 rd = map_path(d, cfg['path_map'])
                 rfiles = remote.json(['manifest', rd], ignored_payload(cfg))['files']
                 msgs += pull_changed(remote, d, rd, rfiles, (s.get('plain_manifests') or {}).get(d) or {},
@@ -1879,15 +2013,24 @@ def hold_loop(cfg, sid, name, hc):
     while True:
         s = find_session(sid)
         if s.get('owner') != 'remote':
-            prompt = s.pop('resume_prompt', None)
-            save_session(s)
-            argv, env, unset = resume_command(cfg, s, prompt)
-            full = {k: v for k, v in os.environ.items() if k not in unset}
-            full.update(env)
-            os.chdir(s['local_cwd'])
-            with contextlib.suppress(OSError):
-                os.unlink(hold_file(sid))  # exec keeps the pid: the file would outlive hold
-            os.execvpe(argv[0], argv, full)
+            # Decide under the lock back holds while it calls resume_here, so only one of us starts the agent.
+            # exec closes the lock file (Python opens files close-on-exec), which releases it.
+            try:
+                with locked():
+                    s = find_session(sid)
+                    if s.get('owner') != 'remote':
+                        prompt = s.pop('resume_prompt', None)
+                        save_session(s)
+                        argv, env, unset = resume_command(cfg, s, prompt)
+                        full = {k: v for k, v in os.environ.items() if k not in unset}
+                        full.update(env)
+                        os.chdir(s['local_cwd'])
+                        with contextlib.suppress(OSError):
+                            os.unlink(hold_file(sid))  # exec keeps the pid: the file would outlive hold
+                        os.execvpe(argv[0], argv, full)
+            except WdError as e:  # the lock: another warpdrive is still running
+                print(f'{e}; checking again.', flush=True)
+            continue
         rt = s.get('remote_terminal')
         if not rt:  # stopped there by a back that then failed
             choice = 'b'
@@ -2037,9 +2180,10 @@ def config_files(root, names, top_globs, dirs):
     return rels
 
 
-def split_links(root, rels, keep_roots, names):
-    """Return (as_is, followed): links into keep_roots stay links; links elsewhere are copied as what they
-    point at, because the target (a repo checkout, ~/.agents) is not on the remote; dangling links are dropped."""
+def split_links(root, rels, keep_roots, names, keep_abs=True):
+    """Return (as_is, followed): links into keep_roots stay links (only relative ones unless keep_abs); links
+    elsewhere are copied as what they point at, because the target (a repo checkout, ~/.agents) is not on the
+    remote; dangling links are dropped."""
     as_is, followed = [], []
     for rel in rels:
         p = os.path.join(root, rel)
@@ -2049,7 +2193,8 @@ def split_links(root, rels, keep_roots, names):
         target = os.path.realpath(p)
         if not os.path.exists(target):
             say(f'skipped {rel}: it links to {os.readlink(p)}, which does not exist')
-        elif any(target == k or target.startswith(k + os.sep) for k in keep_roots):
+        elif any(target == k or target.startswith(k + os.sep) for k in keep_roots) and (
+                keep_abs or not os.path.isabs(os.readlink(p))):
             as_is.append(rel)
         elif os.path.isdir(target):
             followed.extend(os.path.join(rel, r) for r in walk_files(target, '', names))
@@ -2103,16 +2248,25 @@ def sync_memory(cfg, remote, ldir, rdir):
             continue
         lrel = f'projects/{lslug}/{parts[2]}'
         lp = os.path.join(ldir, lrel)
-        if not os.path.exists(lp) or os.stat(lp).st_mtime_ns < mtime:
+        if not os.path.lexists(lp) or os.lstat(lp).st_mtime_ns < mtime:
             want.append((rel, lrel))
+    pulled = 0
     if want:
         with tempfile.TemporaryDirectory() as td:
             pull_files(remote, rdir, [r for r, _ in want], td)
             for rel, lrel in want:
-                dst = os.path.join(ldir, lrel)
-                os.makedirs(os.path.dirname(dst), exist_ok=True)
-                shutil.copy2(os.path.join(td, rel), dst)
-    return len(items), len(want)
+                src, dst = os.path.join(td, rel), os.path.join(ldir, lrel)
+                st = os.lstat(src)
+                # A remote link would copy whatever it names here (a key, say) into memory; a linked
+                # directory here would send the write anywhere.
+                if not stat.S_ISREG(st.st_mode) or link_parent(td, rel) or link_parent(ldir, lrel):
+                    log(f'memory: not bringing back {rel}: a symlink there, or a symlinked directory here')
+                    continue
+                with open(src, 'rb') as f:
+                    write_atomic(dst, f.read(), stat.S_IMODE(st.st_mode))  # replaces a link at dst, never follows it
+                os.utime(dst, ns=(st.st_atime_ns, st.st_mtime_ns), follow_symlinks=False)
+                pulled += 1
+    return len(items), pulled
 
 
 def sync_config(cfg, only=None):
@@ -2130,13 +2284,15 @@ def sync_config(cfg, only=None):
             continue
         rels = config_files(ldir, cfg['regenerable'], ['*.md', '*.sh'] + CONFIG_FILES, CONFIG_DIRS)
         remote.run(['mkdir', rdir])
-        keep_roots = [os.path.realpath(expand(x['local_dir'])) for x in cfg['accounts']]
-        rels, followed = split_links(ldir, rels, keep_roots, cfg['regenerable'])
+        # Under a non-identity map only relative links inside this dir mean the same there.
+        keep_roots = [os.path.realpath(expand(x['local_dir'])) for x in cfg['accounts']] if ident else [os.path.realpath(ldir)]
+        rels, followed = split_links(ldir, rels, keep_roots, cfg['regenerable'], keep_abs=ident)
         if ident:
             push_files(remote, ldir, rels, rdir)  # -l keeps symlinks: paths mean the same there
             push_files(remote, ldir, followed, rdir, follow=True)
         else:
-            push_mapped(remote, ldir, [(r, r) for r in rels + followed], rdir, transform=transform, pairs=pm)
+            push_mapped(remote, ldir, [(r, r) for r in rels], rdir, transform=transform, pairs=pm)
+            push_mapped(remote, ldir, [(r, r) for r in followed], rdir, transform=transform, pairs=pm, follow=True)
         rels += followed
         pushed, pulled = sync_memory(cfg, remote, ldir, rdir)
         lj = read_json(expand(a['local_json']), {}) or {}
@@ -2154,8 +2310,12 @@ def sync_config(cfg, only=None):
         rels = config_files(codex_home(), cfg['regenerable'], ['config.toml', 'AGENTS.md'], ['prompts', 'skills'])
         rcodex = remote.expand('~/.codex')
         remote.run(['mkdir', rcodex])
-        push_mapped(remote, codex_home(), [(r, r) for r in rels], rcodex,
-                    transform=None if ident else (lambda rel: rel == 'config.toml'), pairs=pm)
+        rels, followed = split_links(codex_home(), rels, [os.path.realpath(codex_home())], cfg['regenerable'],
+                                     keep_abs=ident)
+        ctx = None if ident else (lambda rel: rel == 'config.toml')
+        push_mapped(remote, codex_home(), [(r, r) for r in rels], rcodex, transform=ctx, pairs=pm)
+        push_mapped(remote, codex_home(), [(r, r) for r in followed], rcodex, transform=ctx, pairs=pm, follow=True)
+        rels += followed
         say(f'codex: {len(rels)} config files')
     missing = remote.json(['doctor'], {'prefixes': [], 'accounts': [], 'programs': config_programs(cfg)})['missing']
     for p in missing:
@@ -2288,7 +2448,7 @@ def r_ensure_repo(a):
             with contextlib.suppress(WdError):
                 r = run(['git', '-C', p, 'fetch', '-q', '--no-tags', 'origin'], env=GIT_ENV, check=False, timeout=30)
                 if r.returncode != 0:
-                    log(f'fetch from origin in {p} failed: {r.stderr.strip()}')
+                    log(f'fetch from origin in {p} failed: {r.stderr.strip()}')  # log() strips credentials
         return 0
     if os.path.exists(p) and os.listdir(p):
         raise WdError(f'{p} exists and is not a git repo; move it away')
@@ -2300,7 +2460,7 @@ def r_ensure_repo(a):
         if not cloned:
             msg = r.stderr.strip().splitlines()[-1:] or ['?']
             log(f'clone of {a.origin} failed ({r.stderr.strip()}); starting an empty repo')
-            print(f'clone of {a.origin} on this machine failed ({msg[0]}); the first push sends the whole history')
+            print(no_creds(f'clone of {a.origin} on this machine failed ({msg[0]}); the first push sends the whole history'))
             shutil.rmtree(p, ignore_errors=True)
     if not cloned:
         os.makedirs(p, exist_ok=True)
@@ -2372,23 +2532,51 @@ def r_exists(a):
     return 0
 
 
+@contextlib.contextmanager
+def json_lock(p):
+    """Serialise read-modify-write of an account json, between go's parallel placements and with Claude Code,
+    which locks it the same way (proper-lockfile: mkdir <json>.lock, stale after 10 s, rmdir when done)."""
+    lock, deadline = p + '.lock', time.time() + 30
+    os.makedirs(os.path.dirname(p), exist_ok=True)
+    while True:
+        try:
+            os.mkdir(lock)
+            break
+        except FileExistsError:
+            with contextlib.suppress(OSError):
+                if time.time() - os.lstat(lock).st_mtime > 10:
+                    # A plain file here was left by an older warpdrive; it would block Claude's lock for good.
+                    (os.rmdir if os.path.isdir(lock) else os.unlink)(lock)
+                    continue
+            if time.time() > deadline:
+                raise WdError(f'{lock} is held; try again')
+            time.sleep(0.05)
+    try:
+        yield
+    finally:
+        with contextlib.suppress(OSError):
+            os.rmdir(lock)
+
+
 def r_trust(a):
     p = expand(a.json)
-    d = read_json(p, {}) or {}
-    d.setdefault('projects', {}).setdefault(a.path, {})['hasTrustDialogAccepted'] = True
-    write_json(p, d, file_mode(p, 0o600))
+    with json_lock(p):
+        d = read_json(p, {}) or {}
+        d.setdefault('projects', {}).setdefault(a.path, {})['hasTrustDialogAccepted'] = True
+        write_json(p, d, file_mode(p, 0o600))
     return 0
 
 
 def r_merge_account_json(a):
     payload = r_payload()
     p = expand(a.json)
-    d = read_json(p, {}) or {}  # keeps oauthAccount, userID and everything else
-    d['mcpServers'] = payload.get('mcpServers') or {}
-    d.update(payload.get('prefs') or {})
-    for path, fields in payload.get('projects', {}).items():
-        d.setdefault('projects', {}).setdefault(path, {}).update(fields)
-    write_json(p, d, file_mode(p, 0o600))
+    with json_lock(p):
+        d = read_json(p, {}) or {}  # keeps oauthAccount, userID and everything else
+        d['mcpServers'] = payload.get('mcpServers') or {}
+        d.update(payload.get('prefs') or {})
+        for path, fields in payload.get('projects', {}).items():
+            d.setdefault('projects', {}).setdefault(path, {}).update(fields)
+        write_json(p, d, file_mode(p, 0o600))
     return 0
 
 
@@ -2429,7 +2617,8 @@ def r_plugins(a):
         if m in known:
             cl('marketplace', 'remove', m)
         cl('marketplace', 'add', src)
-    todo = [p for p in plan['want'] if p not in installed()]
+    have = installed()
+    todo = [p for p in plan['want'] if p not in have]
     if todo:
         cl('marketplace', 'update')
         for p in todo:
@@ -2646,7 +2835,7 @@ def main(argv=None):
         return a.fn(a) or 0
     except WdError as e:
         log(f'error: {e}')
-        print(f'warpdrive: {e}', file=sys.stderr)
+        print(f'warpdrive: {no_creds(e)}', file=sys.stderr)
         return 1
     except KeyboardInterrupt:
         return 130

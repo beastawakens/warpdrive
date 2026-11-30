@@ -134,6 +134,7 @@ warpdrive remote <subcommand> ...                    runs ON the remote (same sc
 Exit 0 on success; non-zero with a one-line reason on stderr. `--json` where useful.
 All mutating commands take an exclusive lock (`fcntl.flock` on
 `~/.local/state/warpdrive/lock`). Logs append to `~/.local/state/warpdrive/warpdrive.log`.
+URLs in logged or printed text lose any `user:token@` part.
 
 ## State
 
@@ -163,7 +164,10 @@ owned remotely):
      rollout whose session_meta cwd equals the terminal cwd. account = "codex".
    - Unresolvable: skip with a reason; never guess between two candidates.
 2. Interrupt if working: `hc interrupt <t>`, remember was_working. Wait until the session
-   file size is unchanged for 500 ms (max 5 s).
+   file size is unchanged for 500 ms (max 5 s). If the interrupt fails, that session stays here
+   (it is still working), and so does every other session sharing a repo or plain dir with it:
+   never snapshot files an active agent may be editing. If step 3 fails for that busy session,
+   every session whose repo or plain dir holds its cwd stays here too.
 3. Work out what to sync.
    - repos: git toplevel of the cwd (if any) plus git toplevels of absolute paths under a
      mapped prefix that appear in the session file's tool inputs (file_path, path, cwd,
@@ -219,7 +223,11 @@ owned remotely):
      and if present the sibling directory `projects/<localslug>/<id>/` (subagent
      transcripts), `file-history/<id>/`, and `projects/<localslug>/memory/` (rsync -u, newer
      wins). Mark the folder trusted in the remote account json (`projects[realpath]`
-     .hasTrustDialogAccepted = true), atomically.
+     .hasTrustDialogAccepted = true), atomically and holding `<json>.lock` (sessions
+     are placed in parallel, so unlocked writes would lose entries). The lock is the one Claude
+     Code takes for its own config saves: mkdir `<json>.lock`, retry while it exists (a lock
+     older than 10 s is stale and removed), rmdir when done. A plain file there would block
+     Claude's saves for good.
    - codex: copy the rollout to the same relative path under the remote ~/.codex/sessions,
      applying path_map to its contents when the map is not the identity.
 7. Start it on the remote:
@@ -242,17 +250,28 @@ are being installed in <machine>/<t> (`hc wait <machine>/<t>` before running tes
 Failure in steps 4-7 for a session: kill the remote terminal if started, leave the local
 agent running (send it nothing), set owner back to local, restore repos.json baseline for
 repos synced only for it, notify with the reason. One session failing never stops the rest.
+The same rollback applies when step 8 fails before the local agent is stopped (hc cannot
+read or keep the terminal), when Ctrl-C arrives while repos sync or sessions start (go waits
+for the steps already running, then undoes them all), and when writing state fails or Ctrl-C
+arrives in step 8: every handover not yet complete (state saved and local agent stopped) is
+undone and taken out of repos.json; completed ones stay. If the local agent stopped but the
+hold command could not be typed, the handover stands and the user is told to run
+`warpdrive hold <id>` there.
 
 Speed matters (the lid is closing): resolve and interrupt all sessions first, then sync repos
 in parallel (threads), then place and start sessions in parallel. Target under 10 s for a few
-sessions on warm mirrors.
+sessions on warm mirrors. go and back log one line per phase with its duration (resolve and
+interrupt, each repo, each session's placement and remote start, each local stop; back: each
+stop, each repo), so slow steps can be found in the log.
 
 ## hold (runs in the local pane)
 
 Loop:
-1. Load state. If owner is local: exec the local resume command for the account
-   (`claude --resume ID [PROMPT]` with CLAUDE_CONFIG_DIR for non-default accounts, or
-   `codex resume ID [PROMPT]`). PROMPT only if the remote was working when brought back.
+1. Load state. If owner is local: take the command lock, check again, and exec the local
+   resume command for the account (`claude --resume ID [PROMPT]` with CLAUDE_CONFIG_DIR for
+   non-default accounts, or `codex resume ID [PROMPT]`). PROMPT only if the remote was working
+   when brought back. Deciding under the lock that back holds while it runs step 5 means
+   exactly one of them starts the agent; exec releases the lock.
 2. Print one line ("Running on spark as spark/t9. Ctrl+ to detach.") and run
    `hc attach <remote terminal>`. The user sees and can drive the remote agent in the same pane.
 3. When attach returns: reload state. If owner is local, go to 1. If the remote terminal is
@@ -289,11 +308,16 @@ For each id (`--all`: every session with owner=remote):
       "Mac copy changed while away; remote work is on branch warpdrive/<id8>". Baseline stays.
    e. Ignored, non-regenerable files: for each file in the manifest (or new on the remote,
       same filters) that the remote changed: if the local file is unchanged since the
-      manifest, copy it into place; else write it beside as `<name>.warpdrive-<id8>` and report.
+      manifest, copy it into place; else write it beside as `<name>.warpdrive-<id8>` (or -2, -3
+      if taken: an earlier copy may hold edits) and report the name used.
    f. repo owner = local unless another remote-owned session still uses it.
+   A repo that another remote-owned session not stopped in this run also uses is not returned
+   (that agent may be editing it): the session comes back, the repo stays remote with that
+   session, and back says so.
 4. Plain dirs: for each file the remote changed since the manifest: if the local file is
    unchanged since the manifest, copy it into place; else write it beside as
-   `<name>.warpdrive-<id8>` and report. Never delete local files in v1 (log remote deletions).
+   `<name>.warpdrive-<id8>` (or -2, -3 if taken) and report. Never delete local files in v1
+   (log remote deletions).
 5. owner=local, returned_at. If the local terminal is gone, start the agent in a new local
    terminal with `hc run --bg --outlive-parent --no-parent --cwd <cwd> ...`. Otherwise the
    hold loop in that pane resumes it.
@@ -322,7 +346,8 @@ RunAtLoad, KeepAlive, PATH including ~/.local/bin and /opt/homebrew/bin, logs to
   CGDisplayIsBuiltin).
 - Sleep fallback: IORegisterForSystemPower. On kIOMessageCanSystemSleep (0xe0000270) allow.
   On kIOMessageSystemWillSleep (0xe0000280): if no "closed" handover ran since the last open,
-  run `warpdrive lid closed` and wait for it (max 20 s) before IOAllowPowerChange.
+  run `warpdrive lid closed` and wait for it (max 28 s; Apple allows about 30 s, and measured
+  handovers take 14 s idle and 22 s mid-task) before IOAllowPowerChange.
 - Macs without the sensor: log it once and rely on the sleep fallback.
 - `lidwatch --print` prints the angle and exits (for doctor and testing).
 
@@ -348,8 +373,12 @@ rsync: top-level *.md, settings.json, settings.local.json, statusline scripts (a
 *.sh), hooks/, skills/, commands/, agents/, output-styles/, and projects/*/memory/ (newer
 wins, in both directions). Symlinks that point inside an account dir stay links when path_map
 is the identity; symlinks that point elsewhere (a repo checkout, ~/.agents) are copied as what
-they point at; dangling ones are skipped with a message. Apply path_map to settings.json when
-the map is not the identity.
+they point at; dangling ones are skipped with a message. When the map is not the identity,
+only relative links that stay inside the copied dir stay links; every other link is copied
+as what it points at. Apply path_map to settings.json when the map is not the identity
+(also when it is reached through a link). Memory files brought back must be regular files on
+the remote and land under no symlinked directory here; they are written atomically and never
+through a link.
 Plugins: the remote keeps its own plugin lists (copying ours would pin it to our versions). It
 adds the marketplaces our enabled plugins come from (github, git or url sources as they are; a
 local-folder marketplace is copied to ~/.local/share/warpdrive/marketplaces/<name> first) and
