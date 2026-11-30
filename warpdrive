@@ -38,7 +38,7 @@ NET_TIMEOUT = 900  # backstop for one ssh, rsync or git transfer; ServerAlive ca
 DEFAULTS = {'agents': ['claude-code', 'codex'], 'return_on_open': True,
             'handover_with_external_display': False, 'max_repos_per_session': 8,
             'max_plain_dir_mb': 200, 'max_ignored_file_mb': 10, 'install_deps': True,
-            'env_vars': [], 'notify': True, 'regenerable': REGENERABLE}
+            'env_vars': [], 'notify': True, 'regenerable': REGENERABLE, 'lid_states': ['working', 'blocked']}
 # One ssh connection shared by every ssh, rsync and git call in a run: the lid is closing.
 SSH_OPTS = ['-o', 'BatchMode=yes', '-o', 'ControlMaster=auto', '-o', 'ControlPath=~/.ssh/wd-%C',
             '-o', 'ControlPersist=60', '-o', 'ConnectTimeout=5', '-o', 'ServerAliveInterval=5',
@@ -46,6 +46,16 @@ SSH_OPTS = ['-o', 'BatchMode=yes', '-o', 'ControlMaster=auto', '-o', 'ControlPat
 GIT_ENV = {'GIT_AUTHOR_NAME': 'warpdrive', 'GIT_AUTHOR_EMAIL': 'warpdrive@localhost',
            'GIT_COMMITTER_NAME': 'warpdrive', 'GIT_COMMITTER_EMAIL': 'warpdrive@localhost',
            'GIT_TERMINAL_PROMPT': '0'}
+PREF_KEYS = ['autoModeEnvSetup', 'workflowSizeGuideline', 'showSpinnerTree', 'autoUpdates']
+
+
+def account_prefs(j):
+    """Consents and preferences a person gave once (Code Mode caveats, onboarding, dismissed notices), so a
+    resumed session on the remote does not stop at a first-run dialog. Caches, ids and counters stay put."""
+    return {k: v for k, v in j.items()
+            if k in PREF_KEYS or (isinstance(v, bool) and re.search(r'Accepted|Dismissed|Seen|Completed|^has[A-Z]', k))}
+
+
 PROJECT_KEYS = ['hasTrustDialogAccepted', 'mcpServers', 'enabledMcpjsonServers',
                 'disabledMcpjsonServers', 'allowedTools']
 UUID_RX = re.compile(r'([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\.jsonl$')
@@ -410,8 +420,11 @@ class Hc:
 
     def call(self, sub, *args, timeout=30):
         try:
+            # Without HC_TERMINAL_ID: warpdrive acts for itself, so hc must not wrap what it types in
+            # <hc from=...> notes as if the terminal warpdrive was started from were talking.
+            env = {k: v for k, v in os.environ.items() if k != 'HC_TERMINAL_ID'}
             p = subprocess.run(['hc', sub, '--json', *args], capture_output=True, text=True,
-                               stdin=subprocess.DEVNULL, timeout=timeout)
+                               stdin=subprocess.DEVNULL, timeout=timeout, env=env)
         except FileNotFoundError:
             raise HcError('hc not found on PATH; install herdr-core')
         except subprocess.TimeoutExpired:
@@ -490,7 +503,8 @@ def pid_alive(pid):
 
 
 def pid_started(pid):
-    return ' '.join(run(['ps', '-o', 'lstart=', '-p', str(pid)], check=False).stdout.split())
+    # LC_ALL=C: Claude writes procStart in the C locale; en_GB ps would print "Mon 30 Nov".
+    return ' '.join(run(['ps', '-o', 'lstart=', '-p', str(pid)], env={'LC_ALL': 'C'}, check=False).stdout.split())
 
 
 def pid_start_epoch(pid):
@@ -1375,7 +1389,7 @@ def kill_remote(hc, t, wait=10):
             hc.rm(t)
 
 
-def go(cfg, terminals=None, all_=False, trigger='manual', hc=None):
+def go(cfg, terminals=None, all_=False, trigger='manual', hc=None, states=None):
     hc = hc or HC
     remote = Remote(cfg)
     name = cfg['remote']['name']
@@ -1384,7 +1398,8 @@ def go(cfg, terminals=None, all_=False, trigger='manual', hc=None):
     if all_:
         terminals = [t['address'] for t in hc.ls()
                      if '/' not in t['address'] and t.get('agent') in cfg['agents']
-                     and not (t.get('name') or '').startswith('wd-')]
+                     and not (t.get('name') or '').startswith('wd-')
+                     and (states is None or t.get('status') in states)]
     sessions, skipped = [], 0
     for t in terminals or []:
         try:
@@ -1503,13 +1518,14 @@ def go(cfg, terminals=None, all_=False, trigger='manual', hc=None):
         ok = []
 
     for s in ok:
+        # Save before finish_local: it types "warpdrive hold", which reads this state at once.
+        s.update(owner='remote', trigger=trigger, handed_at=now_iso())
+        event(s, f'handed over to {name} as {s["remote_terminal"]} ({trigger})')
+        save_session(s)
         try:
             finish_local(hc, s)
         except WdError as e:
             say(f'{s["id"][:8]}: running on {name}, but the local pane was not switched to hold: {e}')
-        s.update(owner='remote', trigger=trigger, handed_at=now_iso())
-        event(s, f'handed over to {name} as {s["remote_terminal"]} ({trigger})')
-        save_session(s)
 
     # Repos synced only for sessions that failed (repos.json kept their old record): old baseline pinned, deps stopped.
     used = {r for s in ok for r in s['repos']}
@@ -1925,7 +1941,8 @@ def lid(cfg, state, external, hc=None):
         if external and not cfg['handover_with_external_display']:
             say('lid closed with an external display attached; staying here')
             return 0
-        return go(cfg, all_=True, trigger='lid', hc=hc)
+        # Only sessions mid-task by default: idle ones lose nothing by waiting, and each costs remote memory.
+        return go(cfg, all_=True, trigger='lid', hc=hc, states=cfg['lid_states'])
     if cfg['return_on_open']:
         return back(cfg, all_=True, trigger='lid', only_trigger='lid', hc=hc)
     return 0
@@ -2123,7 +2140,7 @@ def sync_config(cfg, only=None):
         rels += followed
         pushed, pulled = sync_memory(cfg, remote, ldir, rdir)
         lj = read_json(expand(a['local_json']), {}) or {}
-        payload = {'mcpServers': lj.get('mcpServers') or {}, 'projects': {}}
+        payload = {'mcpServers': lj.get('mcpServers') or {}, 'projects': {}, 'prefs': account_prefs(lj)}
         for path, pr in (lj.get('projects') or {}).items():
             m = map_path(path, pm)
             if m:
@@ -2368,6 +2385,7 @@ def r_merge_account_json(a):
     p = expand(a.json)
     d = read_json(p, {}) or {}  # keeps oauthAccount, userID and everything else
     d['mcpServers'] = payload.get('mcpServers') or {}
+    d.update(payload.get('prefs') or {})
     for path, fields in payload.get('projects', {}).items():
         d.setdefault('projects', {}).setdefault(path, {}).update(fields)
     write_json(p, d, file_mode(p, 0o600))

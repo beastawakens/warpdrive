@@ -101,6 +101,7 @@ string-mapping the local slug (cwd under a symlinked directory resolves elsewher
   ],
   "agents": ["claude-code", "codex"],
   "return_on_open": true,
+  "lid_states": ["working", "blocked"],
   "handover_with_external_display": false,
   "max_repos_per_session": 8,
   "max_plain_dir_mb": 200,
@@ -231,11 +232,12 @@ owned remotely):
 are being installed in <machine>/<t> (`hc wait <machine>/<t>` before running tests)."
    Confirm it is alive: within 15 s `hc get <machine>/<t> --json` shows state live and the
    agent status is not error. If blocked (a trust or login dialog), report it in the failure.
-8. Only now stop the local copy: SIGTERM the local agent pid, wait up to 5 s for it to exit
+8. Save the session state (owner=remote) first: the hold command typed next reads it at once.
+   Only now stop the local copy: SIGTERM the local agent pid, wait up to 5 s for it to exit
    (SIGKILL after). Then type into the local terminal's shell: `hc send <t> "warpdrive hold <id>"`.
    If the local terminal's program was the agent itself (no shell), rely on `keep` (set it
    with `hc keep <t>` before step 8) so a shell replaces it.
-9. Save state owner=remote. Notify "Moved N sessions to <remote>".
+9. Notify "Moved N sessions to <remote>".
 
 Failure in steps 4-7 for a session: kill the remote terminal if started, leave the local
 agent running (send it nothing), set owner back to local, restore repos.json baseline for
@@ -299,7 +301,9 @@ For each id (`--all`: every session with owner=remote):
 ## lid
 
 `warpdrive lid closed [--external-display]`: if an external display is attached and
-handover_with_external_display is false, do nothing (clamshell desk use). Else `go --all --trigger lid`.
+handover_with_external_display is false, do nothing (clamshell desk use). Else `go --all --trigger lid`
+limited to terminals whose status is in `lid_states` (default working and blocked): idle sessions
+lose nothing by staying, and each one moved costs memory on the remote.
 Record the lid state in state dir.
 `warpdrive lid open`: if return_on_open, `back --all --trigger lid` for sessions handed over by
 the lid trigger (manual handovers stay remote until brought back by hand).
@@ -339,16 +343,24 @@ RunAtLoad, KeepAlive, PATH including ~/.local/bin and /opt/homebrew/bin, logs to
 
 ## sync-config
 
-Per account, local_dir -> remote_dir with rsync (-a, -l keeps symlinks when path_map is the
-identity, else -L): top-level *.md, settings.json, settings.local.json, statusline scripts
-(any top-level *.sh), hooks/, skills/, commands/, agents/, output-styles/, plugins/
-(marketplaces and installed plugins), and projects/*/memory/ (newer wins, -u, in both
-directions). Apply path_map to settings.json and plugins/installed_plugins.json and
-known_marketplaces.json when the map is not the identity.
+First refresh the remote's copy of warpdrive. Then, per account, local_dir -> remote_dir with
+rsync: top-level *.md, settings.json, settings.local.json, statusline scripts (any top-level
+*.sh), hooks/, skills/, commands/, agents/, output-styles/, and projects/*/memory/ (newer
+wins, in both directions). Symlinks that point inside an account dir stay links when path_map
+is the identity; symlinks that point elsewhere (a repo checkout, ~/.agents) are copied as what
+they point at; dangling ones are skipped with a message. Apply path_map to settings.json when
+the map is not the identity.
+Plugins: the remote keeps its own plugin lists (copying ours would pin it to our versions). It
+adds the marketplaces our enabled plugins come from (github, git or url sources as they are; a
+local-folder marketplace is copied to ~/.local/share/warpdrive/marketplaces/<name> first) and
+runs `claude plugin install` for each one it lacks.
 Account json merge (remote side, atomic, keeps the remote's oauthAccount, userID and other
 keys): mcpServers <- local; for each local projects[path] under a mapped prefix, set
 projects[map(path)] fields hasTrustDialogAccepted, mcpServers, enabledMcpjsonServers,
-disabledMcpjsonServers, allowedTools from local.
+disabledMcpjsonServers, allowedTools from local; and consents and preferences the person gave
+once (boolean keys like codeModeCaveatsAcceptedV1, hasCompletedOnboarding, *Dismissed, *Seen,
+plus autoModeEnvSetup, workflowSizeGuideline, showSpinnerTree, autoUpdates), so a resumed
+session does not stop at a first-run dialog. Caches, ids and counters stay as they are.
 Codex: ~/.codex/config.toml, AGENTS.md, prompts/, skills/ (never auth.json, sessions,
 logs, *.sqlite).
 Then `doctor` lists programs referenced by hooks, statusLine and mcpServers commands that the

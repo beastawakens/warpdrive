@@ -113,7 +113,8 @@ class FakeHc:
         return x
 
     def ls(self):
-        return [{'address': a, 'agent': (x.get('status') or {}).get('app'), 'name': x.get('name')}
+        return [{'address': a, 'agent': (x.get('status') or {}).get('app'), 'name': x.get('name'),
+                 'status': (x.get('status') or {}).get('state')}
                 for a, x in self.terms.items() if x['state'] == 'live']
 
     def run(self, args):
@@ -215,6 +216,17 @@ class Base(unittest.TestCase):
 
 
 class PathTests(unittest.TestCase):
+    def test_account_prefs(self):
+        j = {'codeModeCaveatsAcceptedV1': True, 'hasCompletedOnboarding': True, 'autoModeEnvSetup': 'x',
+             'numStartups': 9, 'userID': 'u', 'cachedFeatureFlags': {}, 'hasSeenTasksHint': True, 'oauthAccount': {}}
+        self.assertEqual(wd.account_prefs(j), {'codeModeCaveatsAcceptedV1': True, 'hasCompletedOnboarding': True,
+                                               'autoModeEnvSetup': 'x', 'hasSeenTasksHint': True})
+
+    def test_pid_started_ignores_locale(self):
+        with mock.patch.dict(os.environ, {'LANG': 'en_GB.UTF-8', 'LC_ALL': 'en_GB.UTF-8', 'LC_TIME': 'en_GB.UTF-8'}):
+            out = wd.pid_started(os.getpid())
+        self.assertRegex(out, r'^[A-Z][a-z]{2} [A-Z][a-z]{2} +\d+ \d\d:\d\d:\d\d \d{4}$')
+
     def test_split_links(self):
         with tempfile.TemporaryDirectory() as d:
             d = os.path.realpath(d)
@@ -953,6 +965,9 @@ class EndToEndTests(Base):
         self.assertEqual(json.loads(read(os.path.join(wd.state_dir(), 'lid.json')))['state'], 'closed')
         proj = self.make_repo('proj')
         self.claude_session(proj, working=False)
+        self.assertEqual(wd.lid(self.cfg, 'closed', False, hc=self.hc), 0)  # idle: stays here
+        self.assertIsNone(wd.load_session(SID))
+        next(x for x in self.hc.terms.values() if x.get('status'))['status']['state'] = 'working'
         self.assertEqual(wd.lid(self.cfg, 'closed', False, hc=self.hc), 0)
         self.assertEqual(wd.load_session(SID)['trigger'], 'lid')
         self.assertEqual(wd.lid(self.cfg, 'open', False, hc=self.hc), 0)

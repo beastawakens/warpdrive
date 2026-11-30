@@ -98,12 +98,12 @@ List each Claude account in `accounts`. If you keep a setup token in the Keychai
 | `warpdrive init [--remote SSH] [--hc-machine NAME]` | Writes a starter config, then runs doctor |
 | `warpdrive doctor` | Checks both machines and prints a fix for each problem |
 | `warpdrive setup-remote` | Installs warpdrive on the remote and sets up folders, shell aliases, env.sh and tokens |
-| `warpdrive sync-config [--account NAME]` | Copies agent settings, hooks, skills, commands, plugin lists and memory to the remote. The remote downloads plugins from GitHub itself; only plugins from a local-folder marketplace are copied |
+| `warpdrive sync-config [--account NAME]` | Copies agent settings, hooks, skills, commands, memory and one-off consents to the remote, and has the remote install the same plugins from their marketplaces |
 | `warpdrive go [--all \| TERMINAL...]` | Hands sessions over to the remote |
 | `warpdrive back [--all \| ID...]` | Brings sessions back |
 | `warpdrive status [--json]` | Shows which machine owns each session |
 | `warpdrive hold ID` | Runs in the local pane while the remote owns the session |
-| `warpdrive lid closed\|open [--external-display]` | Applies the lid rules: hand over on close, bring back on open |
+| `warpdrive lid closed\|open [--external-display]` | Applies the lid rules: on close, hand over sessions that are working or waiting for an answer (`lid_states`); on open, bring back the ones the lid sent |
 
 Session IDs can be shortened to their first 8 characters.
 
