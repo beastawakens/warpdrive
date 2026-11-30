@@ -15,4 +15,6 @@
     null,
     {"at": "2026-11-30T12:00:00+0000", "event": "handed over", "id": "aaaaaaaa", "space": null, "tab": null}
   ]
+,
+  "update": {"current": "0.1.0", "latest": "0.1.0", "update_available": false, "how": "self"}
 }

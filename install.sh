@@ -1,6 +1,10 @@
 #!/bin/sh
 # Installs warpdrive to ~/.local/bin and the WarpDrive menu bar app to ~/Applications, and loads its launchd agent.
 # --uninstall reverses it. It also removes the old lidwatch agent and binary.
+# WARPDRIVE_NO_RELOAD=1 (set by warpdrive update) installs the files only and leaves launchd alone:
+# the app that started the update may be running us. The app restarts itself after its own update;
+# warpdrive update restarts it after one run from a terminal.
+# --no-build installs an app that app/build.sh already built (warpdrive update builds before it takes its lock).
 set -e
 here="$(cd "$(dirname "$0")" && pwd)"
 bin="$HOME/.local/bin"
@@ -8,13 +12,15 @@ appdir="$HOME/Applications"
 plist="$HOME/Library/LaunchAgents/dev.warpdrive.app.plist"
 old="$HOME/Library/LaunchAgents/dev.warpdrive.lidwatch.plist"
 domain="gui/$(id -u)"
+reload=yes
+[ "${WARPDRIVE_NO_RELOAD:-}" = 1 ] && reload=
 
 remove_old() {
   launchctl bootout "$domain" "$old" 2>/dev/null || true   # no-op when not loaded
   rm -f "$old" "$bin/lidwatch"
 }
 
-if [ "$1" = "--uninstall" ]; then
+if [ "${1:-}" = "--uninstall" ]; then
   launchctl bootout "$domain" "$plist" 2>/dev/null || true
   remove_old
   rm -rf "$appdir/WarpDrive.app"
@@ -23,18 +29,27 @@ if [ "$1" = "--uninstall" ]; then
   exit 0
 fi
 
-mkdir -p "$bin" "$appdir"
-install -m 755 "$here/warpdrive" "$bin/warpdrive"
-# Build before touching the running app, so a failed build leaves it as it was.
-if ! "$here/app/build.sh"; then
-  echo "installed warpdrive to $bin; WarpDrive.app did not build (needs swiftc: xcode-select --install), so the running one, if any, was left alone" >&2
+# Build first, so a failed build changes nothing: not the CLI, not the running app.
+if [ "${1:-}" = "--no-build" ]; then
+  [ -d "$here/build/WarpDrive.app" ] || { echo "--no-build: $here/build/WarpDrive.app is missing, so nothing was installed" >&2; exit 1; }
+elif ! "$here/app/build.sh"; then
+  echo "WarpDrive.app did not build (needs swiftc: xcode-select --install), so nothing was installed" >&2
   exit 1
 fi
-mkdir -p "$HOME/Library/LaunchAgents" "$HOME/Library/Logs"
+mkdir -p "$bin" "$appdir" "$HOME/Library/LaunchAgents" "$HOME/Library/Logs"
+install -m 755 "$here/warpdrive" "$bin/warpdrive"
+# Swap the bundle in with two renames, so there is never a moment with no app at that path.
+rm -rf "$appdir/WarpDrive.app.new" "$appdir/WarpDrive.app.old"
+cp -R "$here/build/WarpDrive.app" "$appdir/WarpDrive.app.new"
+[ -e "$appdir/WarpDrive.app" ] && mv "$appdir/WarpDrive.app" "$appdir/WarpDrive.app.old"
+mv "$appdir/WarpDrive.app.new" "$appdir/WarpDrive.app"
+rm -rf "$appdir/WarpDrive.app.old"
+sed "s|@HOME@|$HOME|g" "$here/launchd/dev.warpdrive.app.plist.template" > "$plist"
+if [ -z "$reload" ]; then
+  echo "installed to $bin and $appdir; launchd left alone (WARPDRIVE_NO_RELOAD=1)"
+  exit 0
+fi
 launchctl bootout "$domain" "$plist" 2>/dev/null || true
 remove_old
-rm -rf "$appdir/WarpDrive.app"
-cp -R "$here/build/WarpDrive.app" "$appdir/WarpDrive.app"
-sed "s|@HOME@|$HOME|g" "$here/launchd/dev.warpdrive.app.plist.template" > "$plist"
 launchctl bootstrap "$domain" "$plist"
 echo "installed to $bin and $appdir; WarpDrive loaded (log: ~/Library/Logs/warpdrive.log)"
