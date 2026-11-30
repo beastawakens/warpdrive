@@ -132,7 +132,6 @@ func fromFile(_ path: String) -> Snapshot {
 
 enum Action {
     case run(label: String, args: [String])
-    case toggleLid(resume: Bool)
     case showHerdr(terminal: String)
     case doctor, openLog, quit
     case checkUpdate, update, updateHelp(how: String)
@@ -149,10 +148,10 @@ struct Item {
     static func header(_ t: String) -> Item { Item(kind: .header, title: t, enabled: false) }
 }
 
-var now = Date()   // --now overrides it so --dump-menu output stays the same from run to run
+var fixedNow: Date?   // --now sets it so --dump-menu output stays the same from run to run
 func minutes(_ since: Date?) -> String {
     guard let since = since else { return "unknown time" }
-    let s = Int(now.timeIntervalSince(since))
+    let s = Int((fixedNow ?? Date()).timeIntervalSince(since))
     return s < 60 ? "under 1 min" : s < 3600 ? "\(s / 60) min" : "\(s / 3600) h \(s % 3600 / 60) min"
 }
 func clock(_ t: Date?) -> String {
@@ -199,7 +198,7 @@ func buildMenu(_ s: Snapshot, busy: String?) -> [Item] {
 
     m.append(.sep)
     m.append(Item(title: "Lid trigger", enabled: idle && s.error == nil, checked: s.error == nil && s.lidTrigger,
-                  action: .toggleLid(resume: !s.lidTrigger)))
+                  action: .run(label: s.lidTrigger ? "pause lid trigger" : "resume lid trigger", args: [s.lidTrigger ? "pause" : "resume"])))
     m.append(Item(title: "Sync config to \(s.remote)", enabled: idle, action: .run(label: "sync config", args: ["sync-config"])))
     if let u = up {
         // Homebrew and git checkouts update by their own tools; only a plain install updates itself.
@@ -226,7 +225,6 @@ func dump(_ items: [Item], _ depth: Int = 0) {
             var line = "\(pad)\(i.checked ? "[x] " : "")\(i.title)\(i.children.isEmpty ? "" : " >")\(i.enabled ? "" : " (disabled)")"
             switch i.action {
             case .run(_, let a): line += "  -> warpdrive \(a.joined(separator: " "))"
-            case .toggleLid(let r): line += "  -> warpdrive \(r ? "resume" : "pause")"
             case .doctor: line += "  -> warpdrive doctor"
             case .checkUpdate: line += "  -> warpdrive update --check --json"
             case .update: line += "  -> warpdrive update --yes, then exit 75"
@@ -405,6 +403,7 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     func add(_ items: [Item], to m: NSMenu) {
+        m.autoenablesItems = false  // otherwise AppKit enables every item with a target, ignoring isEnabled
         for i in items {
             if i.kind == .separator { m.addItem(.separator()); continue }
             let mi = NSMenuItem(title: i.title, action: nil, keyEquivalent: "")
@@ -417,13 +416,14 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     func menuWillOpen(_ menu: NSMenu) { menuOpen = true; refresh() }
-    func menuDidClose(_ menu: NSMenu) { menuOpen = false; if stale { redraw() } }
+    // Rebuild just before the next opening, not on close: AppKit may still dispatch the chosen item after close.
+    func menuNeedsUpdate(_ menu: NSMenu) { if stale { redraw() } }
+    func menuDidClose(_ menu: NSMenu) { menuOpen = false }
 
     @objc func fire(_ sender: NSMenuItem) {
         guard let a = actions[sender] else { return }
         switch a {
         case .run(let label, let args): run(label, args)
-        case .toggleLid(let resume): run(resume ? "resume lid trigger" : "pause lid trigger", [resume ? "resume" : "pause"])
         case .doctor: run("doctor", ["doctor"]) { out, err in self.show("warpdrive doctor", out + err) }
         case .checkUpdate: checkUpdate(manual: true)
         case .update: update()
@@ -439,7 +439,7 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 ["PATH": NSHomeDirectory() + "/.local/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin"]) { _, new in new }
             try? p.run()
             NSWorkspace.shared.open(URL(fileURLWithPath: "/Applications/Herdr.app"))
-        case .quit: NSApp.terminate(nil)
+        case .quit: if busy == nil { NSApp.terminate(nil) }
         }
     }
 
@@ -519,7 +519,7 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
 if let n = nowArg {
     guard let t = wdTime.date(from: n) else { fail("--now needs a time like 2026-11-30T13:30:00+0000") }
-    now = t
+    fixedNow = t
 }
 if dumpMenu {
     let s = jsonFile.map(fromFile) ?? fetch()

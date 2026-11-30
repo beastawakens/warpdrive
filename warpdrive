@@ -1072,7 +1072,7 @@ def save_session(s):
 
 
 def event(s, msg):
-    e = {'at': now_iso(), 'event': msg}
+    e = {'at': now_iso(), 'event': no_creds(msg)}  # stored in state, events.jsonl and the menu
     s.setdefault('history', []).append(e)
     log(f'{s["id"][:8]}: {msg}')
     with _log_lock:
