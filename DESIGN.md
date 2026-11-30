@@ -1,0 +1,351 @@
+# warpdrive design
+
+Close the lid on your Mac and your running coding agents (Claude Code, Codex) carry on on
+another machine you own. Open the lid and they come back. Inspired by closethelid.app, but
+the other machine is yours (a DGX Spark, a Mac mini, a VPS) and the plumbing is Herdr
+(herdr-core, `hc`), ssh and git.
+
+This document is the spec. Code must match it; change the spec first if it is wrong.
+
+## Words
+
+- local: the laptop (macOS). remote: the other machine (Linux or macOS), reachable by ssh
+  and added to herdr-core as a machine (`hc machine add <name>`).
+- session: one agent conversation, identified by its id (Claude session id, Codex rollout id).
+- terminal: a herdr-core terminal (`hc ls --json`). Local addresses look like `t16`,
+  remote ones `spark/t5`.
+- owner: which side currently runs a session. Exactly one side owns a session at a time.
+
+## What moves and what does not
+
+Moves: agent conversations (session files), the working tree of every git repo the session
+uses (tracked and untracked, staged state, uncommitted edits, HEAD and branch), small
+non-git working directories, Claude and Codex configuration, memory, chosen env vars.
+
+Does not move: running processes other than the agent (dev servers, test runs, watchers),
+ignored files (.env, node_modules, build output), a turn in progress (it is interrupted and
+the agent is told to carry on), macOS-only tools and credentials (Keychain items other than
+the ones we copy deliberately).
+
+## Proven facts this design rests on (tested 2026-11-30)
+
+- A Claude session file copied to `<config>/projects/<slug>/<id>.jsonl` on another machine
+  resumes with `claude --resume <id>` there, keeps the same id, and can be copied back and
+  resumed again with history from both sides. No rewriting of the file is needed.
+- slug = the cwd as Claude sees it (process.cwd(), i.e. the physical path, symlinks resolved)
+  with every non-alphanumeric character replaced by `-`. Example:
+  `/Users/ed/.claude/handoffs/x` -> `-Users-ed--claude-handoffs-x`.
+- `<config>/sessions/<pid>.json` exists for every interactive claude: pid, sessionId, cwd,
+  status, procStart. `hc get <t> --json` gives `.foreground.pid` and `.foreground.argv`
+  for the program running in a terminal's shell, plus `.status.app` (claude-code, codex, ...)
+  and `.status.state` (idle, working, done, blocked, error), `.keep` and labels.
+- `hc interrupt <t>` presses Esc; the session file stays consistent (every tool_use gets a
+  tool_result). SIGHUP/SIGTERM to claude also leaves it consistent.
+- Codex rollouts live in `~/.codex/sessions/YYYY/MM/DD/rollout-*-<uuid>.jsonl` and embed
+  absolute paths; `codex resume <uuid>` works on another machine after copying the file.
+- `hc run --bg` children die with the terminal that started them unless
+  `--outlive-parent --no-parent` is given.
+- Herdr-started Claude sessions may be Code Mode sessions; resuming one needs
+  `CLAUDE_CODE_EXPERIMENTAL_CODE_MODE=1` (set in settings.json env, which we sync).
+- Mac rsync is openrsync (protocol 29): no `--ignore-missing-args`, no `--info`.
+- The lid angle sensor (HID VendorID 0x5ac, ProductID 0x8104, UsagePage 0x20, Usage 0x8A)
+  is read with feature report 1, bytes 1-2 little-endian = degrees. Poll it; it does not push.
+  Keep the IOHIDManager alive or reads fail with kIOReturnNotOpen.
+
+## Path identity (the key trick)
+
+Everything is far simpler when a path means the same thing on both machines: session
+slugs match, hooks and plugin paths in config keep working, Codex rollouts need no rewrite.
+
+Config `path_map` is a list of `[local_prefix, remote_prefix]` pairs (first match wins). For
+the author's Spark it is the identity `[["/Users/ed", "/Users/ed"]]`: the remote has a real
+directory /Users/ed (made once with sudo) that holds:
+
+- real directories for working trees, notably /Users/ed/src (a mirror owned by warpdrive,
+  separate from the remote user's own ~/src, so warpdrive never overwrites the remote
+  user's own checkouts);
+- symlinks to the remote home for config: .claude, .claude-personal, .codex (and any other
+  names in `remote.home_links`).
+
+A non-identity map (no sudo on a VPS, say `[["/Users/ed", "/home/me/warpdrive"]]`) must
+also work: session files are placed by the slug of the remote realpath, Codex rollouts are
+rewritten with the map, and config files get the map applied to absolute paths.
+
+Always compute the remote slug from `realpath` of the mapped cwd on the remote, never by
+string-mapping the local slug (cwd under a symlinked directory resolves elsewhere).
+
+## Config
+
+`~/.config/warpdrive/config.json` on the local side (JSON; Python 3.9 has no tomllib).
+
+```json
+{
+  "remote": {
+    "name": "spark",               // label used in messages
+    "ssh": "spark",                // ssh destination for ssh/rsync/git
+    "hc_machine": "spark",         // hc machine name; remote terminals are spark/tN
+    "home_links": [".claude", ".claude-personal", ".codex"]
+  },
+  "path_map": [["/Users/ed", "/Users/ed"]],
+  "accounts": [
+    {"name": "work", "local_dir": "~/.claude", "local_json": "~/.claude.json",
+     "remote_dir": "~/.claude", "remote_json": "~/.claude.json", "keychain_token": "claude-setup-token-work"},
+    {"name": "personal", "local_dir": "~/.claude-personal", "local_json": "~/.claude-personal/.claude.json",
+     "remote_dir": "~/.claude-personal", "remote_json": "~/.claude-personal/.claude.json", "keychain_token": "claude-setup-token-personal"}
+  ],
+  "agents": ["claude-code", "codex"],
+  "return_on_open": true,
+  "handover_with_external_display": false,
+  "max_repos_per_session": 8,
+  "max_plain_dir_mb": 200,
+  "env_vars": ["SHORTCUT_API_TOKEN"],
+  "notify": true
+}
+```
+
+`~` in remote_* values expands on the remote. Defaults: if accounts is missing, use one
+account `{name: default, local_dir: ~/.claude, local_json: ~/.claude.json}` mirrored on the
+remote. The first `warpdrive init --remote <ssh> --hc-machine <name>` writes a starter config.
+
+## Commands
+
+```
+warpdrive init [--remote SSH] [--hc-machine NAME]   write a starter config, run doctor
+warpdrive doctor                                     check both sides, print fixes
+warpdrive setup-remote                               idempotent remote setup (below)
+warpdrive sync-config [--account NAME]               push agent config to the remote
+warpdrive go [--all | TERMINAL...] [--trigger T]     hand sessions over to the remote
+warpdrive back [--all | ID...] [--trigger T]         bring sessions back
+warpdrive status [--json]                            who owns what
+warpdrive hold ID                                    runs in a local pane while the remote owns ID
+warpdrive lid closed|open [--external-display]       called by lidwatch; applies config rules
+warpdrive remote <subcommand> ...                    runs ON the remote (same script installed there)
+```
+
+Exit 0 on success; non-zero with a one-line reason on stderr. `--json` where useful.
+All mutating commands take an exclusive lock (`fcntl.flock` on
+`~/.local/state/warpdrive/lock`). Logs append to `~/.local/state/warpdrive/warpdrive.log`.
+
+## State
+
+`~/.local/state/warpdrive/sessions/<id>.json` per handed-over session:
+id, agent (claude-code|codex), account, local_terminal, local_cwd, remote_cwd,
+remote_terminal, repos (list of local repo roots), plain_dirs, owner (remote|local|failed),
+was_working, handed_at, returned_at, history of events.
+
+`~/.local/state/warpdrive/repos.json`: per local repo root: remote path, baseline
+{head, branch (or null if detached), worktree_commit, index_tree} = the state both sides
+agreed on at the last transfer, and owner (remote while any remote-owned session uses it).
+
+Writes are atomic (write temp file, fsync, rename).
+
+## go: hand over
+
+For the selected terminals (`--all`: every live LOCAL terminal, address without "/",
+whose `status.app` is in `agents`, excluding terminals named `wd-*` and sessions already
+owned remotely):
+
+1. Resolve the session.
+   - claude-code: pid = `.foreground.pid` (else the terminal pid, else walk children);
+     find `<account local_dir>/sessions/<pid>.json` across accounts; its sessionId and cwd and
+     the account it was found under. Check procStart/liveness. Session file =
+     `<local_dir>/projects/<slug(cwd)>/<id>.jsonl` (if missing, search projects/*/<id>.jsonl).
+   - codex: the rollout file the codex process has open (`lsof -p PID -Fn`), else the newest
+     rollout whose session_meta cwd equals the terminal cwd. account = "codex".
+   - Unresolvable: skip with a reason; never guess between two candidates.
+2. Interrupt if working: `hc interrupt <t>`, remember was_working. Wait until the session
+   file size is unchanged for 500 ms (max 5 s).
+3. Work out what to sync.
+   - repos: git toplevel of the cwd (if any) plus git toplevels of absolute paths under a
+     mapped prefix that appear in the session file's tool inputs (file_path, path, cwd,
+     notebook_path, and `cd <path>` in Bash commands). Keep those that exist. Cap at
+     `max_repos_per_session` (cwd repo first, then most-mentioned) and log what was dropped.
+   - plain dir: if the cwd is not inside a git repo, is not the home directory and is not a
+     mapped root such as ~/src, and is smaller than `max_plain_dir_mb` (excluding ignored
+     junk like node_modules, .venv, target, dist, build), sync it as a plain dir.
+4. Sync each repo (once per batch; skip repos whose owner is already remote: the remote copy
+   is newer and must not be overwritten):
+   a. Local snapshot WITHOUT touching the local index or working tree:
+      copy .git/index to a temp file, `GIT_INDEX_FILE=tmp git add -A`,
+      `git write-tree` -> worktree tree, `git commit-tree tree -p HEAD` (no parent if unborn)
+      -> W. Index tree I = `git write-tree` with the real index (read only). H = HEAD commit,
+      branch = symbolic ref or null. Worktrees (.git is a file) and submodules must work
+      (submodules: record the gitlink; do not recurse in v1, log it).
+   b. `warpdrive remote ensure-repo RPATH ORIGIN_URL`: if RPATH has no repo, clone ORIGIN_URL
+      (convert git@github.com:o/r to https://github.com/o/r; remote gh auth handles
+      credentials) or, without an origin, `git init`. This makes the first push cheap.
+   c. `git push --no-verify -q <ssh>:<rpath> +W:refs/warpdrive/w +H:refs/warpdrive/h` and
+      push I's tree via a throwaway commit `refs/warpdrive/i` (commit-tree I).
+   d. `warpdrive remote checkout RPATH --head H --branch B --worktree W --index I`:
+      if the remote tree has changes not yet returned, save them first as a commit under
+      `refs/warpdrive/saved/<ts>` (same snapshot method) so nothing is lost; then
+      `git clean -fdq` (not -x: keep remote-only ignored files such as node_modules so the
+      remote can build), `git checkout -q -f -B B H` (or `--detach H`),
+      `git read-tree -u --reset W`, then `git read-tree I`. Result: remote HEAD, branch,
+      index and working tree equal the local ones; `git status` matches.
+   e. Record baseline {H, B, W, I} and owner=remote in repos.json.
+5. Plain dir: rsync it to the mapped path; record a manifest (relpath -> size, mtime_ns).
+6. Place the session on the remote.
+   - claude: remote cwd = map(cwd); `warpdrive remote realpath` (mkdir -p first);
+     slug = slug(realpath). Copy the session file to `<remote_dir>/projects/<slug>/<id>.jsonl`,
+     and if present the sibling directory `projects/<localslug>/<id>/` (subagent
+     transcripts), `file-history/<id>/`, and `projects/<localslug>/memory/` (rsync -u, newer
+     wins). Mark the folder trusted in the remote account json (`projects[realpath]`
+     .hasTrustDialogAccepted = true), atomically.
+   - codex: copy the rollout to the same relative path under the remote ~/.codex/sessions,
+     applying path_map to its contents when the map is not the identity.
+7. Start it on the remote:
+   `hc run --on <hc_machine> --bg --name wd-<id8> --outlive-parent --no-parent --keep --cwd <remote cwd> --label warpdrive=<id> warpdrive remote launch --account A --agent X --id ID [--continue]`
+   `remote launch` sources ~/.config/warpdrive/env.sh, sets CLAUDE_CONFIG_DIR for non-default
+   accounts (unset CLAUDE_CODE_OAUTH_TOKEN), and execs `claude --resume ID [PROMPT]` or
+   `codex resume ID [PROMPT]`. PROMPT (only when was_working): "warpdrive moved this session
+   from <local> to <remote> while you were working. Files and git state are as you left
+   them. Carry on where you left off."
+   Confirm it is alive: within 15 s `hc get <machine>/<t> --json` shows state live and the
+   agent status is not error. If blocked (a trust or login dialog), report it in the failure.
+8. Only now stop the local copy: SIGTERM the local agent pid, wait up to 5 s for it to exit
+   (SIGKILL after). Then type into the local terminal's shell: `hc send <t> "warpdrive hold <id>"`.
+   If the local terminal's program was the agent itself (no shell), rely on `keep` (set it
+   with `hc keep <t>` before step 8) so a shell replaces it.
+9. Save state owner=remote. Notify "Moved N sessions to <remote>".
+
+Failure in steps 4-7 for a session: kill the remote terminal if started, leave the local
+agent running (send it nothing), set owner back to local, restore repos.json baseline for
+repos synced only for it, notify with the reason. One session failing never stops the rest.
+
+Speed matters (the lid is closing): resolve and interrupt all sessions first, then sync repos
+in parallel (threads), then place and start sessions in parallel. Target under 10 s for a few
+sessions on warm mirrors.
+
+## hold (runs in the local pane)
+
+Loop:
+1. Load state. If owner is local: exec the local resume command for the account
+   (`claude --resume ID [PROMPT]` with CLAUDE_CONFIG_DIR for non-default accounts, or
+   `codex resume ID [PROMPT]`). PROMPT only if the remote was working when brought back.
+2. Print one line ("Running on spark as spark/t9. Ctrl+ to detach.") and run
+   `hc attach <remote terminal>`. The user sees and can drive the remote agent in the same pane.
+3. When attach returns: reload state. If owner is local, go to 1. If the remote terminal is
+   finished, run back for this id, then go to 1. If the attach ended because the user
+   detached, ask "b = bring back here, a = attach again, q = leave it on <remote>" (default a
+   after 30 s). If the connection was lost (Mac asleep, network down), wait 3 s and go to 2.
+
+## back: bring sessions home
+
+For each id (`--all`: every session with owner=remote):
+
+1. If the remote agent is working: `hc interrupt <machine>/<t>`, remember was_working. Wait for
+   its session file to settle. Stop it: `hc kill <machine>/<t>` and wait until finished (it
+   was started with --keep, so turn keep off first: `hc keep --off`).
+2. Copy the session file back to `<local_dir>/projects/<local slug>/<id>.jsonl` (and the
+   subagent dir, file-history, memory with newer-wins). Codex: copy back, reverse path_map.
+3. Repos used by this session (each once): 
+   a. `warpdrive remote snapshot RPATH` -> remote H2, B2, W2, I2 (same method as go 4a), stored
+      under refs/warpdrive/back/{h,w,i}. Local `git fetch -q --no-tags <ssh>:<rpath> '+refs/warpdrive/back/*:refs/warpdrive/back/*'`.
+   b. If W2 == baseline W and H2 == baseline H: nothing changed remotely; skip.
+   c. Local snapshot now (W_now). If W_now tree == baseline W tree and local HEAD == baseline H
+      (nobody touched the Mac copy): apply fast-forward:
+      - HEAD: if H2 != H: if B2 == B update refs/heads/B to H2 (H2 descends from H; if not,
+        still move it: the remote rewrote history and the local copy was untouched); if B2
+        differs, create or move refs/heads/B2 to H2 and point HEAD at it; detached: move HEAD.
+      - working tree: make every non-ignored path equal W2: delete paths present in W but not
+        in W2, write paths from W2 (via `git read-tree -u --reset W2` or an equivalent that
+        provably handles untracked files), never touch ignored files.
+      - index = I2 (`git read-tree I2`), then `git update-index -q --refresh`.
+      - Verify: a fresh local snapshot tree equals W2's tree. If not, stop and report.
+      - new baseline = {H2, B2, W2, I2}.
+   d. Else (the Mac copy changed meanwhile): do not touch the working tree. Create branch
+      `warpdrive/<id8>` (suffix -2, -3 if taken) pointing at W2 and notify:
+      "Mac copy changed while away; remote work is on branch warpdrive/<id8>". Baseline stays.
+   e. repo owner = local unless another remote-owned session still uses it.
+4. Plain dirs: for each file the remote changed since the manifest: if the local file is
+   unchanged since the manifest, copy it into place; else write it beside as
+   `<name>.warpdrive-<id8>` and report. Never delete local files in v1 (log remote deletions).
+5. owner=local, returned_at. If the local terminal is gone, start the agent in a new local
+   terminal with `hc run --bg --outlive-parent --no-parent --cwd <cwd> ...`. Otherwise the
+   hold loop in that pane resumes it.
+
+## lid
+
+`warpdrive lid closed [--external-display]`: if an external display is attached and
+handover_with_external_display is false, do nothing (clamshell desk use). Else `go --all --trigger lid`.
+Record the lid state in state dir.
+`warpdrive lid open`: if return_on_open, `back --all --trigger lid` for sessions handed over by
+the lid trigger (manual handovers stay remote until brought back by hand).
+
+## lidwatch (Swift, macOS)
+
+A small command-line program run by launchd (`~/Library/LaunchAgents/dev.warpdrive.lidwatch.plist`,
+RunAtLoad, KeepAlive, PATH including ~/.local/bin and /opt/homebrew/bin, logs to
+~/Library/Logs/warpdrive-lidwatch.log).
+
+- Polls the lid angle at 10 Hz. Arms above 60 degrees. Fires "closed" when the angle stays
+  below 45 degrees for 400 ms; fires "open" when it stays above 60 degrees for 1 s after a
+  closed event. Runs `warpdrive lid closed|open [--external-display]` as a child process
+  (never two at once; queue the latest).
+- External display: any active display that is not built in (CGGetActiveDisplayList,
+  CGDisplayIsBuiltin).
+- Sleep fallback: IORegisterForSystemPower. On kIOMessageCanSystemSleep (0xe0000270) allow.
+  On kIOMessageSystemWillSleep (0xe0000280): if no "closed" handover ran since the last open,
+  run `warpdrive lid closed` and wait for it (max 20 s) before IOAllowPowerChange.
+- Macs without the sensor: log it once and rely on the sleep fallback.
+- `lidwatch --print` prints the angle and exits (for doctor and testing).
+
+## setup-remote (idempotent)
+
+1. Install this script on the remote as ~/.local/bin/warpdrive (scp + chmod).
+2. If path_map is the identity for the home: check the mapped home exists and is writable (if
+   not, print the one sudo command the user must run); create mapped src dirs; create
+   symlinks home_links -> remote home equivalents (never replace a real directory).
+3. Write ~/.config/warpdrive/shell.sh and source it from ~/.bashrc and ~/.zshrc (marker line,
+   added once). It defines, per account that is not the default, an alias like the local
+   one (`claude-personal` = `env -u CLAUDE_CODE_OAUTH_TOKEN CLAUDE_CONFIG_DIR=~/.claude-personal claude`),
+   `claude-token` (reads ~/.config/warpdrive/tokens/<account>, 0600) and
+   `<alias>-bg`, and sources ~/.config/warpdrive/env.sh.
+4. env.sh (0600): exports of env_vars read from the local login shell.
+5. Tokens: each account's keychain_token copied from the local Keychain
+   (`security find-generic-password -s NAME -w`) to the remote tokens dir (0600).
+
+## sync-config
+
+Per account, local_dir -> remote_dir with rsync (-a, -l keeps symlinks when path_map is the
+identity, else -L): top-level *.md, settings.json, settings.local.json, statusline scripts
+(any top-level *.sh), hooks/, skills/, commands/, agents/, output-styles/, plugins/
+(marketplaces and installed plugins), and projects/*/memory/ (newer wins, -u, in both
+directions). Apply path_map to settings.json and plugins/installed_plugins.json and
+known_marketplaces.json when the map is not the identity.
+Account json merge (remote side, atomic, keeps the remote's oauthAccount, userID and other
+keys): mcpServers <- local; for each local projects[path] under a mapped prefix, set
+projects[map(path)] fields hasTrustDialogAccepted, mcpServers, enabledMcpjsonServers,
+disabledMcpjsonServers, allowedTools from local.
+Codex: ~/.codex/config.toml, AGENTS.md, prompts/, skills/ (never auth.json, sessions,
+logs, *.sqlite).
+Then `doctor` lists programs referenced by hooks, statusLine and mcpServers commands that the
+remote lacks.
+
+## doctor
+
+Checks and prints a fix for each failure: config valid; hc present, machine connected; ssh
+works non-interactively; remote warpdrive version equals local; mapped home writable;
+remote claude/codex versions vs local (warn on skew); each remote account logged in
+(`claude auth status` with CLAUDE_CONFIG_DIR) and which email; lid sensor readable;
+launchd agent loaded; missing remote programs.
+
+## Safety rules
+
+- Never write to the local working tree except the verified fast-forward in back 3c.
+- Never delete local files outside that fast-forward.
+- Never touch terminals that warpdrive did not select; never touch remote terminals that it
+  did not start (name wd-*, label warpdrive).
+- One owner per session; refuse to hand over a session the state says is remote, and refuse
+  to bring back one that is local.
+- Every step logs; every failure says what to do next.
+
+## Tests
+
+`tests/` with Python unittest, no network: a "local remote" mode (`remote.ssh = "local"`)
+runs remote subcommands as local subprocesses and pushes to local paths, with a temp
+path_map. Cover slug, path mapping, session-file path extraction, snapshot and checkout
+(modified, staged, untracked, deleted, renamed, binary, executable bit, ignored untouched,
+unborn HEAD, detached HEAD, linked worktree), back fast-forward and back conflict branch,
+plain-dir return with conflicts, state locking. `make test` runs them.
