@@ -118,7 +118,7 @@ class FakeHc:
 
     def ls(self):
         return [{'address': a, 'agent': (x.get('status') or {}).get('app'), 'name': x.get('name'),
-                 'status': (x.get('status') or {}).get('state')}
+                 'status': (x.get('status') or {}).get('state'), 'where': x.get('where'), 'cwd': x.get('cwd')}
                 for a, x in self.terms.items() if x['state'] == 'live']
 
     def run(self, args):
@@ -1044,6 +1044,111 @@ class EndToEndTests(Base):
 
     SID2 = '22222222-2222-3333-4444-555555555555'
     SID3 = '33333333-2222-3333-4444-555555555555'
+
+    def test_list(self):
+        proj = self.make_repo('proj')
+        self.claude_session(proj, working=False)
+        self.claude_session(proj, working=False, sid=self.SID2, term='t2')
+        self.hc.terms['t1']['where'] = 'daily / infosec'
+        self.hc.terms['t2']['where'] = 'daily / pr-jump'
+        self.hc.add('t3', status=None, where='daily / pr-jump')  # a plain shell
+        self.hc.add('t4', name='wd-deps-x', status={'app': 'claude-code', 'state': 'idle'})
+        self.assertEqual(wd.go(self.cfg, ['t1'], hc=self.hc), 0)
+        out = wd.listing(self.cfg, hc=self.hc)
+        self.assertEqual(out['remote'], {'name': 'spark', 'hc_machine': 'spark'})
+        self.assertEqual(out['lid'], {'paused': False, 'state': 'unknown'})
+        rt = wd.load_session(SID)['remote_terminal']
+        self.assertEqual(out['away'], [{
+            'id': SID, 'agent': 'claude-code', 'account': 'default', 'space': 'daily', 'tab': 'infosec',
+            'local_terminal': 't1', 'remote_terminal': rt, 'remote_status': 'idle',
+            'handed_at': wd.load_session(SID)['handed_at'], 'trigger': 'manual', 'cwd': proj}])
+        # t1 still shows claude-code in the fake, but its session is away; t3 runs no agent; t4 is ours
+        self.assertEqual(out['here'], [{'space': 'daily', 'tab': 'pr-jump', 'terminal': 't2', 'agent': 'claude-code',
+                                        'status': 'idle', 'cwd': proj}])
+        self.assertIsNone(out['hc_error'])
+        self.hc.terms[rt]['state'] = 'finished'
+        self.assertIsNone(wd.listing(self.cfg, hc=self.hc)['away'][0]['remote_status'])
+
+    def test_list_without_hc_or_with_a_bad_session_file(self):
+        proj = self.make_repo('proj')
+        self.claude_session(proj, working=False)
+        self.assertEqual(wd.go(self.cfg, ['t1'], hc=self.hc), 0)
+        write(os.path.join(wd.sessions_dir(), self.SID2 + '.json'), '{"cut short')
+        write(os.path.join(wd.sessions_dir(), self.SID3 + '.json'), 'null')
+        with self.assertRaises(ValueError):
+            wd.all_sessions()  # go and back still stop on a bad file
+        with mock.patch.object(self.hc, 'ls', side_effect=wd.HcError('hc ls: daemon not running')):
+            out = wd.listing(self.cfg, hc=self.hc)
+        self.assertEqual(out['hc_error'], 'hc ls: daemon not running')
+        self.assertEqual([(a['id'], a['remote_status']) for a in out['away']], [(SID, None)])
+        self.assertEqual(out['here'], [])
+        self.assertIn('unreadable, skipped', read(os.path.join(wd.state_dir(), 'warpdrive.log')).decode())
+
+    def test_go_space(self):
+        proj = self.make_repo('proj')
+        for sid, t, where in ((SID, 't1', 'a / x'), (self.SID2, 't2', 'a / y'), (self.SID3, 't3', 'b / x')):
+            self.claude_session(proj, working=False, sid=sid, term=t)
+            self.hc.terms[t]['where'] = where
+        with self.assertRaisesRegex(wd.WdError, 'no agent terminals here in space c'):
+            wd.go(self.cfg, space='c', hc=self.hc)
+        with self.assertRaises(wd.WdError):
+            wd.go(self.cfg, ['t1'], space='a', hc=self.hc)
+        self.assertEqual(wd.go(self.cfg, space='a', hc=self.hc), 0)
+        self.assertEqual([(wd.load_session(x) or {}).get('owner') for x in (SID, self.SID2, self.SID3)],
+                         ['remote', 'remote', None])
+        self.assertEqual(wd.load_session(self.SID2)['tab'], 'y')
+
+    def test_events_hide_credentials(self):
+        s = {'id': SID}
+        wd.event(s, 'clone of https://me:tok3n@github.com/o/r failed')
+        self.assertNotIn('tok3n', json.dumps(s))
+        self.assertNotIn('tok3n', read(wd.events_path()).decode())
+
+    def test_history(self):
+        self.assertEqual(wd.history(5), [])
+        proj = self.make_repo('proj')
+        self.claude_session(proj, working=False)
+        self.hc.terms['t1']['where'] = 'daily / infosec'
+        self.assertEqual(wd.go(self.cfg, ['t1'], hc=self.hc), 0)
+        with open(wd.events_path(), 'a') as f:
+            f.write('{"cut short')
+        self.assertEqual(wd.back(self.cfg, [SID], hc=self.hc), 0)
+        h = wd.history(50)
+        self.assertEqual([(e['id'], e['space'], e['tab']) for e in h], [(SID, 'daily', 'infosec')] * len(h))
+        self.assertEqual([e['event'].split()[0] for e in h], ['resumed', 'brought', 'handed'], h)
+        self.assertTrue(h[-1]['event'].startswith('handed over to spark'))
+        self.assertEqual(set(h[0]), {'at', 'id', 'event', 'space', 'tab'})
+        self.assertEqual(wd.history(1), h[:1])
+        out = io.StringIO()
+        with mock.patch('sys.stdout', out):
+            self.assertEqual(wd.main(['history', '--json', '--limit', '1']), 0)
+        self.assertEqual(json.loads(out.getvalue()), h[:1])
+        with open(wd.events_path(), 'a') as f:
+            f.write('null\n[1]\n')  # valid JSON but not an event: the app would drop the whole list
+        self.assertEqual(wd.history(50), h)
+
+    def test_events_file_rotates(self):
+        s = {'id': SID}
+        with mock.patch.object(wd, 'EVENTS_MAX', 300):
+            for i in range(10):
+                wd.event(s, f'event {i}')
+        self.assertLessEqual(os.path.getsize(wd.events_path()), 300 + 200)
+        self.assertTrue(os.path.exists(wd.events_path() + '.1'))
+        self.assertFalse(os.path.exists(wd.events_path() + '.2'))
+        self.assertEqual(wd.history(1)[0]['event'], 'event 9')
+
+    def test_pause_stops_the_lid(self):
+        proj = self.make_repo('proj')
+        self.claude_session(proj, working=True)
+        self.assertEqual(wd.main(['pause']), 0)
+        self.assertEqual(wd.lid(self.cfg, 'closed', False, hc=self.hc), 0)
+        self.assertIsNone(wd.load_session(SID))
+        self.assertEqual(wd.listing(self.cfg, hc=self.hc)['lid'], {'paused': True, 'state': 'closed'})
+        self.assertEqual(wd.main(['resume']), 0)
+        self.assertEqual(wd.main(['resume']), 0)  # already on: still fine
+        self.assertEqual(wd.lid(self.cfg, 'closed', False, hc=self.hc), 0)
+        self.assertEqual(wd.load_session(SID)['owner'], 'remote')
+        self.assertFalse(wd.listing(self.cfg, hc=self.hc)['lid']['paused'])
 
     def test_two_sessions_in_one_repo_back_all(self):
         proj = self.make_repo('proj')

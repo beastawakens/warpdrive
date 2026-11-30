@@ -5,6 +5,7 @@ DESIGN.md is the spec. The same file runs on both machines: "warpdrive remote ..
 half that runs on the remote.
 """
 import argparse
+import collections
 import contextlib
 import fcntl
 import fnmatch
@@ -1038,8 +1039,22 @@ def find_session(prefix):
     return read_json(hits[0]) if len(hits) == 1 else None
 
 
-def all_sessions():
-    return [read_json(p) for p in sorted(glob.glob(os.path.join(sessions_dir(), '*.json')))]
+def all_sessions(skip_bad=False):
+    """Every session file. skip_bad logs and drops unreadable ones (for listing); go and back stop on them."""
+    out = []
+    for p in sorted(glob.glob(os.path.join(sessions_dir(), '*.json'))):
+        try:
+            s = read_json(p)
+        except (OSError, ValueError) as e:
+            if not skip_bad:
+                raise
+            log(f'{p}: unreadable, skipped: {e}')
+            continue
+        if skip_bad and not isinstance(s, dict):
+            log(f'{p}: not a session, skipped')
+            continue
+        out.append(s)
+    return out
 
 
 def save_session(s):
@@ -1048,8 +1063,52 @@ def save_session(s):
 
 
 def event(s, msg):
-    s.setdefault('history', []).append({'at': now_iso(), 'event': msg})
+    e = {'at': now_iso(), 'event': no_creds(msg)}  # stored in state, events.jsonl and the menu
+    s.setdefault('history', []).append(e)
     log(f'{s["id"][:8]}: {msg}')
+    with _log_lock:
+        try:
+            # Keep one old generation so the file stays small: history() reads it whole.
+            if os.path.exists(events_path()) and os.path.getsize(events_path()) > EVENTS_MAX:
+                os.replace(events_path(), events_path() + '.1')
+            with open(events_path(), 'a') as f:
+                f.write(json.dumps(dict(e, id=s['id'], space=s.get('space'), tab=s.get('tab'))) + '\n')
+        except OSError:
+            pass
+
+
+EVENTS_MAX = 1 << 20
+
+
+def events_path():
+    return os.path.join(state_dir(), 'events.jsonl')
+
+
+def history(limit):
+    """The last limit session events, newest first."""
+    try:
+        with open(events_path()) as f:
+            tail = collections.deque(f, maxlen=max(limit, 0))
+    except FileNotFoundError:
+        return []
+    out = []
+    for line in reversed(tail):
+        with contextlib.suppress(ValueError):  # a line cut short by a crash mid-write
+            out.append(json.loads(line))
+    return [x for x in out if isinstance(x, dict)]
+
+
+def split_where(where):
+    """hc ls gives "where" as "space / tab". It has no space IDs, so a space named "a / b" reads as space a."""
+    space, _, tab = (where or '').partition(' / ')
+    return space or None, tab or None
+
+
+def here_terminals(cfg, terms, sessions):
+    """Live local agent terminals from hc ls that warpdrive could hand over."""
+    away = {s.get('local_terminal') for s in sessions if s.get('owner') == 'remote'}
+    return [t for t in terms if '/' not in t['address'] and t.get('agent') in cfg['agents']
+            and not (t.get('name') or '').startswith('wd-') and t['address'] not in away]
 
 
 def repos_path():
@@ -1458,22 +1517,28 @@ def in_parallel(fn, items):
     return out, crash
 
 
-def go(cfg, terminals=None, all_=False, trigger='manual', hc=None, states=None):
+def go(cfg, terminals=None, all_=False, trigger='manual', hc=None, states=None, space=None):
     hc = hc or HC
     t0 = time.time()
     remote = Remote(cfg)
     name = cfg['remote']['name']
-    if not all_ and not terminals:
-        raise WdError('name the terminals to hand over, or use --all')
+    if sum(map(bool, (terminals, all_, space))) != 1:
+        raise WdError('name the terminals to hand over, or use --all or --space')
+    terms = hc.ls()
     if all_:
-        terminals = [t['address'] for t in hc.ls()
-                     if '/' not in t['address'] and t.get('agent') in cfg['agents']
-                     and not (t.get('name') or '').startswith('wd-')
-                     and (states is None or t.get('status') in states)]
+        terminals = [t['address'] for t in here_terminals(cfg, terms, all_sessions())
+                     if states is None or t.get('status') in states]
+    if space:
+        terminals = [t['address'] for t in here_terminals(cfg, terms, all_sessions())
+                     if split_where(t.get('where'))[0] == space]
+        if not terminals:
+            raise WdError(f'no agent terminals here in space {space}')
+    where = {t['address']: t.get('where') for t in terms}
     sessions, skipped = [], 0
     for t in terminals or []:
         try:
             s = resolve(cfg, hc, t)
+            s['space'], s['tab'] = split_where(where.get(t))
             old = load_session(s['id'])
             if old and old.get('owner') == 'remote':
                 raise WdError(f'session {s["id"][:8]} is already on {name}')
@@ -2077,9 +2142,25 @@ def hold_loop(cfg, sid, name, hc):
                 ask('Bringing it back failed (see above). Press Enter to attach again. ', 30)
 
 
+def paused_path():
+    return os.path.join(state_dir(), 'paused')
+
+
+def pause(on):
+    if on:
+        write_atomic(paused_path(), now_iso() + '\n')
+    else:
+        with contextlib.suppress(FileNotFoundError):
+            os.unlink(paused_path())
+    print(json.dumps({'paused': on}))
+
+
 def lid(cfg, state, external, hc=None):
     write_json(os.path.join(state_dir(), 'lid.json'),
                {'state': state, 'external_display': external, 'at': now_iso()})
+    if os.path.exists(paused_path()):
+        say(f'lid {state}: the lid trigger is paused (warpdrive resume turns it on); doing nothing')
+        return 0
     if state == 'closed':
         if external and not cfg['handover_with_external_display']:
             say('lid closed with an external display attached; staying here')
@@ -2089,6 +2170,30 @@ def lid(cfg, state, external, hc=None):
     if cfg['return_on_open']:
         return back(cfg, all_=True, trigger='lid', only_trigger='lid', hc=hc)
     return 0
+
+
+def listing(cfg, hc=None):
+    """What the menu bar app shows. One hc ls and the state files only: the app calls it often.
+    Without hc it still lists what is away, from the state files alone, and says why in hc_error."""
+    try:
+        terms, hc_error = (hc or HC).ls(), None
+    except WdError as e:
+        terms, hc_error = [], str(e)
+    by_addr = {t['address']: t for t in terms}
+    rows = all_sessions(skip_bad=True)
+    away = [{'id': s['id'], 'agent': s.get('agent'), 'account': s.get('account'), 'space': s.get('space'),
+             'tab': s.get('tab'), 'local_terminal': s.get('local_terminal'),
+             'remote_terminal': s.get('remote_terminal'),
+             'remote_status': (by_addr.get(s.get('remote_terminal')) or {}).get('status'),
+             'handed_at': s.get('handed_at'), 'trigger': s.get('trigger'), 'cwd': s.get('local_cwd')}
+            for s in rows if s.get('owner') == 'remote']
+    here = [dict(zip(('space', 'tab'), split_where(t.get('where'))), terminal=t['address'], agent=t.get('agent'),
+                 status=t.get('status'), cwd=t.get('cwd'))
+            for t in here_terminals(cfg, terms, rows)]
+    lid_state = (read_json(os.path.join(state_dir(), 'lid.json')) or {}).get('state')
+    return {'remote': {'name': cfg['remote']['name'], 'hc_machine': cfg['remote']['hc_machine']},
+            'lid': {'paused': os.path.exists(paused_path()), 'state': lid_state or 'unknown'},
+            'away': away, 'here': here, 'hc_error': hc_error}
 
 
 def status(as_json):
@@ -2392,12 +2497,11 @@ def doctor(cfg, hc=None):
         check(a['ok'], f'account {name} logged in on {remote.name}' + (f' as {a["email"]}' if a.get('email') else ''),
               f'on {remote.name}: CLAUDE_CONFIG_DIR=... claude auth login, or claude-token')
     if sys.platform == 'darwin' and not remote.local:
-        lw = shutil.which('lidwatch')
-        p = run([lw, '--print'], check=False) if lw else None
-        check(bool(p and p.returncode == 0), 'lid angle sensor readable', 'install lidwatch (see README)', warn=True)
-        p = run(['launchctl', 'list', 'dev.warpdrive.lidwatch'], check=False)
-        check(p.returncode == 0, 'lidwatch launchd agent loaded',
-              'launchctl load ~/Library/LaunchAgents/dev.warpdrive.lidwatch.plist', warn=True)
+        lw = expand('~/Applications/WarpDrive.app/Contents/MacOS/WarpDrive')
+        p = run([lw, '--print'], check=False) if os.access(lw, os.X_OK) else None
+        check(bool(p and p.returncode == 0), 'lid angle sensor readable', 'run ./install.sh (see README)', warn=True)
+        p = run(['launchctl', 'list', 'dev.warpdrive.app'], check=False)
+        check(p.returncode == 0, 'WarpDrive launchd agent loaded', 'run ./install.sh', warn=True)
     check(not r['missing'], f'{remote.name} has every program your hooks and MCP servers run'
           + (f' (missing: {", ".join(r["missing"])})' if r['missing'] else ''), 'install them there', warn=True)
     return 1 if bad else 0
@@ -2775,8 +2879,10 @@ def main(argv=None):
     cmd('setup-remote', lambda a: setup_remote(load_config()), 'idempotent remote setup', lock=True)
     sp = cmd('sync-config', lambda a: sync_config(load_config(), a.account), 'push agent config to the remote', lock=True)
     sp.add_argument('--account')
-    sp = cmd('go', lambda a: go(load_config(), a.terminals, a.all, a.trigger), 'hand sessions over to the remote', lock=True)
+    sp = cmd('go', lambda a: go(load_config(), a.terminals, a.all, a.trigger, space=a.space),
+             'hand sessions over to the remote', lock=True)
     sp.add_argument('--all', action='store_true')
+    sp.add_argument('--space', help='every agent terminal here in this herdr space')
     sp.add_argument('--trigger', default='manual')
     sp.add_argument('terminals', nargs='*')
     sp = cmd('back', lambda a: back(load_config(), a.ids, a.all, a.trigger), 'bring sessions back', lock=True)
@@ -2785,6 +2891,13 @@ def main(argv=None):
     sp.add_argument('ids', nargs='*')
     sp = cmd('status', lambda a: status(a.json), 'who owns what')
     sp.add_argument('--json', action='store_true')
+    sp = cmd('list', lambda a: print(json.dumps(listing(load_config()))), 'sessions away and here, as JSON')
+    sp.add_argument('--json', action='store_true', help='the default and only format')
+    sp = cmd('history', lambda a: print(json.dumps(history(a.limit))), 'recent session events, newest first, as JSON')
+    sp.add_argument('--json', action='store_true', help='the default and only format')
+    sp.add_argument('--limit', type=int, default=50)
+    cmd('pause', lambda a: pause(True), 'turn the lid trigger off')
+    cmd('resume', lambda a: pause(False), 'turn the lid trigger back on')
     sp = cmd('hold', lambda a: hold(load_config(), a.id), 'run in the local pane while the remote owns ID')
     sp.add_argument('id')
     sp = cmd('lid', lambda a: lid(load_config(), a.state, a.external_display), 'called by lidwatch', lock=True)

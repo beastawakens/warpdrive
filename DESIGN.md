@@ -40,7 +40,7 @@ the ones we copy deliberately).
   resumed again with history from both sides. No rewriting of the file is needed.
 - slug = the cwd as Claude sees it (process.cwd(), i.e. the physical path, symlinks resolved)
   with every non-alphanumeric character replaced by `-`. Example:
-  `/Users/ed/.claude/handoffs/x` -> `-Users-ed--claude-handoffs-x`.
+  `/Users/you/.claude/handoffs/x` -> `-Users-you--claude-handoffs-x`.
 - `<config>/sessions/<pid>.json` exists for every interactive claude: pid, sessionId, cwd,
   status, procStart. `hc get <t> --json` gives `.foreground.pid` and `.foreground.argv`
   for the program running in a terminal's shell, plus `.status.app` (claude-code, codex, ...)
@@ -64,16 +64,16 @@ Everything is far simpler when a path means the same thing on both machines: ses
 slugs match, hooks and plugin paths in config keep working, Codex rollouts need no rewrite.
 
 Config `path_map` is a list of `[local_prefix, remote_prefix]` pairs (first match wins). For
-the author's Spark it is the identity `[["/Users/ed", "/Users/ed"]]`: the remote has a real
-directory /Users/ed (made once with sudo) that holds:
+a DGX Spark it is the identity `[["/Users/you", "/Users/you"]]`: the remote has a real
+directory /Users/you (made once with sudo) that holds:
 
-- real directories for working trees, notably /Users/ed/src (a mirror owned by warpdrive,
+- real directories for working trees, notably /Users/you/src (a mirror owned by warpdrive,
   separate from the remote user's own ~/src, so warpdrive never overwrites the remote
   user's own checkouts);
 - symlinks to the remote home for config: .claude, .claude-personal, .codex (and any other
   names in `remote.home_links`).
 
-A non-identity map (no sudo on a VPS, say `[["/Users/ed", "/home/me/warpdrive"]]`) must
+A non-identity map (no sudo on a VPS, say `[["/Users/you", "/home/me/warpdrive"]]`) must
 also work: session files are placed by the slug of the remote realpath, Codex rollouts are
 rewritten with the map, and config files get the map applied to absolute paths.
 
@@ -92,7 +92,7 @@ string-mapping the local slug (cwd under a symlinked directory resolves elsewher
     "hc_machine": "spark",         // hc machine name; remote terminals are spark/tN
     "home_links": [".claude", ".claude-personal", ".codex"]
   },
-  "path_map": [["/Users/ed", "/Users/ed"]],
+  "path_map": [["/Users/you", "/Users/you"]],
   "accounts": [
     {"name": "work", "local_dir": "~/.claude", "local_json": "~/.claude.json",
      "remote_dir": "~/.claude", "remote_json": "~/.claude.json", "keychain_token": "claude-setup-token-work"},
@@ -123,11 +123,15 @@ warpdrive init [--remote SSH] [--hc-machine NAME]   write a starter config, run 
 warpdrive doctor                                     check both sides, print fixes
 warpdrive setup-remote                               idempotent remote setup (below)
 warpdrive sync-config [--account NAME]               push agent config to the remote
-warpdrive go [--all | TERMINAL...] [--trigger T]     hand sessions over to the remote
+warpdrive go [--all | --space NAME | TERMINAL...] [--trigger T]
+                                                     hand sessions over to the remote
 warpdrive back [--all | ID...] [--trigger T]         bring sessions back
 warpdrive status [--json]                            who owns what
+warpdrive list [--json]                              sessions away and agents here, as JSON (menu bar app)
+warpdrive history [--json] [--limit N]               recent session events, newest first, as JSON
+warpdrive pause | resume                             turn the lid trigger off or on
 warpdrive hold ID                                    runs in a local pane while the remote owns ID
-warpdrive lid closed|open [--external-display]       called by lidwatch; applies config rules
+warpdrive lid closed|open [--external-display]       called by the WarpDrive app; applies config rules
 warpdrive remote <subcommand> ...                    runs ON the remote (same script installed there)
 ```
 
@@ -141,7 +145,16 @@ URLs in logged or printed text lose any `user:token@` part.
 `~/.local/state/warpdrive/sessions/<id>.json` per handed-over session:
 id, agent (claude-code|codex), account, local_terminal, local_cwd, remote_cwd,
 remote_terminal, repos (list of local repo roots), plain_dirs, owner (remote|local|failed),
-was_working, handed_at, returned_at, history of events.
+was_working, handed_at, returned_at, space and tab (the herdr "where" of the local terminal at
+handover), history of events.
+
+`~/.local/state/warpdrive/events.jsonl`: every session event (the same ones as in each
+session's history) as one JSON line {at, id, event, space, tab}. `history` reads its tail.
+When it grows past 1 MB, the next event moves it to `events.jsonl.1` (replacing any older one)
+and starts a new file, so `history` never reads more than 1 MB.
+
+`~/.local/state/warpdrive/lid.json` holds the last lid state; the file `paused` exists while
+the lid trigger is paused.
 
 `~/.local/state/warpdrive/repos.json`: per local repo root: remote path, baseline
 {head, branch (or null if detached), worktree_commit, index_tree} = the state both sides
@@ -153,7 +166,8 @@ Writes are atomic (write temp file, fsync, rename).
 
 For the selected terminals (`--all`: every live LOCAL terminal, address without "/",
 whose `status.app` is in `agents`, excluding terminals named `wd-*` and sessions already
-owned remotely):
+owned remotely; `--space NAME`: the same, limited to terminals whose herdr space, the part of
+`hc ls` "where" before " / ", is NAME):
 
 1. Resolve the session.
    - claude-code: pid = `.foreground.pid` (else the terminal pid, else walk children);
@@ -328,15 +342,45 @@ For each id (`--all`: every session with owner=remote):
 handover_with_external_display is false, do nothing (clamshell desk use). Else `go --all --trigger lid`
 limited to terminals whose status is in `lid_states` (default working and blocked): idle sessions
 lose nothing by staying, and each one moved costs memory on the remote.
-Record the lid state in state dir.
+Record the lid state in state dir. While the lid trigger is paused (`warpdrive pause`, undone by
+`warpdrive resume`), `lid closed` and `lid open` record the state, say they are paused and do
+nothing else.
+
+## list and history (for the menu bar app)
+
+`warpdrive list --json` prints
+`{remote: {name, hc_machine}, lid: {paused, state: open|closed|unknown}, away: [...], here: [...], hc_error}`.
+`away` has one entry per remote-owned session: id, agent, account, space, tab, local_terminal,
+remote_terminal, remote_status (the remote terminal's status in `hc ls`, or null when it is not
+live), handed_at, trigger, cwd. `here` has one entry per terminal `go --all` would pick, before
+the lid_states filter: space, tab, terminal, agent, status, cwd. The app calls it often, so it
+makes one `hc ls` call and reads state files: no ssh and no `hc get` per terminal.
+If `hc ls` fails, `hc_error` holds the reason (null otherwise), `here` is empty and `away` still
+lists every remote-owned session from the state files, with `remote_status` null. A session file
+that cannot be read is logged and left out; `go` and `back` still stop on it.
+
+The space comes from `hc ls`'s "where" (`space / tab`), split at the first ` / `. `hc ls` has
+no space IDs, so a space whose name contains ` / ` is not supported: it reads as the space named
+by its first part.
+
+`warpdrive history --json [--limit N]` (default 50) prints the newest N lines of events.jsonl,
+newest first. A line cut short by a crash, or one that is not a JSON object, is skipped.
 `warpdrive lid open`: if return_on_open, `back --all --trigger lid` for sessions handed over by
 the lid trigger (manual handovers stay remote until brought back by hand).
 
-## lidwatch (Swift, macOS)
+## WarpDrive app (Swift, macOS)
 
-A small command-line program run by launchd (`~/Library/LaunchAgents/dev.warpdrive.lidwatch.plist`,
-RunAtLoad, KeepAlive, PATH including ~/.local/bin and /opt/homebrew/bin, logs to
-~/Library/Logs/warpdrive-lidwatch.log).
+A menu bar app, `app/WarpDrive.swift` (single file, AppKit, no Xcode project). `app/build.sh`
+compiles it with `swiftc -O` into `build/WarpDrive.app` (`LSUIElement` true, so no Dock icon;
+bundle id `dev.warpdrive.app`). `install.sh` copies it to `~/Applications/WarpDrive.app` and
+loads `~/Library/LaunchAgents/dev.warpdrive.app.plist` (RunAtLoad, KeepAlive only after a crash, PATH including
+~/.local/bin and /opt/homebrew/bin, log ~/Library/Logs/warpdrive.log). It replaces lidwatch;
+install.sh removes the old `dev.warpdrive.lidwatch` agent and binary. The app holds no state:
+it runs the `warpdrive` CLI and shows what the CLI says. "Quit WarpDrive" stops the app, and so
+lid watching, until the next login (launchd restarts it only after a crash). Quit is disabled
+while an action runs, because the app would lose track of it.
+
+### Lid watching (everything lidwatch did)
 
 - Polls the lid angle at 10 Hz. Arms above 60 degrees. Fires "closed" when the angle stays
   below 45 degrees for 400 ms; fires "open" when it stays above 60 degrees for 1 s after a
@@ -347,9 +391,62 @@ RunAtLoad, KeepAlive, PATH including ~/.local/bin and /opt/homebrew/bin, logs to
 - Sleep fallback: IORegisterForSystemPower. On kIOMessageCanSystemSleep (0xe0000270) allow.
   On kIOMessageSystemWillSleep (0xe0000280): if no "closed" handover ran since the last open,
   run `warpdrive lid closed` and wait for it (max 28 s; Apple allows about 30 s, and measured
-  handovers take 14 s idle and 22 s mid-task) before IOAllowPowerChange.
+  handovers take 14 s idle and 22 s mid-task) before IOAllowPowerChange. A running menu action
+  holds warpdrive's lock, so the wait covers it too, within the same 28 s. No alert opens
+  during the wait: a modal alert would keep sleep waiting until someone clicked OK, so alerts
+  wait until it ends.
+- The angle timer and the 15 s refresh run in the common run loop modes, so they keep running
+  while the menu or an alert is open.
 - Macs without the sensor: log it once and rely on the sleep fallback.
-- `lidwatch --print` prints the angle and exits (for doctor and testing).
+- Options: `--print` prints the angle and exits (for doctor and testing); `--dry-run` logs the
+  commands instead of running them, menu actions included; `--warpdrive PATH` names the CLI (default: `warpdrive` on PATH).
+
+### Menu
+
+The status item shows an SF Symbol (`bolt.horizontal.circle`; `arrow.triangle.2.circlepath.circle`
+while an action runs) and, beside it, the number of sessions away when it is above 0. The app
+runs `warpdrive list --json` when the menu opens and every 15 s, and `warpdrive history --json
+--limit 15` with it, never two at once. If `list` fails, the header shows its last stderr line; the
+menu does not alert. If only `hc` fails, a second header line says so and the away list still
+shows. New data that arrives while the menu is open waits until it closes: rebuilding an open
+menu would close the submenu under the pointer.
+
+```
+<remote>: N away · lid trigger on|off
+Away on <remote>
+  <space> / <tab>  <status> · <time away>  >  Bring back | Show in herdr
+                    (no space: the local terminal, or the first 8 characters of the id)
+  Bring all back                              (disabled when none)
+On this Mac
+  <space> >  Move whole space | <tab> (<status>) ...   one item per agent terminal
+Recent >      last 15 history lines, e.g. "13:02 moved daily / infosec"
+Lid trigger   checkmark; click to pause or resume
+Sync config to <remote> | Run doctor (output in an alert) | Open log | Quit WarpDrive
+```
+
+Actions run asynchronously, one at a time; while one runs the menu header says so and every
+action that would start another is disabled. A non-zero exit shows the last 8 lines of output
+in an alert, stdout then stderr: warpdrive gives most failure reasons on stdout. "Show in herdr" opens Herdr.app; it does not pick the terminal (`hc` has no focus command).
+
+Commands the app runs: `back ID`, `back --all`, `go TERMINAL...`, `go --space=NAME`, `sync-config`, `doctor`,
+`pause`, `resume`, `list --json`, `history --json --limit N`.
+
+### What the app reads
+
+From `warpdrive list --json`: `remote.name`; `lid.paused` (the lid trigger is on when false); each
+`away` entry's `id`, `space`, `tab`, `local_terminal`, `remote_status` and `handed_at` (time away is now minus
+`handed_at`); and the `here` list of agent terminals (`space`, `tab`, `terminal`, `status`),
+which the app groups by `space`. From `warpdrive history --json --limit 15`: `at`, `event`, `space`,
+`tab`. Any of `space` and `tab` may be null. Menu actions run `back ID`, `back --all`, `go TERMINAL`,
+`go --space=NAME` (one argument, so a name that starts with `-` works; not offered for terminals with no space), `sync-config`, `doctor`, `pause`
+and `resume`.
+
+### Testing
+
+`WarpDrive --dump-menu [--json-file PATH] [--now TIME]` prints the menu as indented text and exits. With
+`--json-file` it reads `{"list": ..., "history": ...}` (see `app/fixtures/`); without, it runs
+`warpdrive`. `--now` fixes the clock (for example `2026-11-30T13:30:00+0000`) so the time away is the same on every run. In the dump, `>` marks a submenu, `[x]` a checkmark, `---` a separator, `#` a
+non-clickable line, and `->` the command a click runs. Clicking in the real menu bar is not tested.
 
 ## setup-remote (idempotent)
 
