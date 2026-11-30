@@ -215,6 +215,22 @@ class Base(unittest.TestCase):
 
 
 class PathTests(unittest.TestCase):
+    def test_split_links(self):
+        with tempfile.TemporaryDirectory() as d:
+            d = os.path.realpath(d)
+            cfgdir, outside = os.path.join(d, 'cfg'), os.path.join(d, 'repo', 'skill')
+            write(os.path.join(cfgdir, 'CLAUDE.md'), 'x')
+            write(os.path.join(outside, 'SKILL.md'), 'y')
+            os.makedirs(os.path.join(cfgdir, 'skills'))
+            os.symlink(outside, os.path.join(cfgdir, 'skills', 'out'))
+            os.symlink(os.path.join(d, 'gone'), os.path.join(cfgdir, 'skills', 'dangling'))
+            os.symlink(os.path.join(cfgdir, 'CLAUDE.md'), os.path.join(cfgdir, 'skills', 'inside'))
+            rels = ['CLAUDE.md', 'skills/out', 'skills/dangling', 'skills/inside']
+            with mock.patch.object(wd, 'say'):
+                as_is, followed = wd.split_links(cfgdir, rels, [cfgdir], [])
+            self.assertEqual(as_is, ['CLAUDE.md', 'skills/inside'])
+            self.assertEqual(followed, ['skills/out/SKILL.md'])
+
     def test_slug(self):
         self.assertEqual(wd.slug('/Users/ed/.claude/handoffs/x'), '-Users-ed--claude-handoffs-x')
 
@@ -1152,12 +1168,11 @@ class RemoteSideTests(Base):
         self.assertEqual(read(os.path.join(rdir, 'CLAUDE.md')), b'be nice\n')
         self.assertTrue(os.access(os.path.join(rdir, 'hooks/pre.sh'), os.X_OK))
         self.assertFalse(os.path.exists(os.path.join(rdir, 'plugins/m/node_modules')))
-        # Only what the remote cannot download: the lists and plugins from a local-directory marketplace.
-        self.assertTrue(os.path.exists(os.path.join(rdir, 'plugins/installed_plugins.json')))
-        self.assertTrue(os.path.exists(os.path.join(rdir, 'plugins/cache/mine/p/1.0/plugin.json')))
-        self.assertFalse(os.path.exists(os.path.join(rdir, 'plugins/cache/gh')))
-        self.assertFalse(os.path.exists(os.path.join(rdir, 'plugins/marketplaces')))
-        self.assertTrue(os.path.islink(os.path.join(rdir, 'skills/linked')))
+        # The remote installs plugins itself and keeps its own plugin lists.
+        self.assertFalse(os.path.exists(os.path.join(rdir, 'plugins')))
+        # A skill linked from outside the config dir arrives as files: its target is not on the remote.
+        self.assertFalse(os.path.islink(os.path.join(rdir, 'skills/linked')))
+        self.assertEqual(read(os.path.join(rdir, 'skills/linked/SKILL.md')), b'skill\n')
         self.assertEqual(read(os.path.join(rmem, 'MEMORY.md')), b'local memory\n')
         self.assertFalse(os.path.exists(os.path.join(os.path.dirname(rmem), f'{SID}.jsonl')))
         self.assertEqual(read(os.path.join(ldir, 'projects', wd.slug(proj), 'memory/remote-only.md')),

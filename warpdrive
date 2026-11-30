@@ -350,14 +350,14 @@ def rsync_splits_args():
     return _rsync_splits
 
 
-def push_files(remote, src_root, rels, dst_root, update=False):
-    """Copy src_root/rel to dst_root/rel on the remote for each rel (files and symlinks)."""
+def push_files(remote, src_root, rels, dst_root, update=False, follow=False):
+    """Copy src_root/rel to dst_root/rel on the remote for each rel (files and symlinks; follow: copy what links point at)."""
     if not rels:
         return
     with tempfile.NamedTemporaryFile('w', delete=False, suffix='.list') as f:
         f.write('\n'.join(rels) + '\n')
     try:
-        remote.rsync(['-ltp' + ('u' if update else ''), f'--files-from={f.name}',
+        remote.rsync([('-Ltp' if follow else '-ltp') + ('u' if update else ''), f'--files-from={f.name}',
                       src_root.rstrip('/') + '/', remote.rsync_url(dst_root.rstrip('/') + '/')])
     finally:
         os.unlink(f.name)
@@ -1956,9 +1956,7 @@ def local_env(var):
     return p.stdout.rsplit('@@wd@@', 1)[1] or None
 
 
-def setup_remote(cfg):
-    remote = Remote(cfg)
-    pm = cfg['path_map']
+def install_self(remote):
     if remote.local:
         dst = os.path.join(remote.local_home or expand('~'), '.local/bin/warpdrive')
         os.makedirs(os.path.dirname(dst), exist_ok=True)
@@ -1968,6 +1966,12 @@ def setup_remote(cfg):
         run(['scp', '-q', *SSH_OPTS, SCRIPT, f'{remote.ssh}:.local/bin/warpdrive'])
         run(['ssh', *SSH_OPTS, remote.ssh, 'chmod 755 ~/.local/bin/warpdrive'])
     say(f'installed warpdrive {VERSION} on {remote.name}')
+
+
+def setup_remote(cfg):
+    remote = Remote(cfg)
+    pm = cfg['path_map']
+    install_self(remote)
     home = expand('~')
     mhome = map_path(home, pm)
     src = [map_path(d, pm) for d in [os.path.join(home, 'src')] if os.path.isdir(d) and map_path(d, pm)]
@@ -2002,9 +2006,7 @@ def setup_remote(cfg):
 
 CONFIG_FILES = ['settings.json', 'settings.local.json']
 CONFIG_DIRS = ['hooks', 'skills', 'commands', 'agents', 'output-styles']
-PLUGIN_FILES = ['plugins/installed_plugins.json', 'plugins/known_marketplaces.json', 'plugins/blocklist.json']
-FETCHABLE = ('github', 'git', 'url')  # marketplace sources the remote downloads itself
-MAPPED_CONFIG = ['settings.json', 'plugins/installed_plugins.json', 'plugins/known_marketplaces.json']
+MAPPED_CONFIG = ['settings.json']
 
 
 def config_files(root, names, top_globs, dirs):
@@ -2018,15 +2020,49 @@ def config_files(root, names, top_globs, dirs):
     return rels
 
 
-def plugin_files(ldir, names):
-    """The plugin lists, plus cached plugins from marketplaces the remote cannot download (a local directory)."""
-    rels = [r for r in PLUGIN_FILES if os.path.isfile(os.path.join(ldir, r))]
+def split_links(root, rels, keep_roots, names):
+    """Return (as_is, followed): links into keep_roots stay links; links elsewhere are copied as what they
+    point at, because the target (a repo checkout, ~/.agents) is not on the remote; dangling links are dropped."""
+    as_is, followed = [], []
+    for rel in rels:
+        p = os.path.join(root, rel)
+        if not os.path.islink(p):
+            as_is.append(rel)
+            continue
+        target = os.path.realpath(p)
+        if not os.path.exists(target):
+            say(f'skipped {rel}: it links to {os.readlink(p)}, which does not exist')
+        elif any(target == k or target.startswith(k + os.sep) for k in keep_roots):
+            as_is.append(rel)
+        elif os.path.isdir(target):
+            followed.extend(os.path.join(rel, r) for r in walk_files(target, '', names))
+        else:
+            followed.append(rel)
+    return as_is, followed
+
+
+def plugin_plan(remote, ldir, names):
+    """Which plugins the remote should install, and from which marketplaces. The remote keeps its own plugin
+    lists: copying ours would pin it to our versions. A local-folder marketplace is copied over first."""
+    st = read_json(os.path.join(ldir, 'settings.json'), {}) or {}
+    inst = (read_json(os.path.join(ldir, 'plugins', 'installed_plugins.json'), {}) or {}).get('plugins') or {}
+    want = {p for p, on in (st.get('enabledPlugins') or {}).items() if on}
+    want |= {p for p, xs in inst.items() if any((x or {}).get('scope') == 'user' for x in xs or [])}
     known = read_json(os.path.join(ldir, 'plugins', 'known_marketplaces.json'), {}) or {}
-    for m, v in known.items():
-        if ((v or {}).get('source') or {}).get('source') not in FETCHABLE and '/' not in m and m not in ('', '.', '..'):
-            if os.path.isdir(os.path.join(ldir, 'plugins', 'cache', m)):
-                rels.extend(walk_files(ldir, f'plugins/cache/{m}', names))
-    return rels
+    markets = {}
+    for m in sorted({p.split('@', 1)[1] for p in want if '@' in p}):
+        src = ((known.get(m) or {}).get('source') or {}) if re.match(r'^[\w.-]+$', m) else {}
+        kind = src.get('source')
+        if kind == 'github' and src.get('repo'):
+            markets[m] = src['repo']
+        elif kind in ('git', 'url') and src.get('url'):
+            markets[m] = src['url']
+        elif kind == 'directory' and os.path.isdir(src.get('path') or ''):
+            rpath = remote.expand(f'~/.local/share/warpdrive/marketplaces/{m}')
+            remote.run(['mkdir', rpath])
+            push_files(remote, src['path'], list(walk_files(src['path'], '', names)), rpath, follow=True)
+            markets[m] = rpath
+    return {'want': sorted(want), 'marketplaces': markets}
 
 
 def sync_memory(cfg, remote, ldir, rdir):
@@ -2064,6 +2100,7 @@ def sync_memory(cfg, remote, ldir, rdir):
 
 def sync_config(cfg, only=None):
     remote = Remote(cfg)
+    install_self(remote)  # remote subcommands below must match this version
     pm = cfg['path_map']
     ident = is_identity(pm)
     transform = None if ident else (lambda rel: rel in MAPPED_CONFIG)
@@ -2075,12 +2112,15 @@ def sync_config(cfg, only=None):
             say(f'{a["name"]}: {ldir} does not exist; skipped')
             continue
         rels = config_files(ldir, cfg['regenerable'], ['*.md', '*.sh'] + CONFIG_FILES, CONFIG_DIRS)
-        rels += plugin_files(ldir, cfg['regenerable'])
         remote.run(['mkdir', rdir])
+        keep_roots = [os.path.realpath(expand(x['local_dir'])) for x in cfg['accounts']]
+        rels, followed = split_links(ldir, rels, keep_roots, cfg['regenerable'])
         if ident:
             push_files(remote, ldir, rels, rdir)  # -l keeps symlinks: paths mean the same there
+            push_files(remote, ldir, followed, rdir, follow=True)
         else:
-            push_mapped(remote, ldir, [(r, r) for r in rels], rdir, transform=transform, pairs=pm)
+            push_mapped(remote, ldir, [(r, r) for r in rels + followed], rdir, transform=transform, pairs=pm)
+        rels += followed
         pushed, pulled = sync_memory(cfg, remote, ldir, rdir)
         lj = read_json(expand(a['local_json']), {}) or {}
         payload = {'mcpServers': lj.get('mcpServers') or {}, 'projects': {}}
@@ -2091,8 +2131,8 @@ def sync_config(cfg, only=None):
         payload = json.loads(map_text(json.dumps(payload), pm))
         remote.run(['merge-account-json', a['remote_json']], json.dumps(payload))
         say(f'{a["name"]}: {len(rels)} config files, {pushed} memory files sent, {pulled} brought back')
-        for pid in remote.json(['plugins', a['remote_dir']]):
-            say(f'{remote.name} lacks plugin {pid} ({a["name"]}); install it there: claude plugin install {pid}')
+        for pid in remote.json(['plugins', a['remote_dir']], plugin_plan(remote, ldir, cfg['regenerable'])):
+            say(f'{remote.name} could not install plugin {pid} ({a["name"]}); see ~/.local/state/warpdrive/warpdrive.log there')
     if only is None and os.path.isdir(codex_home()):
         rels = config_files(codex_home(), cfg['regenerable'], ['config.toml', 'AGENTS.md'], ['prompts', 'skills'])
         rcodex = remote.expand('~/.codex')
@@ -2122,8 +2162,9 @@ def config_programs(cfg):
             words = [w for w in shlex.split(c or '') if not re.match(r'^\w+=', w)]
         except ValueError:
             continue
-        if words and words[0] not in ('env', 'sh', 'bash', 'zsh') and '$' not in words[0]:
-            progs.add(map_path(words[0], cfg['path_map']) or words[0])
+        prog = words[0].lstrip('({') if words else ''  # "(git ... &" runs git in a subshell
+        if prog and prog not in ('env', 'sh', 'bash', 'zsh') and '$' not in prog:
+            progs.add(map_path(prog, cfg['path_map']) or prog)
     return sorted(progs)
 
 
@@ -2339,23 +2380,43 @@ def r_put_file(a):
 
 
 def r_plugins(a):
-    """Refresh marketplaces from their sources, then list installed plugins whose files are missing here."""
+    """Add the marketplaces and install the plugins the local side uses; print the ones still missing."""
+    plan = json.load(sys.stdin)
     d = expand(a.config_dir)
     env = {'PATH': tool_path()}
     if d != expand('~/.claude'):
         env['CLAUDE_CONFIG_DIR'] = d
-    def missing():
-        installed = (read_json(os.path.join(d, 'plugins', 'installed_plugins.json'), {}) or {}).get('plugins') or {}
-        return sorted(pid for pid, xs in installed.items()
-                      if any(x.get('installPath') and not os.path.exists(x['installPath']) for x in xs or []))
+
+    def installed():
+        inst = (read_json(os.path.join(d, 'plugins', 'installed_plugins.json'), {}) or {}).get('plugins') or {}
+        return {p for p, xs in inst.items() if any((x or {}).get('installPath') and os.path.exists(x['installPath'])
+                                                   for x in xs or [])}
 
     claude = shutil.which('claude', path=env['PATH'])
-    if missing() and claude:
+
+    def cl(*args):
         with contextlib.suppress(WdError):
-            r = run([claude, 'plugin', 'marketplace', 'update'], env=env, check=False, timeout=120)
+            r = run([claude, 'plugin', *args], env=env, check=False, timeout=180)
             if r.returncode != 0:
-                log(f'claude plugin marketplace update ({d}) failed: {(r.stderr or r.stdout).strip()}')
-    print(json.dumps(missing()))
+                log(f'claude plugin {" ".join(args)} ({d}) failed: {(r.stderr or r.stdout).strip()}')
+
+    if not claude:
+        print(json.dumps(sorted(set(plan['want']) - installed())))
+        return 0
+    known = read_json(os.path.join(d, 'plugins', 'known_marketplaces.json'), {}) or {}
+    for m, src in plan['marketplaces'].items():
+        cur = (known.get(m) or {}).get('source') or {}
+        if src in (cur.get('repo'), cur.get('url'), cur.get('path')):
+            continue
+        if m in known:
+            cl('marketplace', 'remove', m)
+        cl('marketplace', 'add', src)
+    todo = [p for p in plan['want'] if p not in installed()]
+    if todo:
+        cl('marketplace', 'update')
+        for p in todo:
+            cl('install', p)
+    print(json.dumps(sorted(set(plan['want']) - installed())))
     return 0
 
 
