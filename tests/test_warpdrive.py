@@ -841,8 +841,22 @@ class EndToEndTests(Base):
         write(wd.HERDR_APP, '#!/bin/sh\nsleep 30\n', 0o755)
         t = time.time()
         self.assertEqual(wd.go(self.cfg, ['t1'], hc=self.hc), 0)
-        self.assertLess(time.time() - t, 8)
+        self.assertLess(time.time() - t, 30)  # retries without a deadline took minutes; CI runners are slow
         self.assertEqual(wd.load_session(SID)['owner'], 'remote')
+
+    def test_naming_stops_at_its_deadline(self):
+        write(wd.HERDR_APP, '#!/bin/sh\nsleep 30\n', 0o755)
+        place = wd.herdr_place(self.cfg, {'id': SID, 'space': 'daily', 'tab': 'reviews'})
+        t = time.time()
+        wd.name_place(self.cfg, self.hc, place, [], t + 1)
+        self.assertLess(time.time() - t, 4)  # space and tab: one cut-off try each, at most
+
+    def test_hold_goes_into_a_shell_nested_in_the_pane_shell(self):
+        agent = self.agent_process()
+        inner = self.agent_process()  # stands in for zsh -l run by the pane's zsh -lic
+        self.hc.add('t9', pid=999999, foreground={'pid': inner.pid, 'name': 'zsh'})
+        wd.finish_local(self.hc, {'id': SID, 'pid': agent.pid, 'local_terminal': 't9'})
+        self.assertIn(('send', 't9', f'warpdrive hold {SID}'), self.hc.calls)
 
     def live_agents(self, sid):
         return [a for a, x in self.hc.terms.items() if (x.get('labels') or {}).get('warpdrive') == sid

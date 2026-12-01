@@ -516,6 +516,7 @@ class Hc:
 
 
 HC = Hc()
+SHELLS = {'zsh', 'bash', 'fish', 'sh', 'dash', 'ksh', 'tcsh', 'nu'}
 HERDR_APP = 'herdr-app'  # the Herdr desktop app's CLI; tests point it elsewhere
 
 
@@ -1550,8 +1551,10 @@ def finish_local(hc, s):
     deadline = time.time() + 5
     while True:
         info = hc.get(t) or {}
-        fg = (info.get('foreground') or {}).get('pid')
-        if info.get('state') == 'live' and info.get('pid') != s['pid'] and fg in (None, info.get('pid')):
+        fg = info.get('foreground') or {}
+        # The pane's own program, or any shell: a pane can run its shell inside another (zsh -lic "zsh -l").
+        if info.get('state') == 'live' and info.get('pid') != s['pid'] and \
+                (fg.get('pid') in (None, info.get('pid')) or fg.get('name') in SHELLS):
             break
         if time.time() > deadline:
             raise WdError(f'no shell came back in {t}; run warpdrive hold {s["id"]} there')
