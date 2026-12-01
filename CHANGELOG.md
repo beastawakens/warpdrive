@@ -4,8 +4,17 @@ All notable changes to warpdrive are in this file. The format follows [Keep a Ch
 
 ## [Unreleased]
 
+## [0.4.0] - 2026-12-01
+
+### Added
+
+- Several remotes in priority order (`remotes`). Closing the lid hands sessions to the first one that is ready. `go --to NAME` picks one. `--remote NAME` limits setup-remote, sync-config and doctor. The menu shows sessions by machine and offers Move to each one. Configs with a single `remote`, and state from 0.3.0, keep working.
+
 ### Changed
 
+- Opening the lid brings sessions back from every remote; one that cannot be reached no longer holds up the others.
+- `warpdrive update` copies the new version to every remote it can reach.
+- `warpdrive status` reads the config to name each session's remote, so it fails without a valid config.
 - The website's demo shows one generic "other machine" (a DGX Spark, a Mac mini or a VPS) instead of a switch between the three, which only changed a label.
 
 ## [0.3.0] - 2026-12-01

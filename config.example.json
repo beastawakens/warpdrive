@@ -1,14 +1,32 @@
 {
-  "remote": {
-    "name": "spark",
-    "ssh": "spark",
-    "hc_machine": "spark",
-    "home_links": [
-      ".claude",
-      ".claude-personal",
-      ".codex"
-    ]
-  },
+  "remotes": [
+    {
+      "name": "spark",
+      "ssh": "spark",
+      "hc_machine": "spark",
+      "home_links": [
+        ".claude",
+        ".claude-personal",
+        ".codex"
+      ]
+    },
+    {
+      "name": "vps",
+      "ssh": "vps",
+      "hc_machine": "vps",
+      "home_links": [
+        ".claude",
+        ".claude-personal",
+        ".codex"
+      ],
+      "path_map": [
+        [
+          "/Users/you",
+          "/home/me/warpdrive"
+        ]
+      ]
+    }
+  ],
   "path_map": [
     [
       "/Users/you",

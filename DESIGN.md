@@ -9,8 +9,8 @@ This document is the spec. Code must match it; change the spec first if it is wr
 
 ## Words
 
-- local: the laptop (macOS). remote: the other machine (Linux or macOS), reachable by ssh
-  and added to herdr-core as a machine (`hc machine add <name>`).
+- local: the laptop (macOS). remote: one of the machines in `remotes` (Linux or macOS), tried in
+  order, each reachable by ssh and added to herdr-core as a machine (`hc machine add <name>`).
 - session: one agent conversation, identified by its id (Claude session id, Codex rollout id).
 - terminal: a herdr-core terminal (`hc ls --json`). Local addresses look like `t16`,
   remote ones `spark/t5`.
@@ -125,6 +125,23 @@ remote since the handover stays there, and later lid opens leave it too (its tri
 Tool results, notes the harness adds and warpdrive's own carry-on prompt do not count. Bring it back from
 the menu or with `warpdrive back`.
 
+`remotes` lists the machines in priority order. Each takes the keys above (`name`, `ssh`,
+`hc_machine`, `home_links`) and may have its own `path_map`; a remote without one uses the
+top-level `path_map`:
+
+```json
+"remotes": [
+  {"name": "spark", "ssh": "spark", "hc_machine": "spark"},
+  {"name": "vps", "ssh": "vps", "hc_machine": "vps", "path_map": [["/Users/you", "/home/me/warpdrive"]]}
+]
+```
+
+The single `remote` key still works and means a one-item `remotes`; a config with both is refused.
+`ssh` and `hc_machine` are required; `name` defaults to `hc_machine` and must not be empty or start
+with `-`. Names must be unique, and so must `hc_machine` values (remote terminal addresses, and so old
+state, are keyed by machine). Each remote's `home_links` defaults as before. `init` writes a
+one-remote config; to add machines, turn `remote` into `remotes` by hand.
+
 `~` in remote_* values expands on the remote. Defaults: if accounts is missing, use one
 account `{name: default, local_dir: ~/.claude, local_json: ~/.claude.json}` mirrored on the
 remote. The first `warpdrive init --remote <ssh> --hc-machine <name>` writes a starter config.
@@ -133,11 +150,12 @@ remote. The first `warpdrive init --remote <ssh> --hc-machine <name>` writes a s
 
 ```
 warpdrive init [--remote SSH] [--hc-machine NAME]   write a starter config, run doctor
-warpdrive doctor                                     check both sides, print fixes
-warpdrive setup-remote                               idempotent remote setup (below)
-warpdrive sync-config [--account NAME]               push agent config to the remote
-warpdrive go [--all | --space NAME | TERMINAL...] [--trigger T]
-                                                     hand sessions over to the remote
+warpdrive doctor [--remote NAME]                     check both sides, print fixes
+warpdrive setup-remote [--remote NAME]               idempotent remote setup (below)
+warpdrive sync-config [--account NAME] [--remote NAME]
+                                                     push agent config to the remotes
+warpdrive go [--all | --space NAME | TERMINAL...] [--to NAME] [--trigger T]
+                                                     hand sessions over to a remote
 warpdrive back [--all | ID...] [--trigger T]         bring sessions back
 warpdrive status [--json]                            who owns what
 warpdrive list [--json]                              sessions away and agents here, as JSON (menu bar app)
@@ -160,19 +178,26 @@ URLs in logged or printed text lose any `user:token@` part.
 id, agent (claude-code|codex), account, local_terminal, local_cwd, remote_cwd,
 remote_terminal, repos (list of local repo roots), plain_dirs, owner (remote|local|failed),
 was_working, handed_at, returned_at, space and tab (the herdr "where" of the local terminal at
-handover), history of events.
+handover), remote (the name of the remote it went to), history of events. State from 0.3.0 has no
+`remote`: such a session belongs to the remote whose `hc_machine` is the machine part of its
+`remote_terminal` (`spark/t5`), else to the first remote. back writes `remote` into it before it
+clears `remote_terminal`. A session on a remote that has since been renamed or removed from config
+cannot come back until the remote is put back; list still shows it under the old name.
 
 `~/.local/state/warpdrive/events.jsonl`: every session event (the same ones as in each
 session's history) as one JSON line {at, id, event, space, tab}. `history` reads its tail.
 When it grows past 1 MB, the next event moves it to `events.jsonl.1` (replacing any older one)
 and starts a new file, so `history` never reads more than 1 MB.
 
-`~/.local/state/warpdrive/lid.json` holds the last lid state; the file `paused` exists while
+`~/.local/state/warpdrive/lid.json` holds the last lid state and, after a lid open that left a remote
+unreachable, `down`: those remotes' names (see lid open); the file `paused` exists while
 the lid trigger is paused.
 
 `~/.local/state/warpdrive/repos.json`: per local repo root: remote path, baseline
 {head, branch (or null if detached), worktree_commit, index_tree} = the state both sides
 agreed on at the last transfer, and owner (remote while any remote-owned session uses it).
+It has no remote field: the remote holding a repo is the remote of its remote-owned sessions, and
+a second record of the same fact would need migrating.
 
 Writes are atomic (write temp file, fsync, rename).
 
@@ -183,13 +208,43 @@ whose `status.app` is in `agents`, excluding terminals named `wd-*` and sessions
 owned remotely; `--space NAME`: the same, limited to terminals whose herdr space, the part of
 `hc ls` "where" before " / ", is NAME):
 
-After step 1 and before interrupting anyone, go asks the remote for its home and warpdrive
-version (`warpdrive remote info`). If ssh cannot connect (exit 255, or no answer in time),
-nothing is handed over. If its version differs from the local one, or its warpdrive is there
-but fails (a cut-off copy, say), go first installs this script there (as setup-remote step 1)
-and asks again, so an update on the Mac reaches the remote before any remote subcommand runs. back
-makes the same check before its step 1; if that fails, back stops nothing, every session stays on
-the remote, and it exits 1.
+After step 1 and before interrupting anyone, go picks one remote for the whole batch (the
+waterfall). `--to NAME` picks that one, and so does a config with one remote, which has nothing to
+fall back to: as in 0.3.0, neither filter nor short budget applies. Otherwise:
+
+- Priority order, except that a remote holding the repo or folder some session in the batch runs in
+  (its current directory's repo, or the directory) goes first, so that session is not refused.
+- `hc machine ls --json` (3 s): a remote whose machine hc lists as `needs_login` or `unreachable`
+  is skipped. `connecting`, `connected`, a missing machine, or every one when hc fails, is asked
+  over ssh.
+- The rest are asked at once for their home and warpdrive version (`warpdrive remote info`), all
+  within `PROBE_BUDGET` (8 s; the lid holds sleep about 28 s and a handover takes about 5 s).
+- In priority order, the first that answered is used, without waiting for slower ones further
+  down. If ssh could not connect (exit 255, or no answer in time), the next is tried. If its
+  version differs from the local one, or its warpdrive is there but fails (a cut-off copy, say),
+  go first installs this script there (as setup-remote step 1) and asks again, so an update on
+  the Mac reaches the remote before any remote subcommand runs; if that fails, the next is tried.
+  This check and install get `INSTALL_BUDGET` (10 s) past the probe budget, every ssh, scp and
+  info call bounded by what is left; a remote reached after that is skipped. A remote whose
+  `info` prints something that is not JSON (a shell banner) counts as a failing warpdrive.
+- If none is ready, nothing is handed over and nobody is interrupted.
+
+From then on every step uses the chosen remote and its path_map. With several remotes, one that
+answers ssh in more than 8 s counts as not ready, and the log says so.
+
+A batch goes to one remote, so a session that needs a repo or plain folder held on another remote
+(by a session still away there) is refused: "<path> is on <remote> with session
+<id8>; bring that session back first, or move this one with go --to <remote>". Its current
+directory's repo or folder is checked once the remote is chosen, before anyone is interrupted, so
+such a session keeps its turn; the repos planning finds are checked again after planning, when it
+has already been interrupted. Every path counts, not only the first one away: a repo held on the
+chosen remote does not hide another held on a third. A plain folder counts as held when a folder
+away is the same, inside it or around it. A refused session that is still working joins the busy
+ones, so another session in the batch that shares one of its repos or folders is refused too. A
+session file that cannot be read stops go before the waterfall.
+
+back makes the same version check per remote before its step 1; if that fails, back stops nothing on
+that remote, its sessions stay there, and it exits 1.
 
 1. Resolve the session.
    - claude-code: pid = `.foreground.pid` (else the terminal pid, else walk children);
@@ -281,7 +336,8 @@ are being installed in <machine>/<t> (`hc wait <machine>/<t>` before running tes
    (SIGKILL after). Then type into the local terminal's shell: `hc send <t> "warpdrive hold <id>"`.
    If the local terminal's program was the agent itself (no shell), rely on `keep` (set it
    with `hc keep <t>` before step 8) so a shell replaces it.
-9. Notify "Moved N sessions to <remote>".
+9. Record the remote's name in each session's state. Notify "Moved N sessions to <remote>", plus
+   " (<names> not ready)" when the waterfall skipped any.
 
 Failure in steps 4-7 for a session: kill the remote terminal if started, leave the local
 agent running (send it nothing), set owner back to local, restore repos.json baseline for
@@ -308,7 +364,7 @@ Loop:
    non-default accounts, or `codex resume ID [PROMPT]`). PROMPT only if the remote was working
    when brought back. Deciding under the lock that back holds while it runs step 5 means
    exactly one of them starts the agent; exec releases the lock.
-2. Print one line ("Running on spark as spark/t9. Ctrl+ to detach.") and run
+2. Print one line naming the session's remote ("Running on spark as spark/t9. Ctrl+ to detach.") and run
    `hc attach <remote terminal>`. The user sees and can drive the remote agent in the same pane.
 3. When attach returns: reload state. If owner is local, go to 1. If the remote terminal is
    finished, run back for this id, then go to 1. If the attach ended because the user
@@ -317,7 +373,10 @@ Loop:
 
 ## back: bring sessions home
 
-For each id (`--all`: every session with owner=remote):
+For each id (`--all`: every session with owner=remote), grouped by the remote the session is on, one
+remote after another in priority order. Each group checks its remote first; a remote that cannot be
+reached stops only its own sessions, and the others still come back. A session on a remote that is no
+longer in config fails with a message saying to add it back.
 
 1. If the remote agent is working: `hc interrupt <machine>/<t>`, remember was_working. Wait for
    its session file to settle. Stop it: `hc kill <machine>/<t>` and wait until finished (it
@@ -371,10 +430,11 @@ nothing else.
 ## list and history (for the menu bar app)
 
 `warpdrive list --json` prints
-`{remote: {name, hc_machine}, lid: {paused, state: open|closed|unknown}, away: [...], here: [...], hc_error}`.
+`{remote: {name, hc_machine}, remotes: [{name, hc_machine}], lid: {paused, state: open|closed|unknown}, away: [...], here: [...], hc_error}`.
+`remotes` is every remote in priority order; `remote` is the first, for apps from 0.3.0.
 `away` has one entry per remote-owned session: id, agent, account, space, tab, local_terminal,
 remote_terminal, remote_status (the remote terminal's status in `hc ls`, or null when it is not
-live), handed_at, trigger, cwd. `here` has one entry per terminal `go --all` would pick, before
+live), handed_at, trigger, cwd, remote (the name of the remote it is on). `here` has one entry per terminal `go --all` would pick, before
 the lid_states filter: space, tab, terminal, agent, status, cwd. The app calls it often, so it
 makes one `hc ls` call and reads state files: no ssh and no `hc get` per terminal.
 If `hc ls` fails, `hc_error` holds the reason (null otherwise), `here` is empty and `away` still
@@ -388,11 +448,16 @@ by its first part.
 `warpdrive history --json [--limit N]` (default 50) prints the newest N lines of events.jsonl,
 newest first. A line cut short by a crash, or one that is not a JSON object, is skipped.
 `warpdrive lid open`: if return_on_open, `back --all --trigger lid` for sessions handed over by
-the lid trigger (manual handovers stay remote until brought back by hand). First it waits up to 45 s
-(wall clock) for the remote to answer, since a Mac just opened may still be rejoining Wi-Fi and
-Tailscale; each try gets only the time left. A remote that ssh reaches but whose warpdrive fails counts
-as reachable, so back's version check can repair it. If it never answers, nothing is touched and it exits 3; the app runs `lid open` again every
-60 s, up to 15 times, while the lid stays open.
+the lid trigger (manual handovers stay remote until brought back by hand), from every remote that has
+any. First it waits up to 45 s (wall clock, for all remotes at once) for each of those remotes to
+answer, since a Mac just opened may still be rejoining Wi-Fi and Tailscale; each try gets only the
+time left. A remote that ssh reaches but whose warpdrive fails counts as reachable, so back's version
+check can repair it. Sessions on remotes that answered come back; those on a remote that never answers
+are not touched, and the command exits 3 while any such remote is left; the app runs `lid open` again
+every 60 s, up to 15 times, while the lid stays open. Such a run records those remotes as `down` in
+lid.json, and a `lid open` that follows another `lid open` (the app's retry) only brings sessions
+back from them: a session whose back failed on a remote that answered waits for the next real lid
+open, as in 0.3.0. A remote removed from config is reported, not retried.
 
 The app never starts a lid command once the Mac has agreed to sleep (until it wakes, or 30 s if the
 sleep is called off): a command started then hangs mid-way until the next wake. An "open" still
@@ -444,8 +509,8 @@ shows. New data that arrives while the menu is open waits until it closes: rebui
 menu would close the submenu under the pointer.
 
 ```
-<remote>: N away · lid trigger on|off
-Away on <remote>
+<remote>, <remote>...: N away · lid trigger on|off
+Away on <remote>                              one section per remote with sessions on it
   <space> / <tab>  <status> · <time away>  >  Bring back | Show in herdr
                     (no space: the local terminal, or the first 8 characters of the id)
   Bring all back                              (disabled when none)
@@ -453,8 +518,15 @@ On this Mac
   <space> >  Move whole space | <tab> (<status>) ...   one item per agent terminal
 Recent >      last 15 history lines, e.g. "13:02 moved daily / infosec"
 Lid trigger   checkmark; click to pause or resume
-Sync config to <remote> | Run doctor (output in an alert) | Open log | Quit WarpDrive
+Sync config to <remote>, <remote>... | Run doctor (output in an alert) | Open log | Quit WarpDrive
 ```
+
+Away sections follow the order of `remotes`, then any remote named by a session but no longer in
+config. With nothing away there is one "Away on <every remote>" header and "Nothing away". With one
+remote the menu is the same as in 0.3.0. With several, each space submenu offers "Move whole space
+to <remote>" per remote, and each terminal is a submenu of "Move to <remote>" items (`go --to=NAME`).
+There is no "move to whichever is ready" item: a click picks a machine, and the lid does the
+waterfall.
 
 "Open log" opens the file the app's stdout goes to (install.sh: `~/Library/Logs/warpdrive.log`; brew services: Homebrew's `var/log/warpdrive.log`), or `~/Library/Logs/warpdrive.log` when stdout is not a file.
 
@@ -462,17 +534,17 @@ Actions run asynchronously, one at a time; while one runs the menu header says s
 action that would start another is disabled. A non-zero exit shows the last 8 lines of output
 in an alert, stdout then stderr: warpdrive gives most failure reasons on stdout. "Show in herdr" opens Herdr.app; it does not pick the terminal (`hc` has no focus command).
 
-Commands the app runs: `back ID`, `back --all`, `go TERMINAL...`, `go --space=NAME`, `sync-config`, `doctor`,
+Commands the app runs: `back ID`, `back --all`, `go [--to=NAME] TERMINAL...`, `go [--to=NAME] --space=NAME`, `sync-config`, `doctor`,
 `pause`, `resume`, `list --json`, `history --json --limit N`.
 
 ### What the app reads
 
-From `warpdrive list --json`: `remote.name`; `lid.paused` (the lid trigger is on when false); each
-`away` entry's `id`, `space`, `tab`, `local_terminal`, `remote_status` and `handed_at` (time away is now minus
+From `warpdrive list --json`: the names in `remotes` (or `remote.name` from an older CLI); `lid.paused` (the lid trigger is on when false); each
+`away` entry's `id`, `space`, `tab`, `local_terminal`, `remote_status`, `remote` (the first remote when missing) and `handed_at` (time away is now minus
 `handed_at`); and the `here` list of agent terminals (`space`, `tab`, `terminal`, `status`),
 which the app groups by `space`. From `warpdrive history --json --limit 15`: `at`, `event`, `space`,
-`tab`. Any of `space` and `tab` may be null. Menu actions run `back ID`, `back --all`, `go TERMINAL`,
-`go --space=NAME` (one argument, so a name that starts with `-` works; not offered for terminals with no space), `sync-config`, `doctor`, `pause`
+`tab`. Any of `space` and `tab` may be null. Menu actions run `back ID`, `back --all`, `go [--to=NAME] TERMINAL`,
+`go [--to=NAME] --space=NAME` (one argument, so a name that starts with `-` works; not offered for terminals with no space), `sync-config`, `doctor`, `pause`
 and `resume`.
 
 ### Updates
@@ -492,6 +564,9 @@ non-clickable line, and `->` the command a click runs. Clicking in the real menu
 
 ## setup-remote (idempotent)
 
+Runs for every remote, or the one `--remote NAME` names. With several, a failure on one is
+reported and the others still run; the exit code is 1 if any failed.
+
 1. Install this script on the remote as ~/.local/bin/warpdrive: scp to ~/.local/bin/.warpdrive.new,
    then chmod and `mv -f` over the old one. scp writes in place, so copying straight over it would
    leave a broken script if the copy were cut off.
@@ -509,7 +584,8 @@ non-clickable line, and `->` the command a click runs. Clicking in the real menu
 
 ## sync-config
 
-First refresh the remote's copy of warpdrive. Then, per account, local_dir -> remote_dir with
+Runs for every remote, or the one `--remote NAME` names, as setup-remote does. First refresh the
+remote's copy of warpdrive. Then, per account, local_dir -> remote_dir with
 rsync: top-level *.md, settings.json, settings.local.json, statusline scripts (any top-level
 *.sh), hooks/, skills/, commands/, agents/, output-styles/, and projects/*/memory/ (newer
 wins, in both directions). Symlinks that point inside an account dir stay links when path_map
@@ -562,8 +638,9 @@ remote lacks.
 6. Under the command lock, so never mid-handover: run its `install.sh --no-build` with
    `WARPDRIVE_NO_RELOAD=1`, which installs the script and the built app bundle and makes no
    launchctl call, because the app may be the one running the update. Then install the new
-   script on the remote (as setup-remote step 1). If that fails, say so and carry on: go and
-   back push it before they use the remote.
+   script on every remote at once (as setup-remote step 1), so one that cannot be reached holds
+   the lock about 5 s, not 5 s each. For each that fails, say so and carry on: go and back push
+   it before they use that remote.
 7. Still under the lock, restart the app: the app sets `WARPDRIVE_FROM_APP=1` when it runs
    `update --yes`, and restarts itself after its own update (exit 75, above). Without that
    variable (an update from a terminal), when `launchctl print gui/UID/dev.warpdrive.app` finds
@@ -572,6 +649,8 @@ remote lacks.
 
 ## doctor
 
+For every remote, or the one `--remote NAME` names (config and hc once, then a `== name` block per
+remote when there are several, then the Mac's own checks once).
 Checks and prints a fix for each failure: config valid; hc present, machine connected; ssh
 works non-interactively; remote warpdrive version equals local; mapped home writable;
 remote claude/codex versions vs local (warn on skew); each remote account logged in
@@ -592,7 +671,8 @@ launchd agent loaded; missing remote programs.
 
 `tests/` with Python unittest, no network: a "local remote" mode (`remote.ssh = "local"`)
 runs remote subcommands as local subprocesses and pushes to local paths, with a temp
-path_map. Cover slug, path mapping, session-file path extraction, snapshot and checkout
+path_map. `MultiRemoteTests` adds a second local remote with its own mirror, so code that still
+reads the first remote puts files in the wrong place. Cover slug, path mapping, session-file path extraction, snapshot and checkout
 (modified, staged, untracked, deleted, renamed, binary, executable bit, ignored untouched,
 unborn HEAD, detached HEAD, linked worktree), back fast-forward and back conflict branch,
 plain-dir return with conflicts, state locking. `tests/test_install.py` runs the real `install.sh`
