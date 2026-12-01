@@ -298,9 +298,10 @@ var rootPort: io_connect_t = 0
 var notifier: io_object_t = 0
 var powerPort: IONotificationPortRef?
 
-func startLid(_ action: String) {
+// sleeping: the Mac is on its way to sleep, so nothing here keeps running whatever displays are attached.
+func startLid(_ action: String, sleeping: Bool = false) {
     var a = ["lid", action]
-    if action == "closed" && externalDisplay() { a.append("--external-display") }
+    if action == "closed" && !sleeping && externalDisplay() { a.append("--external-display") }
     log("run: \(warpdrive) \(a.joined(separator: " "))\(dryRun ? " (dry run)" : "")")
     if dryRun { return }
     let p = Process()
@@ -357,7 +358,7 @@ func onPower(_ ref: UnsafeMutableRawPointer?, _ svc: io_service_t, _ msg: natura
         waitChild()
         if !handedOver || pending == "closed" {
             handedOver = true; closed = true; pending = nil
-            startLid("closed")
+            startLid("closed", sleeping: true)
             waitChild()
         }
         holdingSleep = false
@@ -398,7 +399,9 @@ func startLidWatch() {
             if armed && a < 45 {
                 below = below ?? now
                 if now.timeIntervalSince(below!) >= 0.4 {
-                    closed = true; below = nil; above = nil; handedOver = true
+                    // With a display attached the Mac may stay awake, so warpdrive stays put; if it sleeps
+                    // after all (on battery, say), the sleep handler must still hand over.
+                    closed = true; below = nil; above = nil; handedOver = !externalDisplay()
                     log("lid closed (angle \(a))"); enqueue("closed")
                 }
             } else { below = nil }

@@ -420,7 +420,10 @@ longer in config fails with a message saying to add it back.
 ## lid
 
 `warpdrive lid closed [--external-display]`: if an external display is attached and
-handover_with_external_display is false, do nothing (clamshell desk use). Else `go --all --trigger lid`
+handover_with_external_display is false, do nothing (clamshell desk use). The app passes
+--external-display only when the angle says the lid closed, never from its will-sleep handler: a Mac
+going to sleep keeps nothing running whatever displays are attached (on battery, for one). A close
+the display rule declined does not count as handled, so a sleep after it still hands over. Else `go --all --trigger lid`
 limited to terminals whose status is in `lid_states` (default working and blocked): idle sessions
 lose nothing by staying, and each one moved costs memory on the remote.
 Record the lid state in state dir. While the lid trigger is paused (`warpdrive pause`, undone by

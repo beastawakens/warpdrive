@@ -180,7 +180,7 @@ Logs go to `~/.local/state/warpdrive/warpdrive.log`. Session state is in `~/.loc
 - warpdrive does not delete local files when the remote deleted them, except tracked and untracked files in a repo it moves forward.
 - Sessions do not move from one remote to another; a repo or folder in use on one remote cannot go to another until its session comes back.
 - Keychain items other than the tokens you name, and other macOS-only tools, stay on the Mac.
-- With an external display attached, closing the lid does nothing unless you set `handover_with_external_display` to true.
+- With an external display attached, closing the lid does nothing unless you set `handover_with_external_display` to true, because the Mac can stay awake in clamshell mode. If the Mac goes to sleep anyway (on battery, say), the sessions move then.
 - The tests run the remote as a local folder. Real ssh, rsync and Herdr remote terminals have not been tested end to end yet.
 
 ## Run the tests
