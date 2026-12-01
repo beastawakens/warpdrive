@@ -8,6 +8,10 @@ All notable changes to warpdrive are in this file. The format follows [Keep a Ch
 
 - A moved session gets the same space and tab names in Herdr on the remote as on the Mac, rather than a space named after its folder. Sessions from one Mac space share one remote space, and dependency installs sit in a `deps` tab beside them. The `remote_space` setting changes the space name: for example `"{space} ({from})"` adds the Mac's name. Naming happens after the handover is saved and gives up after 3 seconds, so a slow Herdr app never holds up a lid close.
 
+### Fixed
+
+- After a handover, `go` switches the Mac pane to hold when the pane runs its shell inside another shell. It used to wait 5 seconds and give up.
+
 ## [0.1.1] - 2026-12-01
 
 ### Fixed
