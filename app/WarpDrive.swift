@@ -295,18 +295,25 @@ func startLid(_ action: String) {
                 openRetries += 1
                 log("remote not reachable: trying lid open again in 60 s (\(openRetries) of 15)")
                 DispatchQueue.main.asyncAfter(deadline: .now() + 60) {
-                    if !closed && sleepingSince == nil && pending == nil { enqueue("open") }
+                    if !closed && !goingToSleep() && pending == nil { enqueue("open") }
                 }
             } else { openRetries = 0 }
         }
     }
     do { try p.run(); lidChild = p } catch { log("cannot run warpdrive: \(error)") }
 }
+// Never start a lid command as the Mac goes to sleep: it would hang mid-way until the next wake.
+// The 30 s bound covers a sleep that was called off, which sends no "powered on".
+func goingToSleep() -> Bool {
+    if let s = sleepingSince {
+        if Date().timeIntervalSince(s) < 30 { return true }
+        sleepingSince = nil
+    }
+    return false
+}
 func pump() {
     if let c = lidChild, c.isRunning { return }
-    // Never start a lid command as the Mac goes to sleep: it would hang mid-way until the next wake.
-    // The 30 s bound covers a sleep that was called off, which sends no "powered on".
-    if let s = sleepingSince, Date().timeIntervalSince(s) < 30 { return }
+    if goingToSleep() { return }
     lidChild = nil
     if let a = pending { pending = nil; startLid(a) }
 }

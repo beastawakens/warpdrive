@@ -4,6 +4,8 @@ All notable changes to warpdrive are in this file. The format follows [Keep a Ch
 
 ## [Unreleased]
 
+## [0.3.0] - 2026-12-01
+
 ### Added
 
 - `stay_if_used_remotely` (default on): when the lid opens, a session you typed into on the remote since the handover stays there. Bring it back from the menu when you want it.

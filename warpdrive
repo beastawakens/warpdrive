@@ -32,7 +32,7 @@ import time
 import urllib.request
 from concurrent.futures import ThreadPoolExecutor, wait as wait_all
 
-VERSION = '0.2.0'
+VERSION = '0.3.0'
 SCRIPT = os.path.realpath(__file__)
 # Path components (fnmatch patterns; a pattern with "/" matches consecutive components) the remote rebuilds.
 REGENERABLE = ['node_modules', '.venv', 'venv', '__pycache__', '.pytest_cache', '.mypy_cache',
@@ -40,6 +40,7 @@ REGENERABLE = ['node_modules', '.venv', 'venv', '__pycache__', '.pytest_cache', 
                '.parcel-cache', 'coverage', '.gradle', '.terraform', 'vendor', '.bundle', 'tmp', 'log',
                'logs', '.DS_Store', '_build', '.codegraph', '.tox', '.nox', '.direnv', '.svelte-kit',
                '.angular', 'Pods', 'DerivedData', '.dart_tool', '*.egg-info', '.yarn/cache', '.pnpm-store']
+EXIT_RETRY = 3  # lid open: the remote was not reachable; the menu bar app runs it again later
 NET_TIMEOUT = 900  # backstop for one ssh, rsync or git transfer; ServerAlive catches a dead link sooner
 DEFAULTS = {'agents': ['claude-code', 'codex'], 'return_on_open': True,
             'handover_with_external_display': False, 'max_repos_per_session': 8,
@@ -334,12 +335,12 @@ class Remote:
     def _env(self):
         return {'HOME': self.local_home} if self.local and self.local_home else None
 
-    def run(self, args, input=None):
+    def run(self, args, input=None, timeout=NET_TIMEOUT):
         if self.local:
             cmd = [sys.executable, SCRIPT, 'remote'] + args
         else:
             cmd = ['ssh', *SSH_OPTS, self.ssh, remote_cmd(args)]
-        p = run(cmd, env=self._env(), input=input, check=False, timeout=NET_TIMEOUT)
+        p = run(cmd, env=self._env(), input=input, check=False, timeout=timeout)
         if p.returncode != 0:
             lines = (p.stderr or p.stdout).strip().splitlines()
             e = WdError(f'remote {args[0]} on {self.name} failed: {lines[-1] if lines else "exit %d" % p.returncode}')
@@ -2298,8 +2299,6 @@ def lid(cfg, state, external, hc=None):
     return 0
 
 
-EXIT_RETRY = 3  # lid open: the remote was not reachable; the menu bar app runs it again later
-
 
 def wait_for_remote(remote, limit=45, every=5):
     """True once the remote answers. A Mac just opened may take a while to rejoin Wi-Fi and Tailscale; time.time,
@@ -2307,9 +2306,12 @@ def wait_for_remote(remote, limit=45, every=5):
     deadline = time.time() + limit
     while True:
         try:
-            remote.info()
+            # Each try gets only the time left: a link that connects and then stalls must not hold the lock.
+            remote.run(['info'], timeout=max(1, deadline - time.time()))
             return True
         except WdError as e:
+            if getattr(e, 'exit', 255) != 255:
+                return True  # ssh got there and the remote command failed: back's remote_current repairs it
             if time.time() + every > deadline:
                 log(f'{remote.name} not reachable: {e}')
                 return False
@@ -2935,44 +2937,42 @@ def r_mkdir(a):
     return 0
 
 
+# Text the harness, not a person, puts in a session file as a user message.
+HARNESS_PREFIXES = ('<task-notification>', '<local-command-', '<system', '<bash-stdout>', '<bash-stderr>',
+                    '<environment_context>', '<user_instructions>', '# AGENTS.md instructions',
+                    '[Request interrupted by user', 'warpdrive moved this session')
+
+
 def human_prompt_since(path, since):
-    """True when someone typed a prompt into this Claude Code or Codex session file after since (epoch seconds).
-    Tool results, notes the harness adds (they start with "<" or "["), injected instructions and warpdrive's own
-    carry-on prompt are not someone typing."""
+    """True when someone typed a prompt into this Claude Code or Codex session file after since (epoch
+    seconds). Tool results, harness notes and warpdrive's own carry-on prompt are not someone typing."""
     def typed(text):
         t = (text or '').lstrip()
-        return bool(t) and not t.startswith(('<', '[', '# AGENTS.md', 'warpdrive moved this session'))
+        return bool(t) and not t.startswith(HARNESS_PREFIXES)
 
-    try:
-        f = open(path, errors='replace')
-    except FileNotFoundError:
-        return False
-    with f:
-        rows = []
-        for line in f:
-            with contextlib.suppress(ValueError):  # a line cut short mid-write
-                rows.append(json.loads(line))
-    for x in rows:
-        if not isinstance(x, dict):
-            continue
-        try:
-            at = datetime.datetime.fromisoformat(str(x.get('timestamp', '')).replace('Z', '+00:00')).timestamp()
-        except ValueError:
-            continue
-        if at <= since:
-            continue
+    def prompt(x):
         p = x.get('payload') or {}
         if x.get('type') == 'user' and not x.get('isMeta') and not x.get('isCompactSummary'):  # Claude Code
             c = (x.get('message') or {}).get('content')
             parts = [c] if isinstance(c, str) else [b.get('text') for b in c or []
                                                      if isinstance(b, dict) and b.get('type') == 'text']
-            if any(typed(t) for t in parts):
-                return True
-        elif x.get('type') == 'event_msg' and p.get('type') == 'user_message' and typed(p.get('message')):
-            return True  # Codex
-        elif x.get('type') == 'response_item' and p.get('type') == 'message' and p.get('role') == 'user' and \
-                any(typed(b.get('text')) for b in p.get('content') or [] if isinstance(b, dict)):
-            return True  # Codex, older files
+            return any(typed(t) for t in parts)
+        if x.get('type') == 'response_item' and p.get('type') == 'message' and p.get('role') == 'user':  # Codex
+            return any(typed(b.get('text')) for b in p.get('content') or [] if isinstance(b, dict))
+        return x.get('type') == 'event_msg' and p.get('type') == 'user_message' and typed(p.get('message'))
+
+    try:
+        with open(path, errors='replace') as f:
+            for line in f:
+                try:
+                    x = json.loads(line)
+                    at = datetime.datetime.fromisoformat(str(x['timestamp']).replace('Z', '+00:00')).timestamp()
+                except (ValueError, KeyError, TypeError):  # a line cut short mid-write, or no time on it
+                    continue
+                if at > since and prompt(x):
+                    return True
+    except FileNotFoundError:
+        pass
     return False
 
 

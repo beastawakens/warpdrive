@@ -401,8 +401,10 @@ class HumanPromptTests(Base):
                  user('2026-11-30T20:53:00.000Z', 'caveat', isMeta=True),
                  user('2026-11-30T20:40:00.000Z', 'typed before the handover')]
         self.assertFalse(wd.human_prompt_since(self.write_rows(notes), since))
-        typed = notes + [user('2026-11-30T21:00:39.740Z', 'approve both, include nits')]
-        self.assertTrue(wd.human_prompt_since(self.write_rows(typed), since))
+        for text in ('approve both, include nits', '[P1] fix the login', '<task>Fix the tests</task>',
+                     '[this file](src/main.py) needs fixing'):
+            typed = notes + [user('2026-11-30T21:00:39.740Z', text)]
+            self.assertTrue(wd.human_prompt_since(self.write_rows(typed), since), text)
         self.assertFalse(wd.human_prompt_since(os.path.join(self.tmp, 'missing.jsonl'), since))
 
     def test_codex(self):
@@ -1189,10 +1191,28 @@ class EndToEndTests(Base):
         self.assertEqual(wd.lid(self.cfg, 'open', False, hc=self.hc), 0)
         self.assertEqual(wd.load_session(SID)['owner'], 'local')
 
+    def test_waiting_for_the_remote_gives_each_try_only_the_time_left(self):
+        calls = []
+
+        def stalls(args, input=None, timeout=wd.NET_TIMEOUT):
+            calls.append(timeout)
+            raise wd.WdError('no answer')
+        remote = wd.Remote(self.cfg)
+        with mock.patch.object(remote, 'run', stalls):
+            self.assertFalse(wd.wait_for_remote(remote, limit=0.3, every=0.1))
+        self.assertTrue(calls and all(t <= 1 for t in calls))
+
+    def test_a_remote_that_answers_but_fails_counts_as_reachable(self):
+        e = wd.WdError('remote info on spark failed: python3: not found')
+        e.exit = 127
+        remote = wd.Remote(self.cfg)
+        with mock.patch.object(remote, 'run', side_effect=e):
+            self.assertTrue(wd.wait_for_remote(remote, limit=0.3, every=0.1))
+
     def test_lid_open_with_the_remote_unreachable_asks_to_try_again(self):
         self.lid_handover()
         quick = functools.partial(wd.wait_for_remote, limit=0.2, every=0.05)
-        with mock.patch.object(wd.Remote, 'info', side_effect=wd.WdError('ssh: connect timed out')), \
+        with mock.patch.object(wd.Remote, 'run', side_effect=wd.WdError('ssh: connect timed out')), \
                 mock.patch.object(wd, 'wait_for_remote', quick):
             self.assertEqual(wd.lid(self.cfg, 'open', False, hc=self.hc), wd.EXIT_RETRY)
         self.assertEqual(wd.load_session(SID)['owner'], 'remote')

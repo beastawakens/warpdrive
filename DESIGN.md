@@ -390,7 +390,8 @@ newest first. A line cut short by a crash, or one that is not a JSON object, is 
 `warpdrive lid open`: if return_on_open, `back --all --trigger lid` for sessions handed over by
 the lid trigger (manual handovers stay remote until brought back by hand). First it waits up to 45 s
 (wall clock) for the remote to answer, since a Mac just opened may still be rejoining Wi-Fi and
-Tailscale. If it never answers, nothing is touched and it exits 3; the app runs `lid open` again every
+Tailscale; each try gets only the time left. A remote that ssh reaches but whose warpdrive fails counts
+as reachable, so back's version check can repair it. If it never answers, nothing is touched and it exits 3; the app runs `lid open` again every
 60 s, up to 15 times, while the lid stays open.
 
 The app never starts a lid command once the Mac has agreed to sleep (until it wakes, or 30 s if the
