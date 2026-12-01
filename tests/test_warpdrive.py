@@ -1,5 +1,6 @@
 """Tests for ./warpdrive. No network: the remote is a temp dir ("local remote" mode)."""
 import argparse
+import datetime
 import fcntl
 import functools
 import hashlib
@@ -381,6 +382,39 @@ def remote_edit(rpath):
         write(os.path.join(rpath, 'a.txt'), 'remote edit of a\n')
     if 'bin.dat' in tracked:
         os.remove(os.path.join(rpath, 'bin.dat'))
+
+
+class HumanPromptTests(Base):
+    def write_rows(self, rows):
+        p = os.path.join(self.tmp, 's.jsonl')
+        write(p, ''.join(json.dumps(r) + '\n' for r in rows) + '{"cut off')
+        return p
+
+    def test_claude_code(self):
+        def user(at, content, **kw):
+            return dict({'type': 'user', 'timestamp': at, 'message': {'role': 'user', 'content': content}}, **kw)
+        since = datetime.datetime(2026, 11, 30, 20, 44, 3, tzinfo=datetime.timezone.utc).timestamp()
+        notes = [user('2026-11-30T20:44:03.500Z', 'warpdrive moved this session from mac to spark ...'),
+                 user('2026-11-30T20:50:00.000Z', [{'type': 'tool_result', 'content': 'ok'}]),
+                 user('2026-11-30T20:51:00.000Z', '<task-notification>x</task-notification>'),
+                 user('2026-11-30T20:52:00.000Z', [{'type': 'text', 'text': '[Request interrupted by user]'}]),
+                 user('2026-11-30T20:53:00.000Z', 'caveat', isMeta=True),
+                 user('2026-11-30T20:40:00.000Z', 'typed before the handover')]
+        self.assertFalse(wd.human_prompt_since(self.write_rows(notes), since))
+        typed = notes + [user('2026-11-30T21:00:39.740Z', 'approve both, include nits')]
+        self.assertTrue(wd.human_prompt_since(self.write_rows(typed), since))
+        self.assertFalse(wd.human_prompt_since(os.path.join(self.tmp, 'missing.jsonl'), since))
+
+    def test_codex(self):
+        msg = lambda at, text: {'timestamp': at, 'type': 'response_item', 'payload': {  # noqa: E731
+            'type': 'message', 'role': 'user', 'content': [{'type': 'input_text', 'text': text}]}}
+        since = 1796000000.0
+        at = '2026-12-01T11:28:55.686Z'  # after since
+        self.assertFalse(wd.human_prompt_since(self.write_rows([msg(at, '# AGENTS.md instructions ...'),
+                                                                msg(at, '<environment_context>...')]), since))
+        self.assertTrue(wd.human_prompt_since(self.write_rows([msg(at, 'fix the flaky test')]), since))
+        ev = {'timestamp': at, 'type': 'event_msg', 'payload': {'type': 'user_message', 'message': 'go on'}}
+        self.assertTrue(wd.human_prompt_since(self.write_rows([ev]), since))
 
 
 class HerdrPlaceTests(Base):
@@ -1118,6 +1152,51 @@ class EndToEndTests(Base):
         self.assertEqual(wd.load_session(SID)['trigger'], 'lid')
         self.assertEqual(wd.lid(self.cfg, 'open', False, hc=self.hc), 0)
         self.assertEqual(wd.load_session(SID)['owner'], 'local')
+
+    def lid_handover(self):
+        proj = self.make_repo('proj')
+        self.claude_session(proj)
+        self.assertEqual(wd.lid(self.cfg, 'closed', False, hc=self.hc), 0)
+        s = wd.load_session(SID)
+        self.assertEqual(s['trigger'], 'lid')
+        return s
+
+    def typed_on_remote(self, s, text, delay=5):
+        at = time.strftime('%Y-%m-%dT%H:%M:%S.000Z', time.gmtime(time.time() + delay))
+        with open(s['remote_session_file'], 'a') as f:
+            f.write(json.dumps({'type': 'user', 'timestamp': at, 'message': {'role': 'user', 'content': text}}) + '\n')
+
+    def test_a_session_used_on_the_remote_stays_there_when_the_lid_opens(self):
+        s = self.lid_handover()
+        self.typed_on_remote(s, 'approve both')
+        self.assertEqual(wd.lid(self.cfg, 'open', False, hc=self.hc), 0)
+        s = wd.load_session(SID)
+        self.assertEqual((s['owner'], s['trigger']), ('remote', 'manual'))  # later lid opens leave it too
+        self.assertIn('stays on spark', s['history'][-1]['event'])
+        self.assertEqual(wd.back(self.cfg, [SID], hc=self.hc), 0)  # the menu still brings it back
+        self.assertEqual(wd.load_session(SID)['owner'], 'local')
+
+    def test_harness_notes_on_the_remote_do_not_count_as_use(self):
+        s = self.lid_handover()
+        self.typed_on_remote(s, '<task-notification>done</task-notification>')
+        self.assertEqual(wd.lid(self.cfg, 'open', False, hc=self.hc), 0)
+        self.assertEqual(wd.load_session(SID)['owner'], 'local')
+
+    def test_stay_if_used_remotely_off_brings_it_back(self):
+        s = self.lid_handover()
+        self.typed_on_remote(s, 'approve both')
+        self.cfg['stay_if_used_remotely'] = False
+        self.assertEqual(wd.lid(self.cfg, 'open', False, hc=self.hc), 0)
+        self.assertEqual(wd.load_session(SID)['owner'], 'local')
+
+    def test_lid_open_with_the_remote_unreachable_asks_to_try_again(self):
+        self.lid_handover()
+        quick = functools.partial(wd.wait_for_remote, limit=0.2, every=0.05)
+        with mock.patch.object(wd.Remote, 'info', side_effect=wd.WdError('ssh: connect timed out')), \
+                mock.patch.object(wd, 'wait_for_remote', quick):
+            self.assertEqual(wd.lid(self.cfg, 'open', False, hc=self.hc), wd.EXIT_RETRY)
+        self.assertEqual(wd.load_session(SID)['owner'], 'remote')
+        self.assertFalse([c for c in self.hc.calls if c[0] in ('interrupt', 'kill') and '/' in c[1]])
 
 
     SID2 = '22222222-2222-3333-4444-555555555555'

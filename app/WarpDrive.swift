@@ -272,6 +272,9 @@ var lidChild: Process?          // never two lid commands at once; a newer reque
 var pending: String?
 var handedOver = false          // a "closed" handover ran since the last open
 var closed = false
+var sleepingSince: Date?        // set when the Mac agrees to sleep; a lid command must not start then
+var droppedOpen = false
+var openRetries = 0             // lid open runs again while the remote is unreachable, up to 15 times
 var rootPort: io_connect_t = 0
 var notifier: io_object_t = 0
 var powerPort: IONotificationPortRef?
@@ -284,10 +287,26 @@ func startLid(_ action: String) {
     let p = Process()
     p.executableURL = URL(fileURLWithPath: "/usr/bin/env")
     p.arguments = [warpdrive] + a
+    // warpdrive lid open exits 3 when the remote cannot be reached yet (Wi-Fi or Tailscale still coming up).
+    p.terminationHandler = { proc in
+        DispatchQueue.main.async {
+            guard action == "open" else { return }
+            if proc.terminationStatus == 3 && openRetries < 15 {
+                openRetries += 1
+                log("remote not reachable: trying lid open again in 60 s (\(openRetries) of 15)")
+                DispatchQueue.main.asyncAfter(deadline: .now() + 60) {
+                    if !closed && sleepingSince == nil && pending == nil { enqueue("open") }
+                }
+            } else { openRetries = 0 }
+        }
+    }
     do { try p.run(); lidChild = p } catch { log("cannot run warpdrive: \(error)") }
 }
 func pump() {
     if let c = lidChild, c.isRunning { return }
+    // Never start a lid command as the Mac goes to sleep: it would hang mid-way until the next wake.
+    // The 30 s bound covers a sleep that was called off, which sends no "powered on".
+    if let s = sleepingSince, Date().timeIntervalSince(s) < 30 { return }
     lidChild = nil
     if let a = pending { pending = nil; startLid(a) }
 }
@@ -316,9 +335,18 @@ func onPower(_ ref: UnsafeMutableRawPointer?, _ svc: io_service_t, _ msg: natura
             waitChild()
         }
         holdingSleep = false
+        if pending == "open" { pending = nil; droppedOpen = true }   // run it after the wake, if still open
+        sleepingSince = Date()
         IOAllowPowerChange(rootPort, id)
     case 0xe0000300:   // kIOMessageSystemHasPoweredOn
         log("powered on")
+        sleepingSince = nil
+        if droppedOpen {   // only if the lid really is open once awake: a dark wake keeps it shut
+            droppedOpen = false
+            DispatchQueue.main.asyncAfter(deadline: .now() + 2) {
+                if !closed, let d = lidDev, let a = lidAngle(d), a > 60 { enqueue("open") }
+            }
+        }
         if lidDev == nil && handedOver { handedOver = false; closed = false; enqueue("open") }   // no sensor to see the lid open
     default: break
     }
@@ -351,7 +379,7 @@ func startLidWatch() {
         } else if a > 60 {
             above = above ?? now
             if now.timeIntervalSince(above!) >= 1 {
-                closed = false; above = nil; handedOver = false
+                closed = false; above = nil; handedOver = false; openRetries = 0
                 log("lid open (angle \(a))"); enqueue("open")
             }
         } else { above = nil }

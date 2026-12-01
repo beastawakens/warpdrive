@@ -7,6 +7,7 @@ half that runs on the remote.
 import argparse
 import collections
 import contextlib
+import datetime
 import fcntl
 import fnmatch
 import glob
@@ -44,7 +45,7 @@ DEFAULTS = {'agents': ['claude-code', 'codex'], 'return_on_open': True,
             'handover_with_external_display': False, 'max_repos_per_session': 8,
             'max_plain_dir_mb': 200, 'max_ignored_file_mb': 10, 'install_deps': True,
             'env_vars': [], 'notify': True, 'regenerable': REGENERABLE, 'lid_states': ['working', 'blocked'],
-            'remote_space': '{space}'}
+            'remote_space': '{space}', 'stay_if_used_remotely': True}
 # One ssh connection shared by every ssh, rsync and git call in a run: the lid is closing.
 SSH_OPTS = ['-o', 'BatchMode=yes', '-o', 'ControlMaster=auto', '-o', 'ControlPath=~/.ssh/wd-%C',
             '-o', 'ControlPersist=60', '-o', 'ConnectTimeout=5', '-o', 'ServerAliveInterval=5',
@@ -2022,6 +2023,18 @@ def resume_here(cfg, hc, s):
     event(s, f'resumed in new local terminal {s["local_terminal"]}')
 
 
+def used_remotely(remote, s):
+    """Someone typed into the session on the remote since the handover. Unsure (an old state file, a remote
+    error) counts as not used: the session comes back, as it always did."""
+    try:
+        since = datetime.datetime.strptime(s.get('handed_at') or '', '%Y-%m-%dT%H:%M:%S%z').timestamp()
+        return bool(s.get('remote_session_file')) and \
+            remote.json(['used-since', s['remote_session_file'], str(since)]).get('used') is True
+    except (WdError, ValueError) as e:
+        log(f'{s["id"][:8]}: could not tell whether it was used on {remote.name}: {e}')
+        return False
+
+
 def back(cfg, ids=None, all_=False, trigger='manual', only_trigger=None, hc=None):
     hc = hc or HC
     remote = Remote(cfg)
@@ -2064,6 +2077,14 @@ def back(cfg, ids=None, all_=False, trigger='manual', only_trigger=None, hc=None
         except WdError as e:
             notify(cfg, f'nothing was brought back, because {name} is not ready: {e}')
             return 1
+    if trigger == 'lid' and cfg['stay_if_used_remotely']:
+        for s in [s for s in sessions if used_remotely(remote, s)]:
+            sessions.remove(s)
+            s['trigger'] = 'manual'  # yours there now: later lid opens leave it too
+            event(s, f'stays on {name}: someone typed into it there since the handover')
+            save_session(s)
+            notify(cfg, f'{s.get("tab") or s["id"][:8]} stays on {name}, where you used it. '
+                        'Bring it back from the menu when you want it here.')
     # 1-2. Stop every remote agent first, so none writes to a repo while it comes back.
     stopped = []
     for s in sessions:
@@ -2266,8 +2287,33 @@ def lid(cfg, state, external, hc=None):
         # Only sessions mid-task by default: idle ones lose nothing by waiting, and each costs remote memory.
         return go(cfg, all_=True, trigger='lid', hc=hc, states=cfg['lid_states'])
     if cfg['return_on_open']:
+        if not any(s.get('owner') == 'remote' and s.get('trigger') == 'lid' for s in all_sessions(skip_bad=True)):
+            say(f'nothing on {cfg["remote"]["name"]} to bring back')
+            return 0
+        if not wait_for_remote(Remote(cfg)):
+            notify(cfg, f'{cfg["remote"]["name"]} is not reachable yet, so its sessions stay there for now. '
+                        'warpdrive tries again for a while; you can also bring them back from the menu.')
+            return EXIT_RETRY
         return back(cfg, all_=True, trigger='lid', only_trigger='lid', hc=hc)
     return 0
+
+
+EXIT_RETRY = 3  # lid open: the remote was not reachable; the menu bar app runs it again later
+
+
+def wait_for_remote(remote, limit=45, every=5):
+    """True once the remote answers. A Mac just opened may take a while to rejoin Wi-Fi and Tailscale; time.time,
+    not a monotonic clock, so a sleep in between ends the wait rather than stretching it."""
+    deadline = time.time() + limit
+    while True:
+        try:
+            remote.info()
+            return True
+        except WdError as e:
+            if time.time() + every > deadline:
+                log(f'{remote.name} not reachable: {e}')
+                return False
+        time.sleep(every)
 
 
 def listing(cfg, hc=None):
@@ -2889,6 +2935,52 @@ def r_mkdir(a):
     return 0
 
 
+def human_prompt_since(path, since):
+    """True when someone typed a prompt into this Claude Code or Codex session file after since (epoch seconds).
+    Tool results, notes the harness adds (they start with "<" or "["), injected instructions and warpdrive's own
+    carry-on prompt are not someone typing."""
+    def typed(text):
+        t = (text or '').lstrip()
+        return bool(t) and not t.startswith(('<', '[', '# AGENTS.md', 'warpdrive moved this session'))
+
+    try:
+        f = open(path, errors='replace')
+    except FileNotFoundError:
+        return False
+    with f:
+        rows = []
+        for line in f:
+            with contextlib.suppress(ValueError):  # a line cut short mid-write
+                rows.append(json.loads(line))
+    for x in rows:
+        if not isinstance(x, dict):
+            continue
+        try:
+            at = datetime.datetime.fromisoformat(str(x.get('timestamp', '')).replace('Z', '+00:00')).timestamp()
+        except ValueError:
+            continue
+        if at <= since:
+            continue
+        p = x.get('payload') or {}
+        if x.get('type') == 'user' and not x.get('isMeta') and not x.get('isCompactSummary'):  # Claude Code
+            c = (x.get('message') or {}).get('content')
+            parts = [c] if isinstance(c, str) else [b.get('text') for b in c or []
+                                                     if isinstance(b, dict) and b.get('type') == 'text']
+            if any(typed(t) for t in parts):
+                return True
+        elif x.get('type') == 'event_msg' and p.get('type') == 'user_message' and typed(p.get('message')):
+            return True  # Codex
+        elif x.get('type') == 'response_item' and p.get('type') == 'message' and p.get('role') == 'user' and \
+                any(typed(b.get('text')) for b in p.get('content') or [] if isinstance(b, dict)):
+            return True  # Codex, older files
+    return False
+
+
+def r_used_since(a):
+    print(json.dumps({'used': human_prompt_since(expand(a.path), float(a.since))}))
+    return 0
+
+
 def r_exists(a):
     paths = a.paths or r_payload()  # a long list comes on stdin
     print(json.dumps([p for p in paths if os.path.lexists(expand(p))]))
@@ -3193,6 +3285,7 @@ def main(argv=None):
     rcmd('realpath', r_realpath, 'path')
     rcmd('mkdir', r_mkdir, ('paths', {'nargs': '+'}))
     rcmd('exists', r_exists, ('paths', {'nargs': '*'}))
+    rcmd('used-since', r_used_since, 'path', 'since')
     rcmd('trust', r_trust, 'json', 'path')
     rcmd('merge-account-json', r_merge_account_json, 'json')
     rcmd('put-file', r_put_file, 'path', ('--mode', {'default': '600'}))

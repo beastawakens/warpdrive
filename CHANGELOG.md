@@ -4,6 +4,15 @@ All notable changes to warpdrive are in this file. The format follows [Keep a Ch
 
 ## [Unreleased]
 
+### Added
+
+- `stay_if_used_remotely` (default on): when the lid opens, a session you typed into on the remote since the handover stays there. Bring it back from the menu when you want it.
+
+### Fixed
+
+- Opening the lid waits up to 45 seconds for the remote to answer before bringing sessions back, and if it never does, leaves them there and the menu bar app tries again every minute for 15 minutes.
+- The menu bar app no longer starts a lid command while the Mac is going to sleep. One started then hung until the next wake.
+
 ## [0.2.0] - 2026-12-01
 
 ### Added

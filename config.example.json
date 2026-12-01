@@ -47,5 +47,6 @@
     "SHORTCUT_API_TOKEN"
   ],
   "notify": true,
-  "remote_space": "{space}"
+  "remote_space": "{space}",
+  "stay_if_used_remotely": true
 }
