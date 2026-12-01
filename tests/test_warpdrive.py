@@ -1845,6 +1845,41 @@ class MultiRemoteTests(Base):
         self.assertEqual(wd.go(self.cfg, ['t2'], hc=self.hc, to='spark'), 1)
         self.assertNotIn(('interrupt', 't2'), self.hc.calls)
 
+    def edits(self, path):
+        return [{'type': 'assistant', 'message': {'content': [
+            {'type': 'tool_use', 'name': 'Edit', 'input': {'file_path': os.path.join(path, 'a.txt')}}]}}]
+
+    def test_go_checks_every_repo_not_only_the_first_held_one(self):
+        proj, proj2 = self.two_away()  # proj on spark, proj2 on mini
+        before = wd.load_repos()[proj2]
+        self.claude_session(proj, working=False, sid=self.SID3, term='t3', extra_lines=self.edits(proj2))
+        self.assertEqual(wd.go(self.cfg, ['t3'], hc=self.hc), 1)  # spark holds proj, but proj2 is on mini
+        self.assertEqual(wd.load_session(self.SID3)['owner'], 'local')
+        self.assertIn(f'{proj2} is on mini', wd.load_session(self.SID3)['history'][-1]['event'])
+        self.assertEqual(wd.load_repos()[proj2], before)
+
+    def test_go_refuses_a_folder_inside_one_away_on_another_remote(self):
+        notes = os.path.join(self.work, 'notes')
+        write(os.path.join(notes, 'sub', 'n.md'), 'note\n')
+        self.claude_session(notes, working=False)
+        self.assertEqual(wd.go(self.cfg, ['t1'], hc=self.hc, to='spark'), 0)
+        self.claude_session(os.path.join(notes, 'sub'), working=False, sid=self.SID2, term='t2')
+        self.assertEqual(wd.go(self.cfg, ['t2'], hc=self.hc, to='mini'), 1)
+        self.assertIn(f'{notes}/sub is on spark', wd.load_session(self.SID2)['history'][-1]['event'])
+
+    def test_a_refused_working_session_still_guards_its_other_repos(self):
+        proj, proj3 = self.make_repo('proj'), self.make_repo('proj3')
+        self.claude_session(proj, working=False)
+        self.assertEqual(wd.go(self.cfg, ['t1'], hc=self.hc, to='mini'), 0)
+        agent, _ = self.claude_session(proj, working=True, sid=self.SID2, term='t2', extra_lines=self.edits(proj3))
+        self.claude_session(proj3, working=False, sid=self.SID3, term='t3')
+        self.down('mini')  # the batch goes to spark; SID2 is refused there and keeps editing proj3
+        self.assertEqual(wd.go(self.cfg, ['t2', 't3'], hc=self.hc), 1)
+        self.assertIsNone(agent.poll())
+        self.assertEqual(wd.load_session(self.SID3)['owner'], 'local')
+        self.assertIn('still working here', wd.load_session(self.SID3)['history'][-1]['event'])
+        self.assertNotIn(proj3, wd.load_repos())
+
     def test_go_stops_on_a_bad_state_file_before_interrupting(self):
         proj = self.make_repo('proj')
         agent, _ = self.claude_session(proj, working=True)

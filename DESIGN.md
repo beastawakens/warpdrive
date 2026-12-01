@@ -237,7 +237,11 @@ A batch goes to one remote, so a session that needs a repo or plain folder held 
 <id8>; bring that session back first, or move this one with go --to <remote>". Its current
 directory's repo or folder is checked once the remote is chosen, before anyone is interrupted, so
 such a session keeps its turn; the repos planning finds are checked again after planning, when it
-has already been interrupted. A session file that cannot be read stops go before the waterfall.
+has already been interrupted. Every path counts, not only the first one away: a repo held on the
+chosen remote does not hide another held on a third. A plain folder counts as held when a folder
+away is the same, inside it or around it. A refused session that is still working joins the busy
+ones, so another session in the batch that shares one of its repos or folders is refused too. A
+session file that cannot be read stops go before the waterfall.
 
 back makes the same version check per remote before its step 1; if that fails, back stops nothing on
 that remote, its sessions stay there, and it exits 1.

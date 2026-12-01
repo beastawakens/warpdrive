@@ -1713,11 +1713,20 @@ def go(cfg, terminals=None, all_=False, trigger='manual', hc=None, states=None, 
     except (OSError, ValueError) as e:
         raise WdError(f'a session file in {sessions_dir()} cannot be read, so nothing was handed over: {e}')
 
-    def held_elsewhere(rs, ds):
-        """(remote, path, session id) for the first of repos rs and folders ds that is away, else None."""
+    def dir_holder(d):
+        """(remote, session id) of a session away with folder d, a folder inside it, or one around it."""
+        for a, h in away_dirs.items():
+            if a == d or a.startswith(d.rstrip('/') + '/') or d.startswith(a.rstrip('/') + '/'):
+                return h
+        return None, None
+
+    def held_elsewhere(rs, ds, chosen=None):
+        """(remote, path, session id) for the first of repos rs and folders ds away on a remote other than
+        chosen (any remote when chosen is None), else None. Every path counts: one held on the chosen
+        remote must not hide another held on a third."""
         for p in rs + ds:
-            other, sid = holder(p) if p in rs else away_dirs.get(p, (None, None))
-            if other:
+            other, sid = holder(p) if p in rs else dir_holder(p)
+            if other and other != chosen:
                 return other, p, sid
         return None
 
@@ -1742,11 +1751,13 @@ def go(cfg, terminals=None, all_=False, trigger='manual', hc=None, states=None, 
         return WdError(f'{p} is on {other} with session {sid[:8]}; bring that session '
                        f'back first, or move this one with go --to {other}')
     # A batch goes to one remote: a repo or folder away on another one stays there until it comes back.
-    failed = [(s, refuse(*early[s['id']])) for s in sessions if early.get(s['id'], (name,))[0] != name]
-    sessions = [s for s in sessions if early.get(s['id'], (name,))[0] == name]
+    refused = {s['id']: h for s in sessions for h in [held_elsewhere(*cwd_paths(s), chosen=name)] if h}
+    failed = [(s, refuse(*refused[s['id']])) for s in sessions if s['id'] in refused]
+    # A refused agent still working here may edit other repos: guard them like any busy one, below.
+    busy = [s for s in sessions if s['id'] in refused and s['was_working']]
+    sessions = [s for s in sessions if s['id'] not in refused]
 
     # Resolve and interrupt everything first; the lid is closing.
-    busy = []
     for s in sessions:
         if s['was_working']:
             try:
@@ -1781,8 +1792,8 @@ def go(cfg, terminals=None, all_=False, trigger='manual', hc=None, states=None, 
 
     # The backstop: plan may have found more repos than the one the agent runs in.
     for s in list(sessions):
-        h = held_elsewhere(s['repos'], s['plain_dirs'])
-        if h and h[0] != name:
+        h = held_elsewhere(s['repos'], s['plain_dirs'], chosen=name)
+        if h:
             failed.append((s, refuse(*h)))
             sessions.remove(s)
     for s in list(sessions):
