@@ -23,7 +23,7 @@ sha=$(cut -d' ' -f1 "$work/sum")
 
 gh repo clone "$tap" "$work/tap" -- --quiet
 mkdir -p "$work/tap/Formula"
-sed -E -e "s|^  url .*|  url \"$url\"|" -e "s|^  sha256 .*|  sha256 \"$sha\"|" "$src" > "$work/tap/Formula/warpdrive.rb"
+sed -E -e '1{/^# Copied to Formula/d;}' -e "s|^  url .*|  url \"$url\"|" -e "s|^  sha256 .*|  sha256 \"$sha\"|" "$src" > "$work/tap/Formula/warpdrive.rb"
 cd "$work/tap"
 if [ -z "$(git status --porcelain)" ]; then echo "tap already at $version"; exit 0; fi
 # A CI runner has no git identity; a person's own one wins.
