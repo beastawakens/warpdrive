@@ -109,7 +109,8 @@ string-mapping the local slug (cwd under a symlinked directory resolves elsewher
   "install_deps": true,
   "env_vars": ["SHORTCUT_API_TOKEN"],
   "notify": true,
-  "remote_space": "{space}"
+  "remote_space": "{space}",
+  "stay_if_used_remotely": true
 }
 ```
 
@@ -118,6 +119,11 @@ Mac's tab name. `{space}` and `{tab}` are the names on the Mac, `{from}` is the 
 and `{to}` the remote's name, so `"{space} ({from})"` adds a suffix. Sessions whose spaces get the
 same name share one remote space, a tab each, with a `deps` tab for dependency installs. go names
 them in the Herdr app after every handover is saved, and gives up after 3 s in all.
+
+`stay_if_used_remotely` (default true): when the lid opens, a session someone typed a prompt into on the
+remote since the handover stays there, and later lid opens leave it too (its trigger becomes manual).
+Tool results, notes the harness adds and warpdrive's own carry-on prompt do not count. Bring it back from
+the menu or with `warpdrive back`.
 
 `~` in remote_* values expands on the remote. Defaults: if accounts is missing, use one
 account `{name: default, local_dir: ~/.claude, local_json: ~/.claude.json}` mirrored on the
@@ -382,7 +388,16 @@ by its first part.
 `warpdrive history --json [--limit N]` (default 50) prints the newest N lines of events.jsonl,
 newest first. A line cut short by a crash, or one that is not a JSON object, is skipped.
 `warpdrive lid open`: if return_on_open, `back --all --trigger lid` for sessions handed over by
-the lid trigger (manual handovers stay remote until brought back by hand).
+the lid trigger (manual handovers stay remote until brought back by hand). First it waits up to 45 s
+(wall clock) for the remote to answer, since a Mac just opened may still be rejoining Wi-Fi and
+Tailscale; each try gets only the time left. A remote that ssh reaches but whose warpdrive fails counts
+as reachable, so back's version check can repair it. If it never answers, nothing is touched and it exits 3; the app runs `lid open` again every
+60 s, up to 15 times, while the lid stays open.
+
+The app never starts a lid command once the Mac has agreed to sleep (until it wakes, or 30 s if the
+sleep is called off): a command started then hangs mid-way until the next wake. An "open" still
+waiting when the Mac goes to sleep is dropped, and runs after the wake only if the sensor then reads
+the lid as open.
 
 ## WarpDrive app (Swift, macOS)
 
