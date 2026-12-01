@@ -108,9 +108,16 @@ string-mapping the local slug (cwd under a symlinked directory resolves elsewher
   "max_ignored_file_mb": 10,
   "install_deps": true,
   "env_vars": ["SHORTCUT_API_TOKEN"],
-  "notify": true
+  "notify": true,
+  "remote_space": "{space}",
+  "remote_tab": "{tab}"
 }
 ```
+
+`remote_space` and `remote_tab` name the space and tab a moved session gets in Herdr on the
+remote. `{space}` and `{tab}` are the names on the Mac, `{from}` is the Mac's host name and `{to}`
+the remote's name, so `"{space} ({from})"` adds a suffix. Sessions whose spaces get the same name
+share one remote space, a tab each, with a `deps` tab for dependency installs.
 
 `~` in remote_* values expands on the remote. Defaults: if accounts is missing, use one
 account `{name: default, local_dir: ~/.claude, local_json: ~/.claude.json}` mirrored on the
@@ -254,7 +261,7 @@ the remote, and it exits 1.
    - codex: copy the rollout to the same relative path under the remote ~/.codex/sessions,
      applying path_map to its contents when the map is not the identity.
 7. Start it on the remote:
-   `hc run --on <hc_machine> --bg --name wd-<id8> --outlive-parent --no-parent --cwd <remote cwd> --label warpdrive=<id> warpdrive remote launch --account A --agent X --id ID [--continue]`
+   `hc run --on <hc_machine> --bg --name wd-<id8> --outlive-parent --no-parent --cwd <remote cwd> --label warpdrive=<id> [--label herdr.space=sp<hash> --label herdr.tab=tb<hash>] warpdrive remote launch --account A --agent X --id ID [--continue]`
    `remote launch` sources ~/.config/warpdrive/env.sh, sets CLAUDE_CONFIG_DIR for non-default
    accounts (unset CLAUDE_CODE_OAUTH_TOKEN), and execs `claude --resume ID [PROMPT]` or
    `codex resume ID [PROMPT]`. PROMPT (only when was_working): "warpdrive moved this session

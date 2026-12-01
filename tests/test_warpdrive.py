@@ -135,7 +135,7 @@ class FakeHc:
             self.n += 1
             addr = f't{self.n}'
         full = f'{m}/{addr}' if m else addr
-        labels = dict([args[args.index('--label') + 1].split('=', 1)]) if '--label' in args else {}
+        labels = dict(args[i + 1].split('=', 1) for i, a in enumerate(args) if a == '--label')
         agent = name and name.startswith('wd-') and not name.startswith('wd-deps')
         app = 'codex' if '--agent codex' in args[-1] else 'claude-code'
         self.add(full, name=name, state=self.start_state, argv=args[-1], keep='--keep' in args, labels=labels,
@@ -160,6 +160,10 @@ class FakeHc:
     def rm(self, t):
         self.calls.append(('rm', t))
         self.terms.pop(t, None)
+
+    def label(self, t, labels):
+        self.calls.append(('label', t, labels))
+        self.terms[t].setdefault('labels', {}).update(labels)
 
     def attach(self, t):
         self.calls.append(('attach', t))
@@ -197,6 +201,12 @@ class Base(unittest.TestCase):
         self.cfg = wd.load_config()
         self.remote = wd.Remote(self.cfg)
         self.hc = FakeHc()
+        # A fake Herdr app that records what it was asked; never the real one, which would rename real spaces.
+        self.herdr_log = os.path.join(self.tmp, 'herdr-app.log')
+        write(os.path.join(self.tmp, 'herdr-app'), f'#!/bin/sh\necho "$@" >> {self.herdr_log}\n', 0o755)
+        p = mock.patch.object(wd, 'HERDR_APP', os.path.join(self.tmp, 'herdr-app'))
+        p.start()
+        self.addCleanup(p.stop)
         self.quiet = mock.patch('sys.stdout', new_callable=io.StringIO)
         self.quiet.start()
         self.addCleanup(self.quiet.stop)
@@ -371,6 +381,21 @@ def remote_edit(rpath):
         write(os.path.join(rpath, 'a.txt'), 'remote edit of a\n')
     if 'bin.dat' in tracked:
         os.remove(os.path.join(rpath, 'bin.dat'))
+
+
+class HerdrPlaceTests(Base):
+    def test_sessions_from_one_space_share_a_remote_space(self):
+        a = wd.herdr_place(self.cfg, {'id': 'a', 'space': 'daily', 'tab': 'one'})
+        b = wd.herdr_place(self.cfg, {'id': 'b', 'space': 'daily', 'tab': 'two'})
+        self.assertEqual(a['space'], b['space'])
+        self.assertNotEqual(a['tab'], b['tab'])
+        self.assertRegex(a['space'], r'^sp[0-9a-f]{32}$')
+        self.assertEqual((a['space_name'], a['tab_name']), ('daily', 'one'))
+        self.assertIsNone(wd.herdr_place(self.cfg, {'id': 'c', 'space': None, 'tab': None}))
+
+    def test_a_bad_template_falls_back_to_the_local_names(self):
+        self.cfg['remote_space'] = '{nope}'
+        self.assertEqual(wd.herdr_place(self.cfg, {'id': 'a', 'space': 'daily', 'tab': 't'})['space_name'], 'daily')
 
 
 class SnapshotTests(Base):
@@ -786,6 +811,28 @@ class EndToEndTests(Base):
         self.hc.add(term, pid=999999, foreground={'pid': agent.pid, 'cwd': cwd}, cwd=cwd,
                     status={'app': 'claude-code', 'state': 'working' if working else 'idle'})
         return agent, sfile
+
+    def test_go_names_the_remote_space_after_the_local_one(self):
+        proj = self.make_repo('proj')
+        self.claude_session(proj)
+        self.hc.terms['t1']['where'] = 'daily / reviews'
+        self.cfg['remote_space'] = '{space} ({from})'
+
+        self.assertEqual(wd.go(self.cfg, ['t1'], hc=self.hc), 0)
+
+        place = wd.herdr_place(self.cfg, {'id': SID, 'space': 'daily', 'tab': 'reviews'})
+        self.assertEqual(place['space_name'], f'daily ({wd.local_name()})')
+        agent = self.hc.terms[self.live_agents(SID)[0]]
+        self.assertEqual(agent['labels']['herdr.space'], place['space'])
+        self.assertEqual(agent['labels']['herdr.tab'], place['tab'])
+        deps = [a for a, x in self.hc.terms.items() if (x.get('name') or '').startswith('wd-deps')]
+        self.assertTrue(deps)
+        for d in deps:  # dependency installs sit in a tab of the session's space
+            self.assertEqual(self.hc.terms[d]['labels']['herdr.tab'], place['deps_tab'])
+        renames = read(self.herdr_log).decode().splitlines()
+        self.assertIn(f'do space.rename --id spark/{place["space"]} --name daily ({wd.local_name()})', renames)
+        self.assertIn(f'do tab.rename --id spark/{place["tab"]} --name reviews', renames)
+        self.assertIn(f'do tab.rename --id spark/{place["deps_tab"]} --name deps', renames)
 
     def live_agents(self, sid):
         return [a for a, x in self.hc.terms.items() if (x.get('labels') or {}).get('warpdrive') == sid

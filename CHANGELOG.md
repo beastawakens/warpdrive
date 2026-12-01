@@ -4,6 +4,10 @@ All notable changes to warpdrive are in this file. The format follows [Keep a Ch
 
 ## [Unreleased]
 
+### Added
+
+- A moved session gets the same space and tab names in Herdr on the remote as on the Mac, rather than a space named after its folder. Sessions from one Mac space share one remote space, and dependency installs sit in a `deps` tab beside them. The `remote_space` and `remote_tab` settings change the names: for example `"{space} ({from})"` adds the Mac's name.
+
 ## [0.1.1] - 2026-12-01
 
 ### Fixed

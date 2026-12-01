@@ -43,7 +43,8 @@ NET_TIMEOUT = 900  # backstop for one ssh, rsync or git transfer; ServerAlive ca
 DEFAULTS = {'agents': ['claude-code', 'codex'], 'return_on_open': True,
             'handover_with_external_display': False, 'max_repos_per_session': 8,
             'max_plain_dir_mb': 200, 'max_ignored_file_mb': 10, 'install_deps': True,
-            'env_vars': [], 'notify': True, 'regenerable': REGENERABLE, 'lid_states': ['working', 'blocked']}
+            'env_vars': [], 'notify': True, 'regenerable': REGENERABLE, 'lid_states': ['working', 'blocked'],
+            'remote_space': '{space}', 'remote_tab': '{tab}'}
 # One ssh connection shared by every ssh, rsync and git call in a run: the lid is closing.
 SSH_OPTS = ['-o', 'BatchMode=yes', '-o', 'ControlMaster=auto', '-o', 'ControlPath=~/.ssh/wd-%C',
             '-o', 'ControlPersist=60', '-o', 'ConnectTimeout=5', '-o', 'ServerAliveInterval=5',
@@ -503,6 +504,9 @@ class Hc:
     def rm(self, t):
         return self.call('rm', t)
 
+    def label(self, t, labels):
+        return self.call('label', t, *[f'{k}={v}' for k, v in labels.items()])
+
     def machines(self):
         return self.call('machine', 'ls').get('machines', [])
 
@@ -512,6 +516,7 @@ class Hc:
 
 
 HC = Hc()
+HERDR_APP = 'herdr-app'  # the Herdr desktop app's CLI; tests point it elsewhere
 
 
 def qualify(machine, addr):
@@ -1435,6 +1440,57 @@ def dest_lock(path):
         return _dest_locks.setdefault(path, threading.Lock())
 
 
+def herdr_place(cfg, s):
+    """Where the session shows in Herdr on the remote: the remote_space and remote_tab names, filled in from
+    the Mac's. Herdr groups terminals by the herdr.space label, so IDs made from the names put sessions from
+    one Mac space, moved together or not, in one remote space."""
+    if not s.get('space'):
+        return None
+    names = {'space': s['space'], 'tab': s.get('tab') or '', 'from': local_name(), 'to': cfg['remote']['name']}
+    try:
+        space, tab = cfg['remote_space'].format(**names), cfg['remote_tab'].format(**names)
+    except (KeyError, IndexError, ValueError) as e:
+        log(f'remote_space or remote_tab is not a valid template ({e!r}); using the names on this Mac')
+        space, tab = names['space'], names['tab']
+    h = lambda x: hashlib.sha1(x.encode()).hexdigest()[:32]  # noqa: E731
+    sp = 'sp' + h('space:' + space)
+    return {'space': sp, 'tab': 'tb' + h(f'tab:{sp}:{s["id"]}'), 'deps_tab': 'tb' + h('deps:' + sp),
+            'space_name': space, 'tab_name': tab}
+
+
+def name_place(cfg, hc, place, deps):
+    """Put the dependency terminals beside the session and name the space and tabs in the Herdr app.
+    Best effort: without the app, Herdr names the space after the folder, as before."""
+    m = cfg['remote']['hc_machine']
+    live = []
+    for t in deps or []:
+        try:
+            if (hc.get(t) or {}).get('state') == 'live':  # a finished one has no pane to move
+                hc.label(t, {'herdr.space': place['space'], 'herdr.tab': place['deps_tab']})
+                live.append(t)
+        except WdError as e:
+            log(f'could not move {t} into the session\'s space: {e}')
+    app = shutil.which(HERDR_APP)
+    if not app:
+        return
+    names = [('space', place['space'], place['space_name']), ('tab', place['tab'], place['tab_name'])]
+    names += [('tab', place['deps_tab'], 'deps')] if live else []
+    for kind, pid, name in names:
+        if not name:
+            continue
+        for _ in range(6):  # the app picks up a new terminal's space within about a second
+            try:
+                p = subprocess.run([app, 'do', f'{kind}.rename', '--id', f'{m}/{pid}', '--name', name],
+                                   capture_output=True, text=True, stdin=subprocess.DEVNULL, timeout=10)
+            except (OSError, subprocess.TimeoutExpired) as e:
+                p = subprocess.CompletedProcess([], 1, '', str(e))
+            if p.returncode == 0:
+                break
+            time.sleep(0.5)
+        else:
+            log(f'could not name the {kind} "{name}" in Herdr: {(p.stdout or p.stderr).strip()}')
+
+
 def launch(cfg, hc, s, deps):
     m = cfg['remote']['hc_machine']
     args = ['launch', '--agent', s['agent'], '--id', s['id'], '--account', s['account']]
@@ -1449,8 +1505,12 @@ def launch(cfg, hc, s, deps):
         args += ['--prompt', prompt]
     # No --keep (the spec has it): with keep, hc swaps an agent that exits for a shell, so the terminal
     # never finishes and hold cannot see that the remote agent ended.
+    place = herdr_place(cfg, s)
+    labels = ['--label', 'warpdrive=' + s['id']]
+    if place:
+        labels += ['--label', 'herdr.space=' + place['space'], '--label', 'herdr.tab=' + place['tab']]
     info = hc.run(['--on', m, '--bg', '--name', 'wd-' + s['id'][:8], '--outlive-parent', '--no-parent',
-                   '--cwd', s['remote_cwd'], '--label', 'warpdrive=' + s['id'], remote_cmd(args)])
+                   '--cwd', s['remote_cwd'], *labels, remote_cmd(args)])
     t = qualify(m, info['address'])
     s['remote_terminal'] = t
     deadline = time.time() + 15
@@ -1464,6 +1524,8 @@ def launch(cfg, hc, s, deps):
         if st.get('state') == 'blocked':
             raise WdError(f'{t} is blocked (a trust or login dialog?); answer it with hc attach {t}')
         if st.get('app') in cfg['agents'] and st.get('state') in ('idle', 'working', 'done'):
+            if place:
+                name_place(cfg, hc, place, deps)
             return
         if time.time() > deadline:
             raise WdError(f'{t} showed no running agent within 15 s; see hc read {t}')

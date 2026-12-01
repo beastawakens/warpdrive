@@ -46,5 +46,7 @@
   "env_vars": [
     "SHORTCUT_API_TOKEN"
   ],
-  "notify": true
+  "notify": true,
+  "remote_space": "{space}",
+  "remote_tab": "{tab}"
 }
