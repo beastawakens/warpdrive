@@ -110,6 +110,11 @@ class FakeHc:
         self.lock = threading.Lock()  # go starts agents from several threads
         self.start_state = 'live'
         self.on_attach = None
+        self.machine_state = {}  # hc machine ls; a machine not in it is unknown, so go asks ssh
+
+    def machines(self, timeout=None):
+        self.calls.append(('machines',))
+        return [{'name': n, 'state': s} for n, s in self.machine_state.items()]
 
     def add(self, addr, **kw):
         self.terms[addr] = dict({'address': addr, 'state': 'live', 'keep': True, 'status': None,
@@ -232,6 +237,42 @@ class Base(unittest.TestCase):
         p = subprocess.Popen(['sleep', '300'])
         self.addCleanup(lambda: (p.kill(), p.wait()))
         return p
+
+    SID2 = '22222222-2222-3333-4444-555555555555'
+    SID3 = '33333333-2222-3333-4444-555555555555'
+
+    def claude_session(self, cwd, account_dir='.claude', working=True, extra_lines=(), sid=SID, term='t1'):
+        agent = self.agent_process()
+        ldir = os.path.join(self.lhome, account_dir)
+        write(os.path.join(ldir, 'sessions', f'{agent.pid}.json'), json.dumps(
+            {'pid': agent.pid, 'sessionId': sid, 'cwd': cwd, 'procStart': wd.pid_started(agent.pid)}))
+        lines = [{'type': 'user', 'cwd': cwd, 'sessionId': sid, 'message': {'content': 'hi'}}] + list(extra_lines)
+        sfile = os.path.join(ldir, 'projects', wd.slug(cwd), f'{sid}.jsonl')
+        write(sfile, ''.join(json.dumps(x) + '\n' for x in lines))
+        write(os.path.join(ldir, 'projects', wd.slug(cwd), 'memory', 'MEMORY.md'), 'remember\n')
+        write(os.path.join(ldir, 'file-history', sid, 'v1'), 'history\n')
+        self.hc.add(term, pid=999999, foreground={'pid': agent.pid, 'cwd': cwd}, cwd=cwd,
+                    status={'app': 'claude-code', 'state': 'working' if working else 'idle'})
+        return agent, sfile
+
+    def live_agents(self, sid):
+        return [a for a, x in self.hc.terms.items() if (x.get('labels') or {}).get('warpdrive') == sid
+                and x['state'] == 'live']
+
+    def two_remotes(self):
+        """A second local remote, mini, with its own mirror: code that still reads the first remote
+        through a view puts files in the wrong mirror."""
+        self.rhome2 = os.path.join(self.tmp, 'remote2')
+        self.mirror2 = os.path.join(self.rhome2, 'mirror')
+        os.makedirs(self.mirror2)
+        p = wd.config_path()
+        cfg = json.loads(read(p))
+        cfg['remotes'] = [cfg.pop('remote'),
+                          {'name': 'mini', 'ssh': 'local', 'hc_machine': 'mini', 'local_home': self.rhome2,
+                           'path_map': [[self.work, self.mirror2]]}]
+        write(p, json.dumps(cfg))
+        self.cfg = wd.load_config()
+        self.remote = wd.Remote(self.cfg)
 
 
 # ---------------------------------------------------------------- paths
@@ -834,20 +875,6 @@ class SnapshotTests(Base):
 class EndToEndTests(Base):
     extra_config = {'install_deps': True}
 
-    def claude_session(self, cwd, account_dir='.claude', working=True, extra_lines=(), sid=SID, term='t1'):
-        agent = self.agent_process()
-        ldir = os.path.join(self.lhome, account_dir)
-        write(os.path.join(ldir, 'sessions', f'{agent.pid}.json'), json.dumps(
-            {'pid': agent.pid, 'sessionId': sid, 'cwd': cwd, 'procStart': wd.pid_started(agent.pid)}))
-        lines = [{'type': 'user', 'cwd': cwd, 'sessionId': sid, 'message': {'content': 'hi'}}] + list(extra_lines)
-        sfile = os.path.join(ldir, 'projects', wd.slug(cwd), f'{sid}.jsonl')
-        write(sfile, ''.join(json.dumps(x) + '\n' for x in lines))
-        write(os.path.join(ldir, 'projects', wd.slug(cwd), 'memory', 'MEMORY.md'), 'remember\n')
-        write(os.path.join(ldir, 'file-history', sid, 'v1'), 'history\n')
-        self.hc.add(term, pid=999999, foreground={'pid': agent.pid, 'cwd': cwd}, cwd=cwd,
-                    status={'app': 'claude-code', 'state': 'working' if working else 'idle'})
-        return agent, sfile
-
     def test_go_names_the_remote_space_after_the_local_one(self):
         proj = self.make_repo('proj')
         self.claude_session(proj)
@@ -893,10 +920,6 @@ class EndToEndTests(Base):
         self.hc.add('t9', pid=999999, foreground={'pid': inner.pid, 'name': 'zsh'})
         wd.finish_local(self.hc, {'id': SID, 'pid': agent.pid, 'local_terminal': 't9'})
         self.assertIn(('send', 't9', f'warpdrive hold {SID}'), self.hc.calls)
-
-    def live_agents(self, sid):
-        return [a for a, x in self.hc.terms.items() if (x.get('labels') or {}).get('warpdrive') == sid
-                and x['state'] == 'live']
 
     def test_go_and_back(self):
         proj = self.make_repo('proj')
@@ -1219,8 +1242,6 @@ class EndToEndTests(Base):
         self.assertFalse([c for c in self.hc.calls if c[0] in ('interrupt', 'kill') and '/' in c[1]])
 
 
-    SID2 = '22222222-2222-3333-4444-555555555555'
-    SID3 = '33333333-2222-3333-4444-555555555555'
 
     def test_list(self):
         proj = self.make_repo('proj')
@@ -1238,7 +1259,7 @@ class EndToEndTests(Base):
         self.assertEqual(out['away'], [{
             'id': SID, 'agent': 'claude-code', 'account': 'default', 'space': 'daily', 'tab': 'infosec',
             'local_terminal': 't1', 'remote_terminal': rt, 'remote_status': 'idle',
-            'handed_at': wd.load_session(SID)['handed_at'], 'trigger': 'manual', 'cwd': proj}])
+            'handed_at': wd.load_session(SID)['handed_at'], 'trigger': 'manual', 'cwd': proj, 'remote': 'spark'}])
         # t1 still shows claude-code in the fake, but its session is away; t3 runs no agent; t4 is ours
         self.assertEqual(out['here'], [{'space': 'daily', 'tab': 'pr-jump', 'terminal': 't2', 'agent': 'claude-code',
                                         'status': 'idle', 'cwd': proj}])
@@ -1637,7 +1658,363 @@ class EndToEndTests(Base):
         self.assertEqual(repo_state(proj), repo_state(rproj))
         self.assertEqual(wd.load_repos()[proj]['owner'], 'local')
 
+    def test_one_remote_goes_whatever_hc_says(self):
+        # Nothing to fall back to, so as in 0.3.0: no hc machine filter and no short probe.
+        proj = self.make_repo('proj')
+        self.claude_session(proj, working=False)
+        self.hc.machine_state = {'spark': 'connecting'}
+        self.assertEqual(wd.go(self.cfg, ['t1'], hc=self.hc), 0)
+        self.assertEqual(wd.load_session(SID)['remote'], 'spark')
+        self.assertNotIn(('machines',), self.hc.calls)
+
 # ---------------------------------------------------------------- remote helpers
+
+
+class MultiRemoteTests(Base):
+    """Two local remotes in priority order: spark (mirror) first, then mini (mirror2)."""
+
+    def setUp(self):
+        super().setUp()
+        self.two_remotes()
+        # Remote.run with some remotes down: ssh cannot connect (exit 255), after a stall if asked.
+        self.runs, self.downs, self.stall, self.stalls = [], set(), False, []
+        self.banner, self.broken = set(), set()  # names whose shell prints a banner; (name, cmd) that exit 1
+        real = wd.Remote.run
+
+        def run(rm, args, input=None, timeout=wd.NET_TIMEOUT):
+            self.runs.append((rm.name, args[0]))
+            if (rm.name, args[0]) in self.broken:
+                e = wd.WdError(f'remote {args[0]} on {rm.name} failed: Traceback')
+                e.exit = 1
+                raise e
+            if rm.name in self.downs:
+                if self.stall:
+                    self.stalls.append(timeout)
+                    time.sleep(min(timeout, 30))
+                e = wd.WdError(f'remote {args[0]} on {rm.name} failed: ssh: connect to host {rm.name}: timed out')
+                e.exit = 255
+                raise e
+            return ('Welcome to spark!\n' if rm.name in self.banner else '') + real(rm, args, input, timeout)
+        p = mock.patch.object(wd.Remote, 'run', run)
+        p.start()
+        self.addCleanup(p.stop)
+
+    def down(self, *names, stall=False):
+        self.downs, self.stall = set(names), stall
+
+    def two_away(self, trigger='manual'):
+        """SID in proj on spark, SID2 in proj2 on mini."""
+        proj, proj2 = self.make_repo('proj'), self.make_repo('proj2')
+        self.claude_session(proj, working=False)
+        self.claude_session(proj2, working=False, sid=self.SID2, term='t2')
+        self.assertEqual(wd.go(self.cfg, ['t1'], hc=self.hc, to='spark', trigger=trigger), 0)
+        self.assertEqual(wd.go(self.cfg, ['t2'], hc=self.hc, to='mini', trigger=trigger), 0)
+        return proj, proj2
+
+    def test_waterfall_prefers_the_first_ready(self):
+        proj = self.make_repo('proj')
+        self.claude_session(proj, working=False)
+        self.assertEqual(wd.go(self.cfg, ['t1'], hc=self.hc), 0)
+        self.assertEqual(wd.load_session(SID)['remote'], 'spark')
+        self.assertEqual(repo_state(os.path.join(self.mirror, 'proj')), repo_state(proj))
+        self.assertEqual(os.listdir(self.mirror2), [])
+
+    def test_waterfall_skips_a_remote_hc_says_is_down(self):
+        proj = self.make_repo('proj')
+        self.claude_session(proj, working=False)
+        self.hc.machine_state = {'spark': 'unreachable', 'mini': 'connected'}
+        self.assertEqual(wd.go(self.cfg, ['t1'], hc=self.hc), 0)
+        self.assertEqual(wd.load_session(SID)['remote'], 'mini')
+        launch = [c[1] for c in self.hc.calls if c[0] == 'run' and '--label' in c[1]][0]
+        self.assertEqual(launch[launch.index('--on') + 1], 'mini')
+        self.assertEqual(launch[launch.index('--cwd') + 1], os.path.join(self.mirror2, 'proj'))
+        self.assertEqual(repo_state(os.path.join(self.mirror2, 'proj')), repo_state(proj))
+        self.assertEqual([x for x in self.runs if x[0] == 'spark'], [])
+        self.assertIn('Moved 1 session to mini (spark not ready)', sys.stdout.getvalue())
+
+    def test_waterfall_skips_a_remote_ssh_cannot_reach(self):
+        proj = self.make_repo('proj')
+        self.claude_session(proj, working=False)
+        self.down('spark')
+        self.assertEqual(wd.go(self.cfg, ['t1'], hc=self.hc), 0)
+        self.assertEqual(wd.load_session(SID)['remote'], 'mini')
+        self.assertIn('Moved 1 session to mini (spark not ready)', sys.stdout.getvalue())
+        self.assertIn('spark: remote info on spark failed', read(os.path.join(wd.state_dir(), 'warpdrive.log')).decode())
+
+    def test_waterfall_stops_probing_at_its_budget(self):
+        self.down('spark', stall=True)
+        with mock.patch.object(wd, 'PROBE_BUDGET', 1):
+            t = time.time()
+            view, remote, skipped = wd.pick_remote(self.cfg, self.hc)
+            self.assertLess(time.time() - t, 1 + 3)
+            self.assertEqual((view['remote']['name'], remote.name, [n for n, _ in skipped]), ('mini', 'mini', ['spark']))
+            self.assertTrue(self.stalls and all(x <= 1 for x in self.stalls))
+            proj = self.make_repo('proj')
+            self.claude_session(proj, working=False)
+            self.assertEqual(wd.go(self.cfg, ['t1'], hc=self.hc), 0)
+        self.assertEqual(wd.load_session(SID)['remote'], 'mini')
+
+    def test_waterfall_falls_through_when_install_fails(self):
+        proj = self.make_repo('proj')
+        self.claude_session(proj, working=False)
+        real = wd.install_self
+
+        deadlines = []
+
+        def install(remote, src=None, version=None, deadline=None):
+            deadlines.append(deadline)
+            if remote.name == 'spark':
+                raise wd.WdError('scp: No space left on device')
+            return real(remote, src, version, deadline)
+        t = time.time()
+        with mock.patch.object(wd, 'VERSION', '9.9.9'), mock.patch.object(wd, 'install_self', install):
+            self.assertEqual(wd.go(self.cfg, ['t1'], hc=self.hc), 0)
+        self.assertEqual(wd.load_session(SID)['remote'], 'mini')
+        self.assertTrue(os.path.exists(os.path.join(self.rhome2, '.local/bin/warpdrive')))
+        # The install is bounded too: a remote that connects and then stalls must not hold the lid past its sleep.
+        self.assertEqual(len(deadlines), 2)
+        self.assertTrue(all(d and d <= t + wd.PROBE_BUDGET + wd.INSTALL_BUDGET + 1 for d in deadlines))
+
+    def test_waterfall_moves_on_from_a_remote_that_prints_a_banner(self):
+        proj = self.make_repo('proj')
+        self.claude_session(proj, working=False)
+        self.banner = {'spark'}
+        self.assertEqual(wd.go(self.cfg, ['t1'], hc=self.hc), 0)
+        self.assertEqual(wd.load_session(SID)['remote'], 'mini')
+        self.assertIn('did not print JSON', read(os.path.join(wd.state_dir(), 'warpdrive.log')).decode())
+
+    def test_go_to_picks_the_named_remote(self):
+        proj = self.make_repo('proj')
+        agent, _ = self.claude_session(proj, working=True)
+        self.assertEqual(wd.go(self.cfg, ['t1'], hc=self.hc, to='nope'), 1)
+        self.assertIn('remotes: spark, mini', sys.stdout.getvalue())
+        self.assertFalse([c for c in self.hc.calls if c[0] in ('interrupt', 'run')])
+        self.assertIsNone(agent.poll())
+        self.assertEqual(wd.go(self.cfg, ['t1'], hc=self.hc, to='mini'), 0)
+        self.assertEqual(wd.load_session(SID)['remote'], 'mini')
+        self.assertTrue(os.path.isdir(os.path.join(self.mirror2, 'proj')))
+
+    def test_go_with_no_remote_ready_interrupts_nobody(self):
+        proj = self.make_repo('proj')
+        agent, _ = self.claude_session(proj, working=True)
+        self.down('spark', 'mini')
+        self.assertEqual(wd.go(self.cfg, ['t1'], hc=self.hc), 1)
+        self.assertFalse([c for c in self.hc.calls if c[0] in ('interrupt', 'run')])
+        self.assertIsNone(agent.poll())
+        self.assertIn('no remote is ready', sys.stdout.getvalue())
+
+    def held_elsewhere(self, cwd):
+        self.claude_session(cwd, working=False)
+        self.assertEqual(wd.go(self.cfg, ['t1'], hc=self.hc, to='spark'), 0)
+        self.claude_session(cwd, working=False, sid=self.SID2, term='t2')
+        self.down('spark')
+        self.assertEqual(wd.go(self.cfg, ['t2'], hc=self.hc), 1)
+        s = wd.load_session(self.SID2)
+        self.assertEqual(s['owner'], 'local')
+        self.assertIn(f'{cwd} is on spark with session {SID[:8]}', s['history'][-1]['event'])
+        self.assertIn('go --to spark', s['history'][-1]['event'])
+        self.assertFalse(os.path.exists(os.path.join(self.mirror2, os.path.basename(cwd))))
+        self.assertFalse([c for c in self.hc.calls if c[0] == 'run' and 'mini' in c[1]])
+
+    def test_go_refuses_a_repo_held_on_another_remote(self):
+        proj = self.make_repo('proj')
+        self.held_elsewhere(proj)
+        self.assertEqual(wd.load_repos()[proj]['sessions'], [SID])
+
+    def test_go_sends_a_batch_to_the_remote_that_holds_its_repo(self):
+        proj = self.make_repo('proj')
+        self.claude_session(proj, working=False)
+        self.assertEqual(wd.go(self.cfg, ['t1'], hc=self.hc, to='mini'), 0)
+        self.claude_session(proj, working=True, sid=self.SID2, term='t2')
+        self.assertEqual(wd.go(self.cfg, ['t2'], hc=self.hc), 0)  # spark is up and first, but mini has proj
+        self.assertEqual(wd.load_session(self.SID2)['remote'], 'mini')
+        self.assertEqual(wd.load_repos()[proj]['sessions'], sorted([SID, self.SID2]))
+
+    def test_go_refuses_a_working_session_held_elsewhere_before_interrupting_it(self):
+        proj = self.make_repo('proj')
+        self.claude_session(proj, working=False)
+        self.assertEqual(wd.go(self.cfg, ['t1'], hc=self.hc, to='mini'), 0)
+        agent, _ = self.claude_session(proj, working=True, sid=self.SID2, term='t2')
+        self.down('mini')  # so the batch goes to spark
+        self.assertEqual(wd.go(self.cfg, ['t2'], hc=self.hc), 1)
+        self.assertNotIn(('interrupt', 't2'), self.hc.calls)
+        self.assertIsNone(agent.poll())
+        s = wd.load_session(self.SID2)
+        self.assertEqual(s['owner'], 'local')
+        self.assertIn(f'{proj} is on mini with session {SID[:8]}', s['history'][-1]['event'])
+        self.assertEqual(wd.go(self.cfg, ['t2'], hc=self.hc, to='spark'), 1)
+        self.assertNotIn(('interrupt', 't2'), self.hc.calls)
+
+    def test_go_stops_on_a_bad_state_file_before_interrupting(self):
+        proj = self.make_repo('proj')
+        agent, _ = self.claude_session(proj, working=True)
+        write(os.path.join(wd.sessions_dir(), 'x.json'), '{"id": "cut sh')
+        with self.assertRaisesRegex(wd.WdError, 'cannot be read'):
+            wd.go(self.cfg, ['t1'], hc=self.hc, to='mini')
+        self.assertFalse([c for c in self.hc.calls if c[0] in ('interrupt', 'run')])
+        self.assertIsNone(agent.poll())
+
+    def test_lid_open_retries_only_the_remotes_that_were_down(self):
+        self.two_away(trigger='lid')
+        self.down('mini')
+        brought = []
+        quick = functools.partial(wd.wait_for_remote, limit=0.2, every=0.05)
+        with mock.patch.object(wd, 'wait_for_remote', quick), \
+                mock.patch.object(wd, 'back', lambda cfg, ids, **kw: brought.append(ids) or 1):  # spark's back fails
+            self.assertEqual(wd.lid(self.cfg, 'open', False, hc=self.hc), wd.EXIT_RETRY)
+            self.assertEqual(wd.lid(self.cfg, 'open', False, hc=self.hc), wd.EXIT_RETRY)  # the app's retry
+            self.down()
+            self.assertEqual(wd.lid(self.cfg, 'open', False, hc=self.hc), 1)
+            self.assertEqual(brought, [[SID], [self.SID2]])
+            wd.write_json(os.path.join(wd.state_dir(), 'lid.json'), {'state': 'closed'})
+            wd.lid(self.cfg, 'open', False, hc=self.hc)  # the next real open tries everything again
+            self.assertEqual(brought[-1], [SID, self.SID2])
+
+    def test_main_go_to_and_sync_config_remote(self):
+        proj = self.make_repo('proj')
+        self.claude_session(proj, working=False)
+        write(os.path.join(self.lhome, '.claude/settings.json'), '{}')
+        with mock.patch.object(wd, 'HC', self.hc):
+            self.assertEqual(wd.main(['go', '--to=mini', 't1']), 0)
+            self.assertEqual(wd.load_session(SID)['remote'], 'mini')
+            self.assertEqual(wd.main(['sync-config', '--remote', 'mini']), 0)
+        self.assertEqual([os.path.exists(os.path.join(h, '.claude/settings.json')) for h in (self.rhome, self.rhome2)],
+                         [False, True])
+
+    def test_doctor_checks_every_remote_and_fails_on_a_broken_one(self):
+        self.broken = {('spark', 'doctor')}
+        with mock.patch.object(wd.shutil, 'which', return_value=None):  # never the real claude or codex
+            self.assertEqual(wd.main(['doctor']), 1)
+            out = sys.stdout.getvalue()
+            self.assertIn('== spark', out)
+            self.assertIn('== mini', out)
+            self.assertIn('FAIL  warpdrive runs on spark', out)
+            self.assertIn(f'ok    remote warpdrive {wd.VERSION}', out)
+            sys.stdout.truncate(0)
+            sys.stdout.seek(0)
+            wd.main(['doctor', '--remote', 'mini'])  # its exit code: the test logs no account in
+        out = sys.stdout.getvalue()
+        self.assertIn('ok    remote warpdrive', out)
+        self.assertNotIn('spark', out)
+        self.assertNotIn('== ', out)
+
+    def test_go_refuses_a_plain_dir_held_on_another_remote(self):
+        notes = os.path.join(self.work, 'notes')
+        write(os.path.join(notes, 'f1'), 'one\n')
+        self.held_elsewhere(notes)
+
+    def test_back_all_brings_each_session_from_its_own_remote(self):
+        proj, proj2 = self.two_away()
+        rproj, rproj2 = os.path.join(self.mirror, 'proj'), os.path.join(self.mirror2, 'proj2')
+        self.assertFalse(os.path.exists(os.path.join(self.mirror2, 'proj')))
+        write(os.path.join(rproj, 'a.txt'), 'edited on spark\n')
+        write(os.path.join(rproj2, 'a.txt'), 'edited on mini\n')
+        self.assertEqual(wd.back(self.cfg, all_=True, hc=self.hc), 0)
+        self.assertEqual([wd.load_session(x)['owner'] for x in (SID, self.SID2)], ['local', 'local'])
+        self.assertEqual(read(os.path.join(proj, 'a.txt')), b'edited on spark\n')
+        self.assertEqual(read(os.path.join(proj2, 'a.txt')), b'edited on mini\n')
+        self.assertEqual(repo_state(proj), repo_state(rproj))
+        self.assertEqual(repo_state(proj2), repo_state(rproj2))
+        out = sys.stdout.getvalue()
+        self.assertIn('Brought back 1 session from spark', out)
+        self.assertIn('Brought back 1 session from mini', out)
+
+    def test_back_with_one_remote_down_brings_the_others(self):
+        self.two_away()
+        before = wd.load_session(self.SID2)
+        self.down('mini')
+        self.assertEqual(wd.back(self.cfg, all_=True, hc=self.hc), 1)
+        self.assertEqual(wd.load_session(SID)['owner'], 'local')
+        self.assertEqual(wd.load_session(self.SID2), before)  # still on mini, no event added
+        self.assertFalse([c for c in self.hc.calls if c[0] == 'kill' and c[1].startswith('mini/')])
+        self.assertIn('nothing was brought back, because mini is not ready', sys.stdout.getvalue())
+
+    def test_lid_open_with_one_remote_down_brings_the_rest_and_asks_to_retry(self):
+        self.two_away(trigger='lid')
+        self.down('mini')
+        quick = functools.partial(wd.wait_for_remote, limit=0.2, every=0.05)
+        with mock.patch.object(wd, 'wait_for_remote', quick):
+            self.assertEqual(wd.lid(self.cfg, 'open', False, hc=self.hc), wd.EXIT_RETRY)
+        self.assertEqual(wd.load_session(SID)['owner'], 'local')
+        self.assertEqual(wd.load_session(self.SID2)['owner'], 'remote')
+        self.assertIn('mini is not reachable yet', sys.stdout.getvalue())
+
+    def test_lid_open_waits_for_remotes_at_the_same_time(self):
+        self.two_away(trigger='lid')
+        brought = []
+
+        def slow(remote, limit=45, every=5):
+            time.sleep(1)
+            return True
+        with mock.patch.object(wd, 'wait_for_remote', slow), \
+                mock.patch.object(wd, 'back', lambda cfg, ids, **kw: brought.extend(ids) or 0):
+            t = time.time()
+            self.assertEqual(wd.lid(self.cfg, 'open', False, hc=self.hc), 0)
+            self.assertLess(time.time() - t, 1.8)
+        self.assertEqual(sorted(brought), [SID, self.SID2])
+
+    def test_old_state_comes_back_from_its_machine(self):
+        proj = self.make_repo('proj')
+        self.claude_session(proj, working=False)
+        self.assertEqual(wd.go(self.cfg, ['t1'], hc=self.hc, to='mini'), 0)
+        s = wd.load_session(SID)
+        del s['remote']  # as 0.3.0 wrote it
+        wd.save_session(s)
+        write(os.path.join(self.mirror2, 'proj', 'a.txt'), 'edited on mini\n')
+        self.assertEqual(wd.back(self.cfg, [SID], hc=self.hc), 0)
+        self.assertEqual(read(os.path.join(proj, 'a.txt')), b'edited on mini\n')
+        self.assertEqual(wd.load_session(SID)['remote'], 'mini')
+
+    def test_list_gives_every_remote_and_each_sessions_remote(self):
+        proj = self.make_repo('proj')
+        self.claude_session(proj, working=False)
+        self.assertEqual(wd.go(self.cfg, ['t1'], hc=self.hc, to='mini'), 0)
+        out = wd.listing(self.cfg, hc=self.hc)
+        self.assertEqual(out['remotes'], [{'name': 'spark', 'hc_machine': 'spark'}, {'name': 'mini', 'hc_machine': 'mini'}])
+        self.assertEqual(out['remote'], {'name': 'spark', 'hc_machine': 'spark'})
+        self.assertEqual([a['remote'] for a in out['away']], ['mini'])
+
+    def test_hold_names_the_sessions_remote(self):
+        proj = self.make_repo('proj')
+        self.claude_session(proj, working=False)
+        self.assertEqual(wd.go(self.cfg, ['t1'], hc=self.hc, to='mini'), 0)
+        self.addCleanup(os.chdir, os.getcwd())
+        self.hc.on_attach = lambda t: self.hc.terms[t].update(state='finished')
+
+        class Exec(Exception):
+            pass
+
+        with mock.patch.object(wd.os, 'execvpe', side_effect=Exec):
+            with self.assertRaises(Exec):
+                wd.hold(self.cfg, SID, hc=self.hc)
+        self.assertIn('Running on mini as mini/t', sys.stdout.getvalue())
+        self.assertEqual(wd.load_session(SID)['owner'], 'local')
+
+    def test_sync_config_and_setup_remote_reach_every_remote(self):
+        write(os.path.join(self.lhome, '.claude/settings.json'), '{}')
+        both = [os.path.join(h, '.claude/settings.json') for h in (self.rhome, self.rhome2)]
+        self.assertEqual(wd.for_each_remote(self.cfg, None, lambda v: wd.sync_config(v, None)), 0)
+        self.assertEqual([os.path.exists(p) for p in both], [True, True])
+        for p in both:
+            os.remove(p)
+        self.assertEqual(wd.for_each_remote(self.cfg, 'mini', lambda v: wd.sync_config(v, None)), 0)
+        self.assertEqual([os.path.exists(p) for p in both], [False, True])
+        self.assertEqual(wd.for_each_remote(self.cfg, None, wd.setup_remote), 0)
+        for h in (self.rhome, self.rhome2):
+            self.assertIn('warpdrive/shell.sh', read(os.path.join(h, '.bashrc')).decode())
+
+    def test_one_remote_failing_setup_does_not_stop_the_others(self):
+        self.down('spark')
+        self.assertEqual(wd.for_each_remote(self.cfg, None, wd.setup_remote), 1)
+        self.assertIn('warpdrive/shell.sh', read(os.path.join(self.rhome2, '.bashrc')).decode())
+        self.assertIn('spark: remote', sys.stdout.getvalue())
+
+    def test_status_shows_the_remote(self):
+        proj = self.make_repo('proj')
+        self.claude_session(proj, working=False)
+        self.assertEqual(wd.go(self.cfg, ['t1'], hc=self.hc, to='mini'), 0)
+        self.assertEqual(wd.status(self.cfg, False), 0)
+        self.assertRegex(sys.stdout.getvalue(), rf'{SID[:8]} .* remote +mini ')
 
 
 class RemoteSideTests(Base):
@@ -1896,6 +2273,43 @@ class TrustTests(Base):
         write(cfgp, json.dumps({k: v for k, v in json.loads(good).items() if k != 'accounts'}))
         self.assertEqual(wd.load_config()['remote']['home_links'], ['.claude', '.codex'])
 
+    def test_one_remote_config_is_a_one_item_list(self):
+        self.assertEqual(len(self.cfg['remotes']), 1)
+        self.assertIs(self.cfg['remotes'][0], self.cfg['remote'])
+        self.assertIs(self.cfg['path_map'], self.cfg['remote']['path_map'])
+
+    def test_remotes_config_is_checked(self):
+        cfgp = wd.config_path()
+        good = json.loads(read(cfgp))
+        r = good['remote']
+        rest = {k: v for k, v in good.items() if k != 'remote'}
+        for patch in (dict(good, remotes=[r]), dict(rest, remotes=[]), dict(rest, remotes=[{'hc_machine': 'x'}]),
+                      dict(rest, remotes=[r, dict(r, hc_machine='other')]),
+                      dict(rest, remotes=[r, dict(r, name='other')]),
+                      dict(rest, remotes=[dict(r, name='-x')]),
+                      dict(rest, remotes=[dict(r, path_map=[['work', '/x']])])):
+            with self.subTest(patch.get('remotes')):
+                write(cfgp, json.dumps(patch))
+                with self.assertRaises(wd.WdError):
+                    wd.load_config()
+        write(cfgp, json.dumps(dict(rest, remotes=[r, dict(r, name='b', hc_machine='b')])))
+        self.assertEqual(wd.load_config()['remotes'][1]['path_map'], [[self.work, self.mirror]])
+
+    def test_remote_view(self):
+        self.two_remotes()
+        v = wd.remote_view(self.cfg, 'mini')
+        self.assertEqual((v['remote']['name'], v['path_map']), ('mini', [[self.work, self.mirror2]]))
+        self.assertIs(v['remotes'], self.cfg['remotes'])
+        self.assertEqual((self.cfg['remote']['name'], self.cfg['path_map']), ('spark', [[self.work, self.mirror]]))
+        with self.assertRaisesRegex(wd.WdError, 'remotes: spark, mini'):
+            wd.remote_view(self.cfg, 'nope')
+
+    def test_remote_name_of_old_state(self):
+        self.two_remotes()
+        self.assertEqual(wd.remote_name(self.cfg, {'remote_terminal': 'mini/t5'}), 'mini')
+        self.assertEqual(wd.remote_name(self.cfg, {'remote_terminal': None}), 'spark')
+        self.assertEqual(wd.remote_name(self.cfg, {'remote': 'mini', 'remote_terminal': 'spark/t5'}), 'mini')
+
     def test_timeouts_and_missing_hc(self):
         with self.assertRaisesRegex(wd.WdError, 'no answer'):
             wd.run(['sleep', '5'], timeout=0.3)
@@ -2050,6 +2464,21 @@ class UpdateTests(Base):
         # Run from a terminal: the old app would keep running, so update restarts its job.
         job = f'gui/{os.getuid()}/dev.warpdrive.app'
         self.assertEqual(self.launchctl(), f'print {job}\nkickstart -k {job}\n')
+
+    def test_update_reaches_every_reachable_remote(self):
+        self.two_remotes()
+        self.release(self.newer)
+        real = wd.install_self
+
+        def install(remote, src=None, version=None):
+            if remote.name == 'spark':
+                raise wd.WdError('ssh: connect to host spark: timed out')
+            return real(remote, src, version)
+        with mock.patch.object(wd, 'install_self', install):
+            self.assertEqual(wd.main(['update', '--yes']), 0)
+        self.assertEqual(read(os.path.join(self.rhome2, '.local/bin/warpdrive')), self.script(self.newer).encode())
+        self.assertFalse(os.path.exists(self.rbin))
+        self.assertIn('spark was not updated', sys.stdout.getvalue())
 
     def test_the_app_restarts_itself_after_its_own_update(self):
         self.release(self.newer)

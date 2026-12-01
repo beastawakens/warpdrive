@@ -32,7 +32,7 @@ import time
 import urllib.request
 from concurrent.futures import ThreadPoolExecutor, wait as wait_all
 
-VERSION = '0.3.0'
+VERSION = '0.4.0'
 SCRIPT = os.path.realpath(__file__)
 # Path components (fnmatch patterns; a pattern with "/" matches consecutive components) the remote rebuilds.
 REGENERABLE = ['node_modules', '.venv', 'venv', '__pycache__', '.pytest_cache', '.mypy_cache',
@@ -227,17 +227,30 @@ def load_config():
         raise WdError(f'{p} is not valid JSON ({e}); fix it, or remove it and run warpdrive init')
     for k, v in DEFAULTS.items():
         cfg.setdefault(k, v)
-    r = cfg.get('remote') or {}
-    if not r.get('ssh') or not r.get('hc_machine'):
-        raise WdError(f'{p}: remote.ssh and remote.hc_machine are required')
-    r.setdefault('name', r['hc_machine'])
-    cfg['remote'] = r
+    if 'remote' in cfg and 'remotes' in cfg:
+        raise WdError(f'{p}: use "remotes" (a list) or "remote", not both')
+    rs = cfg['remotes'] if 'remotes' in cfg else [cfg.get('remote') or {}]
+    if not isinstance(rs, list) or not rs or not all(isinstance(r, dict) for r in rs):
+        raise WdError(f'{p}: remotes must be a non-empty list of remote objects')
     home = expand('~')
-    pm = cfg.get('path_map') or [[home, home]]
-    if not all(isinstance(x, list) and len(x) == 2 and all(isinstance(y, str) and y.startswith('/') for y in x)
-               for x in pm):
-        raise WdError(f'{p}: path_map must be a list of [local_prefix, remote_prefix] absolute paths')
-    cfg['path_map'] = [[os.path.normpath(a), os.path.normpath(b)] for a, b in pm]
+    top_pm = check_path_map(cfg.get('path_map') or [[home, home]], f'{p}: path_map')
+    for r in rs:
+        if not r.get('ssh') or not r.get('hc_machine'):
+            raise WdError(f'{p}: every remote needs ssh and hc_machine')
+        r.setdefault('name', r['hc_machine'])
+        # It goes into argv (go --to=NAME), menu labels and state. 0.3.0 allowed any name, so only the
+        # starts that would read as an option or break a line are refused.
+        if not isinstance(r['name'], str) or not re.match(r'^[^-\x00-\x1f][^\x00-\x1f]*$', r['name']):
+            raise WdError(f'{p}: remote name {r["name"]!r} must not be empty or start with -')
+        r['path_map'] = check_path_map(r['path_map'], f'{p}: path_map of remote {r["name"]}') \
+            if r.get('path_map') else top_pm
+    for k in ('name', 'hc_machine'):  # terminal addresses, so old state, are keyed by machine
+        seen = [r[k] for r in rs]
+        dup = next((x for x in seen if seen.count(x) > 1), None)
+        if dup is not None:
+            raise WdError(f'{p}: two remotes have the {k.replace("_", " ")} {dup!r}')
+    # The same objects, not copies: cfg['remote'] is the first remote, and code that changes it changes that.
+    cfg['remotes'], cfg['remote'], cfg['path_map'] = rs, rs[0], rs[0]['path_map']
     if not cfg.get('accounts'):
         cfg['accounts'] = [{'name': 'default', 'local_dir': '~/.claude', 'local_json': '~/.claude.json'}]
     for a in cfg['accounts']:
@@ -255,8 +268,37 @@ def load_config():
             raise WdError(f'{p}: env_vars entry {v!r} is not a variable name')
     # Default links: each account's config dir plus Codex, so a one-account setup makes no .claude-personal.
     links = [a['remote_dir'][2:] for a in cfg['accounts'] if re.match(r'^~/[^/]+$', a['remote_dir'])]
-    r.setdefault('home_links', list(dict.fromkeys(links + ['.codex'])))
+    for r in rs:
+        r.setdefault('home_links', list(dict.fromkeys(links + ['.codex'])))
     return cfg
+
+
+def check_path_map(pm, where):
+    if not isinstance(pm, list) or not all(
+            isinstance(x, list) and len(x) == 2 and all(isinstance(y, str) and y.startswith('/') for y in x)
+            for x in pm):
+        raise WdError(f'{where} must be a list of [local_prefix, remote_prefix] absolute paths')
+    return [[os.path.normpath(a), os.path.normpath(b)] for a, b in pm]
+
+
+def remote_view(cfg, name=None):
+    """cfg as one remote sees it: cfg['remote'] and cfg['path_map'] belong to that remote."""
+    r = next((x for x in cfg['remotes'] if x['name'] == name), None) if name else cfg['remotes'][0]
+    if r is None:
+        raise WdError(f'no remote named {name} in {config_path()} (remotes: {", ".join(x["name"] for x in cfg["remotes"])})')
+    return dict(cfg, remote=r, path_map=r['path_map'])
+
+
+def remote_name(cfg, s):
+    """The remote a session went to. State from 0.3.0 has no 'remote': match its terminal's machine, else the first."""
+    if s.get('remote'):
+        return s['remote']
+    m = (s.get('remote_terminal') or '').partition('/')[0]
+    return next((r['name'] for r in cfg['remotes'] if r['hc_machine'] == m), cfg['remotes'][0]['name'])
+
+
+def chosen_views(cfg, only=None):
+    return [remote_view(cfg, only)] if only else [remote_view(cfg, r['name']) for r in cfg['remotes']]
 
 
 def account(cfg, name):
@@ -348,8 +390,14 @@ class Remote:
             raise e
         return p.stdout
 
-    def json(self, args, payload=None):
-        return json.loads(self.run(args, None if payload is None else json.dumps(payload)))
+    def json(self, args, payload=None, timeout=NET_TIMEOUT):
+        out = self.run(args, None if payload is None else json.dumps(payload), timeout=timeout)
+        try:
+            return json.loads(out)
+        except ValueError:  # a shell banner, or a cut-off copy of warpdrive there
+            e = WdError(f'remote {args[0]} on {self.name} did not print JSON: {out.strip()[:80]!r}')
+            e.exit = 1  # it connected: remote_current puts a fresh copy there
+            raise e
 
     def url(self, path):
         """For git, which quotes the path for the remote shell itself."""
@@ -362,9 +410,9 @@ class Remote:
     def git_env(self):
         return None if self.local else {'GIT_SSH_COMMAND': 'ssh ' + ' '.join(shlex.quote(o) for o in SSH_OPTS)}
 
-    def info(self):
+    def info(self, timeout=NET_TIMEOUT):
         if self._info is None:
-            self._info = self.json(['info'])
+            self._info = self.json(['info'], timeout=timeout)
         return self._info
 
     def home(self):
@@ -509,8 +557,8 @@ class Hc:
     def label(self, t, labels):
         return self.call('label', t, *[f'{k}={v}' for k, v in labels.items()])
 
-    def machines(self):
-        return self.call('machine', 'ls').get('machines', [])
+    def machines(self, timeout=30):
+        return self.call('machine', 'ls', timeout=timeout).get('machines', [])
 
     def attach(self, t):
         # Exit code is 0 for detach, program exit and kill alike (tested), so callers look at hc get.
@@ -1604,11 +1652,9 @@ def in_parallel(fn, items):
     return out, crash
 
 
-def go(cfg, terminals=None, all_=False, trigger='manual', hc=None, states=None, space=None):
+def go(cfg, terminals=None, all_=False, trigger='manual', hc=None, states=None, space=None, to=None):
     hc = hc or HC
     t0 = time.time()
-    remote = Remote(cfg)
-    name = cfg['remote']['name']
     if sum(map(bool, (terminals, all_, space))) != 1:
         raise WdError('name the terminals to hand over, or use --all or --space')
     terms = hc.ls()
@@ -1628,7 +1674,7 @@ def go(cfg, terminals=None, all_=False, trigger='manual', hc=None, states=None, 
             s['space'], s['tab'] = split_where(where.get(t))
             old = load_session(s['id'])
             if old and old.get('owner') == 'remote':
-                raise WdError(f'session {s["id"][:8]} is already on {name}')
+                raise WdError(f'session {s["id"][:8]} is already on {remote_name(cfg, old)}')
             s['history'] = (old or {}).get('history', [])
             sessions.append(s)
         except WdError as e:
@@ -1648,15 +1694,59 @@ def go(cfg, terminals=None, all_=False, trigger='manual', hc=None, states=None, 
         say('nothing to hand over')
         return 1 if skipped and not all_ else 0
     lap('go: resolve', t0)
-    # Check the remote answers before interrupting anyone: offline, every agent keeps its turn.
+    repos = load_repos()
+    before = json.loads(json.dumps(repos))
+
+    def holder(r):
+        """(remote, session id) of a session away that has repo r, or (None, None)."""
+        e = repos.get(r) or {}
+        if e.get('owner') == 'remote':
+            for x in e.get('sessions', []):
+                st = load_session(x) or {}
+                if st.get('owner') == 'remote':
+                    return remote_name(cfg, st), x
+        return None, None
+
     try:
-        remote_current(remote)
+        away_dirs = {d: (remote_name(cfg, x), x['id']) for x in all_sessions()
+                     if x.get('owner') == 'remote' for d in x.get('plain_dirs', [])}
+    except (OSError, ValueError) as e:
+        raise WdError(f'a session file in {sessions_dir()} cannot be read, so nothing was handed over: {e}')
+
+    def held_elsewhere(rs, ds):
+        """(remote, path, session id) for the first of repos rs and folders ds that is away, else None."""
+        for p in rs + ds:
+            other, sid = holder(p) if p in rs else away_dirs.get(p, (None, None))
+            if other:
+                return other, p, sid
+        return None
+
+    def cwd_paths(s):
+        """Before plan: ([repo], [folder]) the agent runs in, the one it surely takes along."""
+        top = toplevel(s['local_cwd']) if os.path.isdir(s['local_cwd']) else None
+        return ([top], []) if top else ([], [s['local_cwd']])
+    early = {s['id']: h for s in sessions for h in [held_elsewhere(*cwd_paths(s))] if h}
+    # Pick and check the remote before interrupting anyone: offline, every agent keeps its turn.
+    # A remote that already holds some of the batch's work goes first, so that work is not refused.
+    try:
+        cfg, remote, skipped_remotes = pick_remote(cfg, hc, to, prefer=next((h[0] for h in early.values()), None))
     except WdError as e:
-        notify(cfg, f'cannot reach {name}, so nothing was handed over: {e}')
+        notify(cfg, f'nothing was handed over: {e}')
         return 1
+    name = cfg['remote']['name']  # from here on cfg is that remote's view
+    if skipped_remotes:
+        log('go: not ready: ' + '; '.join(f'{n}: {e}' for n, e in skipped_remotes))
+    lap(f'go: chose {name}', t0)
+
+    def refuse(other, p, sid):
+        return WdError(f'{p} is on {other} with session {sid[:8]}; bring that session '
+                       f'back first, or move this one with go --to {other}')
+    # A batch goes to one remote: a repo or folder away on another one stays there until it comes back.
+    failed = [(s, refuse(*early[s['id']])) for s in sessions if early.get(s['id'], (name,))[0] != name]
+    sessions = [s for s in sessions if early.get(s['id'], (name,))[0] == name]
 
     # Resolve and interrupt everything first; the lid is closing.
-    failed, busy = [], []
+    busy = []
     for s in sessions:
         if s['was_working']:
             try:
@@ -1686,14 +1776,15 @@ def go(cfg, terminals=None, all_=False, trigger='manual', hc=None, states=None, 
             sessions.remove(s)
     lap('go: planned', t0)
 
-    repos = load_repos()
-    before = json.loads(json.dumps(repos))
-
     def held_remotely(r):
-        e = repos.get(r) or {}
-        return e.get('owner') == 'remote' and any((load_session(x) or {}).get('owner') == 'remote'
-                                                  for x in e.get('sessions', []))
+        return holder(r)[0] == name
 
+    # The backstop: plan may have found more repos than the one the agent runs in.
+    for s in list(sessions):
+        h = held_elsewhere(s['repos'], s['plain_dirs'])
+        if h and h[0] != name:
+            failed.append((s, refuse(*h)))
+            sessions.remove(s)
     for s in list(sessions):
         # The remote copy of a repo another session still uses is not refreshed; if the Mac copy moved on
         # since, this session would wake up on stale files.
@@ -1760,7 +1851,7 @@ def go(cfg, terminals=None, all_=False, trigger='manual', hc=None, states=None, 
         repos_saved = True
         for s in ok:
             # Save before finish_local: it types "warpdrive hold", which reads this state at once.
-            s.update(owner='remote', trigger=trigger, handed_at=now_iso())
+            s.update(owner='remote', remote=name, trigger=trigger, handed_at=now_iso())
             event(s, f'handed over to {name} as {s["remote_terminal"]} ({trigger})')
             save_session(s)
             try:
@@ -1823,7 +1914,8 @@ def go(cfg, terminals=None, all_=False, trigger='manual', hc=None, states=None, 
     if crash:
         raise crash
     if ok:
-        notify(cfg, f'Moved {len(ok)} session{"s" if len(ok) != 1 else ""} to {name}')
+        notify(cfg, f'Moved {len(ok)} session{"s" if len(ok) != 1 else ""} to {name}'
+                    + (f' ({", ".join(n for n, _ in skipped_remotes)} not ready)' if skipped_remotes else ''))
     return 1 if failed or (skipped and not all_) else 0
 
 
@@ -2038,8 +2130,6 @@ def used_remotely(remote, s):
 
 def back(cfg, ids=None, all_=False, trigger='manual', only_trigger=None, hc=None):
     hc = hc or HC
-    remote = Remote(cfg)
-    name = cfg['remote']['name']
     problems = 0
     if not all_ and not ids:
         raise WdError('name the sessions to bring back, or use --all')
@@ -2054,10 +2144,37 @@ def back(cfg, ids=None, all_=False, trigger='manual', only_trigger=None, hc=None
                 say(f'{i}: no such handed-over session')
                 problems += 1
             elif s.get('owner') != 'remote':
-                say(f'{i}: is not on {name} (owner {s.get("owner")}); nothing to bring back')
+                say(f'{i}: is not away (owner {s.get("owner")}); nothing to bring back')
                 problems += 1
             else:
                 sessions.append(s)
+    # One remote at a time: one that cannot be reached stops only its own sessions.
+    groups = {}
+    for s in sessions:
+        groups.setdefault(remote_name(cfg, s), []).append(s)
+    order = [r['name'] for r in cfg['remotes']]
+    for n in sorted(groups, key=lambda n: order.index(n) if n in order else len(order)):
+        try:
+            view = remote_view(cfg, n)
+        except WdError:
+            for s in groups[n]:
+                problems += 1
+                event(s, f'back failed ({trigger}): it is on {n}, which is no longer in config')
+                save_session(s)
+                notify(cfg, f'{s["id"][:8]} is on {n}, which is no longer in {config_path()}; '
+                            'add it back to bring the session home')
+            continue
+        problems += back_from(view, groups[n], trigger, hc)
+    if all_ and not sessions:
+        say('nothing away to bring back')
+    return 1 if problems else 0
+
+
+def back_from(cfg, sessions, trigger, hc):
+    """back for sessions that are all on the remote cfg (a view) names. Returns the number of problems."""
+    remote = Remote(cfg)
+    name = cfg['remote']['name']
+    problems = 0
     repos = load_repos()
 
     def fail(s, e):
@@ -2077,7 +2194,7 @@ def back(cfg, ids=None, all_=False, trigger='manual', only_trigger=None, hc=None
             remote_current(remote)
         except WdError as e:
             notify(cfg, f'nothing was brought back, because {name} is not ready: {e}')
-            return 1
+            return problems + 1
     if trigger == 'lid' and cfg['stay_if_used_remotely']:
         for s in [s for s in sessions if used_remotely(remote, s)]:
             sessions.remove(s)
@@ -2093,6 +2210,7 @@ def back(cfg, ids=None, all_=False, trigger='manual', only_trigger=None, hc=None
         try:
             if s.get('remote_terminal'):  # a retry after a stop keeps what the first attempt saw
                 s['remote_was_working'] = False
+            s['remote'] = name  # state from 0.3.0: pinned before stop_remote clears the terminal it was found by
             stop_remote(cfg, remote, hc, s)
             copy_session_back(cfg, remote, s)
             missing = [r for r in s.get('repos', []) if r not in repos]
@@ -2162,9 +2280,7 @@ def back(cfg, ids=None, all_=False, trigger='manual', only_trigger=None, hc=None
     save_repos(repos)
     if ok:
         notify(cfg, f'Brought back {ok} session{"s" if ok != 1 else ""} from {name}')
-    elif not sessions and all_:
-        say(f'nothing on {name} to bring back')
-    return 1 if problems else 0
+    return problems
 
 
 # ---------------------------------------------------------------- hold, lid, status
@@ -2180,11 +2296,10 @@ def ask(prompt, timeout, default='a'):
 
 def hold(cfg, sid, hc=None):
     hc = hc or HC
-    name = cfg['remote']['name']
     s = find_session(sid)
     if not s:
         raise WdError(f'no handed-over session {sid}')
-    sid = s['id']
+    sid, name = s['id'], remote_name(cfg, s)
     # back looks for this file to know the pane will resume the session itself.
     write_atomic(hold_file(sid), f'{os.getpid()}\n{pid_started(os.getpid())}\n')
     try:
@@ -2276,8 +2391,13 @@ def pause(on):
 
 
 def lid(cfg, state, external, hc=None):
-    write_json(os.path.join(state_dir(), 'lid.json'),
-               {'state': state, 'external_display': external, 'at': now_iso()})
+    path = os.path.join(state_dir(), 'lid.json')
+    try:
+        prev = read_json(path) or {}
+    except (OSError, ValueError):
+        prev = {}
+    rec = {'state': state, 'external_display': external, 'at': now_iso()}
+    write_json(path, rec)
     if os.path.exists(paused_path()):
         say(f'lid {state}: the lid trigger is paused (warpdrive resume turns it on); doing nothing')
         return 0
@@ -2288,14 +2408,31 @@ def lid(cfg, state, external, hc=None):
         # Only sessions mid-task by default: idle ones lose nothing by waiting, and each costs remote memory.
         return go(cfg, all_=True, trigger='lid', hc=hc, states=cfg['lid_states'])
     if cfg['return_on_open']:
-        if not any(s.get('owner') == 'remote' and s.get('trigger') == 'lid' for s in all_sessions(skip_bad=True)):
-            say(f'nothing on {cfg["remote"]["name"]} to bring back')
+        lidded = [s for s in all_sessions(skip_bad=True) if s.get('owner') == 'remote' and s.get('trigger') == 'lid']
+        if prev.get('state') == 'open' and prev.get('down'):
+            # The app's retry is for the remotes that were down; a back that failed on one that answered waits
+            # for the next lid open, as in 0.3.0.
+            lidded = [s for s in lidded if remote_name(cfg, s) in prev['down']]
+        if not lidded:
+            say('nothing away to bring back')
             return 0
-        if not wait_for_remote(Remote(cfg)):
-            notify(cfg, f'{cfg["remote"]["name"]} is not reachable yet, so its sessions stay there for now. '
+        views = {}
+        for n in dict.fromkeys(remote_name(cfg, s) for s in lidded):
+            try:
+                views[n] = remote_view(cfg, n)
+            except WdError as e:  # removed from config: retrying cannot help
+                notify(cfg, str(e))
+        # Every remote at once, so the wait is one 45 s, not 45 s each.
+        res, _ = in_parallel(lambda n: wait_for_remote(Remote(views[n])), list(views))
+        down = [n for n, ok, e in res if e or not ok]
+        ids = [s['id'] for s in lidded if remote_name(cfg, s) in views and remote_name(cfg, s) not in down]
+        rc = back(cfg, ids, trigger='lid', hc=hc) if ids else 0
+        for n in down:
+            notify(cfg, f'{n} is not reachable yet, so its sessions stay there for now. '
                         'warpdrive tries again for a while; you can also bring them back from the menu.')
-            return EXIT_RETRY
-        return back(cfg, all_=True, trigger='lid', only_trigger='lid', hc=hc)
+        if down:
+            write_json(path, dict(rec, down=down))
+        return EXIT_RETRY if down else rc
     return 0
 
 
@@ -2331,18 +2468,20 @@ def listing(cfg, hc=None):
              'tab': s.get('tab'), 'local_terminal': s.get('local_terminal'),
              'remote_terminal': s.get('remote_terminal'),
              'remote_status': (by_addr.get(s.get('remote_terminal')) or {}).get('status'),
-             'handed_at': s.get('handed_at'), 'trigger': s.get('trigger'), 'cwd': s.get('local_cwd')}
+             'handed_at': s.get('handed_at'), 'trigger': s.get('trigger'), 'cwd': s.get('local_cwd'),
+             'remote': remote_name(cfg, s)}
             for s in rows if s.get('owner') == 'remote']
     here = [dict(zip(('space', 'tab'), split_where(t.get('where'))), terminal=t['address'], agent=t.get('agent'),
                  status=t.get('status'), cwd=t.get('cwd'))
             for t in here_terminals(cfg, terms, rows)]
     lid_state = (read_json(os.path.join(state_dir(), 'lid.json')) or {}).get('state')
-    return {'remote': {'name': cfg['remote']['name'], 'hc_machine': cfg['remote']['hc_machine']},
+    remotes = [{'name': r['name'], 'hc_machine': r['hc_machine']} for r in cfg['remotes']]
+    return {'remote': remotes[0], 'remotes': remotes,  # remote: the first, for menus from 0.3.0
             'lid': {'paused': os.path.exists(paused_path()), 'state': lid_state or 'unknown'},
             'away': away, 'here': here, 'hc_error': hc_error}
 
 
-def status(as_json):
+def status(cfg, as_json):
     rows = all_sessions()
     if as_json:
         print(json.dumps(rows, indent=2))
@@ -2350,7 +2489,8 @@ def status(as_json):
     if not rows:
         print('no handed-over sessions')
     for s in rows:
-        print(f'{s["id"][:8]}  {s["agent"]:<11} {s.get("owner", "?"):<6} {s.get("local_terminal") or "-":<6} '
+        print(f'{s["id"][:8]}  {s["agent"]:<11} {s.get("owner", "?"):<6} {remote_name(cfg, s):<10} '
+              f'{s.get("local_terminal") or "-":<6} '
               f'{s.get("remote_terminal") or "-":<12} {s.get("local_cwd")}')
     return 0
 
@@ -2367,7 +2507,11 @@ def local_env(var):
     return p.stdout.rsplit('@@wd@@', 1)[1] or None
 
 
-def install_self(remote, src=None, version=None):
+def time_left(deadline, default=None):
+    return default if deadline is None else max(1, deadline - time.time())
+
+
+def install_self(remote, src=None, version=None, deadline=None):
     src = src or SCRIPT
     # Copy beside it, then rename: scp writes in place, so a cut-off copy would leave a broken warpdrive there.
     if remote.local:
@@ -2376,26 +2520,79 @@ def install_self(remote, src=None, version=None):
         shutil.copy2(src, dst + '.new')
         os.replace(dst + '.new', dst)
     else:
-        run(['ssh', *SSH_OPTS, remote.ssh, 'mkdir -p ~/.local/bin'])
-        run(['scp', '-q', *SSH_OPTS, src, f'{remote.ssh}:.local/bin/.warpdrive.new'])
+        run(['ssh', *SSH_OPTS, remote.ssh, 'mkdir -p ~/.local/bin'], timeout=time_left(deadline))
+        run(['scp', '-q', *SSH_OPTS, src, f'{remote.ssh}:.local/bin/.warpdrive.new'], timeout=time_left(deadline))
         run(['ssh', *SSH_OPTS, remote.ssh,
-             'chmod 755 ~/.local/bin/.warpdrive.new && mv -f ~/.local/bin/.warpdrive.new ~/.local/bin/warpdrive'])
+             'chmod 755 ~/.local/bin/.warpdrive.new && mv -f ~/.local/bin/.warpdrive.new ~/.local/bin/warpdrive'],
+            timeout=time_left(deadline))
     remote._info = None  # it may have come from the old copy
     say(f'installed warpdrive {version or VERSION} on {remote.name}')
 
 
-def remote_current(remote):
-    """go and back: the remote must run this version's subcommands, so an update here reaches it before use."""
+def remote_current(remote, deadline=None):
+    """go and back: the remote must run this version's subcommands, so an update here reaches it before use.
+    deadline (time.time()) bounds every step, the install included."""
     try:
-        theirs = remote.info().get('version')
+        theirs = remote.info(timeout=time_left(deadline, NET_TIMEOUT)).get('version')
     except WdError as e:
         if getattr(e, 'exit', 255) == 255:
             raise  # unreachable: say so, do not try to copy
         theirs = f'that does not run ({e})'  # a broken copy (a cut-off push, say): a fresh one fixes it
     if theirs != VERSION:
         log(f'{remote.name} has warpdrive {theirs}, this Mac {VERSION}')
-        install_self(remote)
-        remote.info()  # check the new copy answers
+        install_self(remote, deadline=deadline)
+        remote.info(timeout=time_left(deadline, NET_TIMEOUT))  # check the new copy answers
+
+
+PROBE_BUDGET = 8  # go: seconds to find a ready remote; the lid holds sleep about 28 s, a handover takes about 5
+INSTALL_BUDGET = 10  # go: and then seconds more to put this version on it
+
+
+def pick_remote(cfg, hc, to=None, prefer=None):
+    """go: (view, Remote, [(name, reason) skipped]) for the remote to hand this batch to. --to: that one. Else the first in
+    priority order (prefer, the remote that holds some of the batch's work, first) that hc does not call down,
+    answers ssh within PROBE_BUDGET and runs (or can be given) this version."""
+    if to or len(cfg['remotes']) == 1:  # nothing to fall back to: 0.3.0's checks and timeouts
+        view = remote_view(cfg, to)
+        remote = Remote(view)
+        remote_current(remote)
+        return view, remote, []
+    deadline = time.time() + PROBE_BUDGET
+    try:
+        states = {m.get('name'): m.get('state') for m in hc.machines(timeout=3)}
+    except WdError as e:
+        log(f'hc machine ls failed ({e}); probing every remote over ssh')
+        states = {}
+    skipped, cands = [], []
+    for r in sorted(cfg['remotes'], key=lambda r: r['name'] != prefer):  # stable: priority order otherwise
+        st = states.get(r['hc_machine'])
+        if st in ('needs_login', 'unreachable'):  # connecting, connected, unknown or missing: ssh decides
+            skipped.append((r['name'], f'hc says {st}'))
+        else:
+            cands.append(Remote(remote_view(cfg, r['name'])))
+
+    def probe(rm):
+        try:
+            rm.info(timeout=time_left(deadline))  # caches rm._info for remote_current
+        except WdError as e:
+            return e
+    ex = ThreadPoolExecutor(max_workers=max(1, len(cands)))
+    futs = [(rm, ex.submit(probe, rm)) for rm in cands]
+    ex.shutdown(wait=False)  # each probe ends by the deadline on its own (the subprocess timeout)
+    for rm, f in futs:  # priority order: stop at the first that is ready, without waiting for the rest
+        e = f.result()
+        if e is not None and getattr(e, 'exit', 255) == 255:
+            skipped.append((rm.name, e))
+            continue
+        if time.time() >= deadline + INSTALL_BUDGET:
+            skipped.append((rm.name, 'no time left to check it'))
+            continue
+        try:
+            remote_current(rm, deadline + INSTALL_BUDGET)  # installs on a version mismatch or a broken copy
+            return remote_view(cfg, rm.name), rm, skipped
+        except WdError as e2:
+            skipped.append((rm.name, e2))
+    raise WdError('no remote is ready (' + '; '.join(f'{n}: {e}' for n, e in skipped) + ')')
 
 
 # ---------------------------------------------------------------- update
@@ -2529,9 +2726,15 @@ def update(check=False, as_json=False, yes=False):
             run(['sh', os.path.join(top, 'install.sh'), '--no-build'], cwd=top, env={'WARPDRIVE_NO_RELOAD': '1'},
                 timeout=120)
             try:
-                install_self(Remote(load_config()), os.path.join(top, 'warpdrive'), latest)
+                cfg = load_config()
             except WdError as e:
                 say(f'the remote was not updated ({e}); go and back update it before they use it')
+            else:  # at once: an unreachable remote holds the lock about 5 s (ConnectTimeout), not 5 s each
+                res, _ = in_parallel(lambda v: install_self(Remote(v), os.path.join(top, 'warpdrive'), latest),
+                                     chosen_views(cfg))
+                for v, _, e in res:
+                    if e:
+                        say(f'{v["remote"]["name"]} was not updated ({e}); go and back update it before they use it')
             if not os.environ.get('WARPDRIVE_FROM_APP'):
                 restart_app()  # the app restarts itself after its own update (exit 75)
     say(f'updated warpdrive {VERSION} to {latest}')
@@ -2757,9 +2960,8 @@ def config_programs(cfg):
     return sorted(progs)
 
 
-def doctor(cfg, hc=None):
+def doctor(cfg, hc=None, only=None):
     hc = hc or HC
-    remote = Remote(cfg)
     bad = 0
 
     def check(good, what, fix=None, warn=False):
@@ -2768,12 +2970,31 @@ def doctor(cfg, hc=None):
         bad += 0 if good or warn else 1
 
     check(True, f'config {config_path()}')
-    if not remote.local:
+    views = chosen_views(cfg, only)
+    remotes = [Remote(v) for v in views]
+    ms = {}
+    if not all(r.local for r in remotes):
         check(bool(shutil.which('hc')), 'hc installed', 'install herdr-core')
         try:
             ms = {m['name']: m for m in hc.machines()}
         except WdError:
-            ms = {}
+            pass
+    for v, remote in zip(views, remotes):
+        if len(views) > 1:
+            print(f'== {remote.name}')
+        doctor_remote(v, remote, ms, check)
+    if sys.platform == 'darwin' and not all(r.local for r in remotes):
+        lw = expand('~/Applications/WarpDrive.app/Contents/MacOS/WarpDrive')
+        p = run([lw, '--print'], check=False) if os.access(lw, os.X_OK) else None
+        check(bool(p and p.returncode == 0), 'lid angle sensor readable', 'run ./install.sh (see README)', warn=True)
+        p = run(['launchctl', 'list', 'dev.warpdrive.app'], check=False)
+        check(p.returncode == 0, 'WarpDrive launchd agent loaded', 'run ./install.sh', warn=True)
+    return 1 if bad else 0
+
+
+def doctor_remote(cfg, remote, ms, check):
+    """doctor's checks of one remote (cfg is its view); ms: hc machine ls by name."""
+    if not remote.local:
         m = cfg['remote']['hc_machine']
         check((ms.get(m) or {}).get('state') == 'connected', f'hc machine {m} connected', f'hc machine add {m}')
         p = run(['ssh', *SSH_OPTS, remote.ssh, 'true'], check=False, timeout=30)
@@ -2790,7 +3011,7 @@ def doctor(cfg, hc=None):
                                      'programs': config_programs(cfg)})
     except WdError as e:
         check(False, f'warpdrive runs on {remote.name} ({e})', 'warpdrive setup-remote')
-        return 1
+        return
     check(r['version'] == VERSION, f'remote warpdrive {r["version"]}, local {VERSION}', 'warpdrive setup-remote')
     check(map_path(expand('~'), cfg['path_map']) != r['home'], f'mirrors on {remote.name} are apart from its own home',
           f'map your home somewhere else in path_map, for example [["{expand("~")}", "{r["home"]}/warpdrive"]]', warn=True)
@@ -2803,14 +3024,23 @@ def doctor(cfg, hc=None):
     for name, a in r['auth'].items():
         check(a['ok'], f'account {name} logged in on {remote.name}' + (f' as {a["email"]}' if a.get('email') else ''),
               f'on {remote.name}: CLAUDE_CONFIG_DIR=... claude auth login, or claude-token')
-    if sys.platform == 'darwin' and not remote.local:
-        lw = expand('~/Applications/WarpDrive.app/Contents/MacOS/WarpDrive')
-        p = run([lw, '--print'], check=False) if os.access(lw, os.X_OK) else None
-        check(bool(p and p.returncode == 0), 'lid angle sensor readable', 'run ./install.sh (see README)', warn=True)
-        p = run(['launchctl', 'list', 'dev.warpdrive.app'], check=False)
-        check(p.returncode == 0, 'WarpDrive launchd agent loaded', 'run ./install.sh', warn=True)
     check(not r['missing'], f'{remote.name} has every program your hooks and MCP servers run'
           + (f' (missing: {", ".join(r["missing"])})' if r['missing'] else ''), 'install them there', warn=True)
+
+
+def for_each_remote(cfg, only, fn):
+    """setup-remote and sync-config: fn(view) for every remote, or the one named. One that fails stops only itself."""
+    views = chosen_views(cfg, only)
+    if len(views) == 1:
+        return fn(views[0])  # as in 0.3.0: an error reaches main, which prints it
+    bad = 0
+    for v in views:
+        say(f'== {v["remote"]["name"]}')
+        try:
+            bad += 1 if fn(v) else 0
+        except WdError as e:
+            say(f'{v["remote"]["name"]}: {e}')
+            bad += 1
     return 1 if bad else 0
 
 
@@ -3226,12 +3456,19 @@ def main(argv=None):
     sp = cmd('init', init, 'write a starter config, run doctor', lock=True)
     sp.add_argument('--remote')
     sp.add_argument('--hc-machine')
-    cmd('doctor', lambda a: doctor(load_config()), 'check both sides, print fixes')
-    cmd('setup-remote', lambda a: setup_remote(load_config()), 'idempotent remote setup', lock=True)
-    sp = cmd('sync-config', lambda a: sync_config(load_config(), a.account), 'push agent config to the remote', lock=True)
+    only = {'metavar': 'NAME', 'help': 'only this remote (default: every one)'}
+    sp = cmd('doctor', lambda a: doctor(load_config(), only=a.remote), 'check both sides, print fixes')
+    sp.add_argument('--remote', **only)
+    sp = cmd('setup-remote', lambda a: for_each_remote(load_config(), a.remote, setup_remote),
+             'idempotent remote setup', lock=True)
+    sp.add_argument('--remote', **only)
+    sp = cmd('sync-config', lambda a: for_each_remote(load_config(), a.remote, lambda v: sync_config(v, a.account)),
+             'push agent config to the remotes', lock=True)
     sp.add_argument('--account')
-    sp = cmd('go', lambda a: go(load_config(), a.terminals, a.all, a.trigger, space=a.space),
-             'hand sessions over to the remote', lock=True)
+    sp.add_argument('--remote', **only)
+    sp = cmd('go', lambda a: go(load_config(), a.terminals, a.all, a.trigger, space=a.space, to=a.to),
+             'hand sessions over to a remote', lock=True)
+    sp.add_argument('--to', metavar='NAME', help='hand over to this remote (default: the first one ready)')
     sp.add_argument('--all', action='store_true')
     sp.add_argument('--space', help='every agent terminal here in this herdr space')
     sp.add_argument('--trigger', default='manual')
@@ -3240,7 +3477,7 @@ def main(argv=None):
     sp.add_argument('--all', action='store_true')
     sp.add_argument('--trigger', default='manual')
     sp.add_argument('ids', nargs='*')
-    sp = cmd('status', lambda a: status(a.json), 'who owns what')
+    sp = cmd('status', lambda a: status(load_config(), a.json), 'who owns what')
     sp.add_argument('--json', action='store_true')
     sp = cmd('list', lambda a: print(json.dumps(listing(load_config()))), 'sessions away and here, as JSON')
     sp.add_argument('--json', action='store_true', help='the default and only format')

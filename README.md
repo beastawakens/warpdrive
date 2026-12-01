@@ -73,7 +73,7 @@ warpdrive init --remote spark --hc-machine spark
 
 `install.sh` builds the WarpDrive menu bar app first (it needs the Xcode command line tools), so a failed build changes nothing. It then copies it to `~/Applications` and `warpdrive` to `~/.local/bin`, and loads the launchd agent that starts the app at login. If the old `lidwatch` agent is there, it removes it. `./install.sh --uninstall` removes everything and keeps your config and state.
 
-The app watches the lid and puts a menu in the menu bar. It shows how many sessions are away and lets you bring them back, move local terminals or whole herdr spaces to the remote, pause the lid trigger, sync config, run doctor and open the log. It checks for updates 60 seconds after it starts and once a day, and shows "Update available" in the menu; "Check for updates" checks at once. "Quit WarpDrive" stops the app, and so the lid trigger, until you next log in. The menu needs `warpdrive list --json`, `history --json`, `pause` and `resume`; see [DESIGN.md](DESIGN.md).
+The app watches the lid and puts a menu in the menu bar. It shows how many sessions are away and lets you bring them back, move local terminals or whole herdr spaces to each remote, pause the lid trigger, sync config, run doctor and open the log. It checks for updates 60 seconds after it starts and once a day, and shows "Update available" in the menu; "Check for updates" checks at once. "Quit WarpDrive" stops the app, and so the lid trigger, until you next log in. The menu needs `warpdrive list --json`, `history --json`, `pause` and `resume`; see [DESIGN.md](DESIGN.md).
 
 `init` writes `~/.config/warpdrive/config.json` and runs `doctor`. See [config.example.json](config.example.json) for every setting. Edit `path_map` for your remote (below), then run:
 
@@ -94,7 +94,7 @@ warpdrive update --check   # report only
 warpdrive update           # download, check and install
 ```
 
-`warpdrive update` downloads the latest release from GitHub and checks it against the release's `SHA256SUMS` file. It refuses a download that does not match, a new script that does not run on your Python, and any older version. It downloads and builds before it takes warpdrive's lock, so a lid close does not wait for it. The app then restarts into the new version, whether you updated from the menu or the terminal. It also copies the new version to the remote. If that fails, `go` and `back` copy it before they next use the remote, because they check that the remote runs the same version as the Mac.
+`warpdrive update` downloads the latest release from GitHub and checks it against the release's `SHA256SUMS` file. It refuses a download that does not match, a new script that does not run on your Python, and any older version. It downloads and builds before it takes warpdrive's lock, so a lid close does not wait for it. The app then restarts into the new version, whether you updated from the menu or the terminal. It also copies the new version to each remote it can reach. If that fails for one, `go` and `back` copy it before they next use the remote, because they check that the remote runs the same version as the Mac.
 
 A Homebrew install updates with `brew upgrade warpdrive`, and a git checkout with `git pull`. `warpdrive update` tells you which to use. [RELEASING.md](RELEASING.md) explains how to cut a release.
 
@@ -122,6 +122,26 @@ Map your home to a folder you own on the remote:
 
 warpdrive rewrites paths in Codex sessions and in the config it copies. Claude session files need no rewriting.
 
+### More than one machine
+
+`remotes` lists machines in priority order. Each one takes the same keys as `remote`, and can have its own `path_map`; one without uses the top-level `path_map`:
+
+```json
+"remotes": [
+  {"name": "spark", "ssh": "spark", "hc_machine": "spark"},
+  {"name": "vps", "ssh": "vps", "hc_machine": "vps", "path_map": [["/Users/you", "/home/me/warpdrive"]]}
+],
+"path_map": [["/Users/you", "/Users/you"]]
+```
+
+To convert a config, rename `remote` to `remotes` and put its object in a list, then add the others after it. Add each machine to Herdr (`hc machine add vps`) and run `setup-remote` and `sync-config`, which now cover every remote.
+
+When the lid closes, warpdrive hands all the sessions to the first machine that is ready. It skips one Herdr says needs a login or cannot be reached, asks the rest over ssh at the same time, and uses the first in your order that answers within 8 seconds and runs (or can be given) this version of warpdrive. To pick a machine yourself, use `warpdrive go --to NAME` or "Move to <machine>" in the menu. Opening the lid brings sessions back from every machine; one that cannot be reached does not hold up the others.
+
+A repo or folder in use on one machine cannot go to another until its session comes back. When the lid closes, the machine that already has a session's repo goes first. If it is not ready, warpdrive leaves that session working on the Mac and tells you which machine has the repo.
+
+Do not rename or remove a machine while sessions are on it. warpdrive finds them by name, and cannot bring them back until you put the machine back in the config.
+
 ### Accounts and secrets
 
 List each Claude account in `accounts`. If you keep a setup token in the Keychain, set `keychain_token` to its service name and `setup-remote` copies it to `~/.config/warpdrive/tokens/<account>` on the remote, readable only by you. `env_vars` lists variables to copy from your login shell into `~/.config/warpdrive/env.sh` on the remote, also readable only by you.
@@ -131,14 +151,14 @@ List each Claude account in `accounts`. If you keep a setup token in the Keychai
 | Command | What it does |
 | --- | --- |
 | `warpdrive init [--remote SSH] [--hc-machine NAME]` | Writes a starter config, then runs doctor |
-| `warpdrive doctor` | Checks both machines and prints a fix for each problem |
-| `warpdrive setup-remote` | Installs warpdrive on the remote and sets up folders, shell aliases, env.sh and tokens |
-| `warpdrive sync-config [--account NAME]` | Copies agent settings, hooks, skills, commands, memory and one-off consents to the remote, and has the remote install the same plugins from their marketplaces |
-| `warpdrive go [--all \| --space NAME \| TERMINAL...]` | Hands sessions over to the remote. `--space` takes every agent terminal in that Herdr space |
+| `warpdrive doctor [--remote NAME]` | Checks the Mac and each remote and prints a fix for each problem |
+| `warpdrive setup-remote [--remote NAME]` | Installs warpdrive on each remote and sets up folders, shell aliases, env.sh and tokens |
+| `warpdrive sync-config [--account NAME] [--remote NAME]` | Copies agent settings, hooks, skills, commands, memory and one-off consents to each remote, and has it install the same plugins from their marketplaces |
+| `warpdrive go [--all \| --space NAME \| TERMINAL...] [--to NAME]` | Hands sessions over to the first remote that is ready, or the one `--to` names. `--space` takes every agent terminal in that Herdr space |
 | `warpdrive back [--all \| ID...]` | Brings sessions back |
 | `warpdrive update [--check] [--json] [--yes]` | Checks for a newer release and installs it. `--check` only reports |
-| `warpdrive status [--json]` | Shows which machine owns each session |
-| `warpdrive list --json` | Prints the sessions on the remote and the agent terminals that could go, as JSON |
+| `warpdrive status [--json]` | Shows which machine owns each session, and its remote |
+| `warpdrive list --json` | Prints the remotes, the sessions on them and the agent terminals that could go, as JSON |
 | `warpdrive history --json [--limit N]` | Prints recent handovers and returns as JSON, newest first (50 unless you give `--limit`) |
 | `warpdrive pause` and `warpdrive resume` | Turn the lid trigger off and on again. While it is off, closing or opening the lid does nothing |
 | `warpdrive hold ID` | Runs in the local pane while the remote owns the session |
@@ -158,6 +178,7 @@ Logs go to `~/.local/state/warpdrive/warpdrive.log`. Session state is in `~/.loc
 - warpdrive refuses to hand over a repo during a merge, rebase, cherry-pick or revert, and never checks out over a repo on the remote that it did not create.
 - When the Mac copy cannot be moved forward safely (it changed meanwhile, it is a sparse checkout, or the remote stopped tracking files that exist here), the remote work comes back on a `warpdrive/<id>` branch instead.
 - warpdrive does not delete local files when the remote deleted them, except tracked and untracked files in a repo it moves forward.
+- Sessions do not move from one remote to another; a repo or folder in use on one remote cannot go to another until its session comes back.
 - Keychain items other than the tokens you name, and other macOS-only tools, stay on the Mac.
 - With an external display attached, closing the lid does nothing unless you set `handover_with_external_display` to true.
 - The tests run the remote as a local folder. Real ssh, rsync and Herdr remote terminals have not been tested end to end yet.

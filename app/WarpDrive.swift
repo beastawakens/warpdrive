@@ -64,7 +64,7 @@ func lastLines(_ s: String, _ n: Int = 1) -> String {
 
 // ---- Data from `warpdrive list --json` and `warpdrive history --json` (shapes: DESIGN.md)
 
-struct Away { var id = "", space = "", tab = "", local = "", remote = "", status = ""; var handed: Date? }
+struct Away { var id = "", space = "", tab = "", local = "", remote = "", status = "", machine = ""; var handed: Date? }   // remote: its terminal; machine: the remote's name
 struct Term { var id = "", tab = "", status = "" }
 struct Space { var name = ""; var terminals: [Term] = [] }
 struct Event { var at: Date?; var event = "", space = "", tab = "" }
@@ -76,7 +76,7 @@ func parseUpdate(_ u: Any?) -> Update? {
 }
 struct Snapshot {
     var update: Update?    // from the last update check (the app keeps it between refreshes; --dump-menu reads it from the fixture)
-    var remote = "remote", lidTrigger = true
+    var remotes = ["remote"], lidTrigger = true   // in priority order
     var away: [Away] = [], spaces: [Space] = [], history: [Event] = []
     var error: String?     // list failed: nothing to show
     var hcError: String?   // only hc failed: away rows come from state files, "here" is empty
@@ -89,14 +89,17 @@ func parse(list: Any?, history: Any?, update: Any? = nil) -> Snapshot {
     var s = Snapshot()
     func str(_ d: [String: Any], _ k: String) -> String { d[k] as? String ?? "" }   // JSON null counts as empty
     if let l = list as? [String: Any] {
-        s.remote = (l["remote"] as? [String: Any]).map { str($0, "name") } ?? s.remote
+        // "remotes" since 0.4.0; an older warpdrive gives only "remote"
+        if let rs = l["remotes"] as? [[String: Any]], !rs.isEmpty { s.remotes = rs.map { str($0, "name") } }
+        else if let r = l["remote"] as? [String: Any] { s.remotes = [str(r, "name")] }
         s.lidTrigger = !((l["lid"] as? [String: Any])?["paused"] as? Bool ?? false)
         s.hcError = l["hc_error"] as? String
         for a in l["away"] as? [[String: Any]] ?? [] {
             s.away.append(Away(id: str(a, "id"), space: str(a, "space"), tab: str(a, "tab"), local: str(a, "local_terminal"), remote: str(a, "remote_terminal"),
-                               status: str(a, "remote_status"),
+                               status: str(a, "remote_status"), machine: str(a, "remote"),
                                handed: wdTime.date(from: str(a, "handed_at"))))
         }
+        for i in s.away.indices where s.away[i].machine.isEmpty { s.away[i].machine = s.remotes[0] }
         for t in l["here"] as? [[String: Any]] ?? [] {   // flat list; group by space, keeping herdr's order
             let name = str(t, "space")
             let term = Term(id: str(t, "terminal"), tab: str(t, "tab"), status: str(t, "status"))
@@ -162,30 +165,46 @@ func clock(_ t: Date?) -> String {
 func buildMenu(_ s: Snapshot, busy: String?) -> [Item] {
     var m: [Item] = []
     if let e = s.error { m.append(.header("warpdrive: \(e)")) }
-    else { m.append(.header("\(s.remote): \(s.away.count) away · lid trigger \(s.lidTrigger ? "on" : "off")")) }
+    else { m.append(.header("\(s.remotes.joined(separator: ", ")): \(s.away.count) away · lid trigger \(s.lidTrigger ? "on" : "off")")) }
     if let e = s.hcError { m.append(.header("herdr: \(e)")) }
     if let b = busy { m.append(.header("Working: \(b)...")) }
     let idle = busy == nil
     let up = s.update.flatMap { $0.available ? $0 : nil }
     if let u = up { m.append(.header("Update available: v\(u.latest)")) }
 
-    m.append(.sep); m.append(.header("Away on \(s.remote)"))
-    for a in s.away {
-        // Sessions handed over before space and tab were recorded have neither.
-        let name = !a.space.isEmpty ? "\(a.space) / \(a.tab)" : !a.local.isEmpty ? a.local : String(a.id.prefix(8))
-        m.append(Item(title: ([name] + (a.status.isEmpty ? [] : [a.status])).joined(separator: "  ") + " · \(minutes(a.handed))", children: [
-            Item(title: "Bring back", enabled: idle, action: .run(label: "bring back \(name)", args: ["back", a.id])),
-            Item(title: "Show in herdr", enabled: !a.remote.isEmpty, action: .showHerdr(terminal: a.remote))]))
+    // One section per machine with sessions on it, in priority order, then any no longer in config.
+    m.append(.sep)
+    var machines: [String] = []
+    for x in s.remotes + s.away.map({ $0.machine }) where !machines.contains(x) && s.away.contains(where: { $0.machine == x }) { machines.append(x) }
+    if machines.isEmpty { m.append(.header("Away on \(s.remotes.joined(separator: ", "))")); m.append(Item(title: "Nothing away", enabled: false)) }
+    for machine in machines {
+        m.append(.header("Away on \(machine)"))
+        for a in s.away where a.machine == machine {
+            // Sessions handed over before space and tab were recorded have neither.
+            let name = !a.space.isEmpty ? "\(a.space) / \(a.tab)" : !a.local.isEmpty ? a.local : String(a.id.prefix(8))
+            m.append(Item(title: ([name] + (a.status.isEmpty ? [] : [a.status])).joined(separator: "  ") + " · \(minutes(a.handed))", children: [
+                Item(title: "Bring back", enabled: idle, action: .run(label: "bring back \(name)", args: ["back", a.id])),
+                Item(title: "Show in herdr", enabled: !a.remote.isEmpty, action: .showHerdr(terminal: a.remote))]))
+        }
     }
-    if s.away.isEmpty { m.append(Item(title: "Nothing away", enabled: false)) }
     m.append(Item(title: "Bring all back", enabled: idle && !s.away.isEmpty, action: .run(label: "bring all back", args: ["back", "--all"])))
 
     m.append(.sep); m.append(.header("On this Mac"))
     for sp in s.spaces {
-        var kids = [Item(title: "Move whole space", enabled: idle && !sp.name.isEmpty,
+        var kids: [Item]
+        if s.remotes.count == 1 {   // go picks the one remote
+            kids = [Item(title: "Move whole space", enabled: idle && !sp.name.isEmpty,
                          action: .run(label: "move \(sp.name)", args: ["go", "--space=\(sp.name)"])), .sep]   // one argv item: a name may start with -
-        kids += sp.terminals.map {
-            Item(title: "\($0.tab.isEmpty ? $0.id : $0.tab) (\($0.status))", enabled: idle, action: .run(label: "move \(sp.name) / \($0.tab)", args: ["go", $0.id]))
+            kids += sp.terminals.map {
+                Item(title: "\($0.tab.isEmpty ? $0.id : $0.tab) (\($0.status))", enabled: idle, action: .run(label: "move \(sp.name) / \($0.tab)", args: ["go", $0.id]))
+            }
+        } else {   // a click picks the machine; the lid is what tries them in order
+            kids = s.remotes.map { r in Item(title: "Move whole space to \(r)", enabled: idle && !sp.name.isEmpty,
+                                             action: .run(label: "move \(sp.name) to \(r)", args: ["go", "--to=\(r)", "--space=\(sp.name)"])) } + [.sep]
+            kids += sp.terminals.map { t in
+                Item(title: "\(t.tab.isEmpty ? t.id : t.tab) (\(t.status))", children: s.remotes.map { r in
+                    Item(title: "Move to \(r)", enabled: idle, action: .run(label: "move \(sp.name) / \(t.tab) to \(r)", args: ["go", "--to=\(r)", t.id])) })
+            }
         }
         m.append(Item(title: sp.name.isEmpty ? "(no space)" : sp.name, children: kids))
     }
@@ -199,7 +218,7 @@ func buildMenu(_ s: Snapshot, busy: String?) -> [Item] {
     m.append(.sep)
     m.append(Item(title: "Lid trigger", enabled: idle && s.error == nil, checked: s.error == nil && s.lidTrigger,
                   action: .run(label: s.lidTrigger ? "pause lid trigger" : "resume lid trigger", args: [s.lidTrigger ? "pause" : "resume"])))
-    m.append(Item(title: "Sync config to \(s.remote)", enabled: idle, action: .run(label: "sync config", args: ["sync-config"])))
+    m.append(Item(title: "Sync config to \(s.remotes.joined(separator: ", "))", enabled: idle, action: .run(label: "sync config", args: ["sync-config"])))
     if let u = up {
         // Homebrew and git checkouts update by their own tools; only a plain install updates itself.
         if u.how == "self" { m.append(Item(title: "Update to v\(u.latest)", enabled: idle, action: .update)) }
