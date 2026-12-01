@@ -4,6 +4,12 @@ All notable changes to warpdrive are in this file. The format follows [Keep a Ch
 
 ## [Unreleased]
 
+## [0.4.1] - 2026-12-01
+
+### Fixed
+
+- Closing the lid with an external monitor attached hands sessions over when the Mac goes to sleep anyway, as it does on battery. The menu bar app took the monitor to mean the Mac would stay awake, so nothing moved.
+
 ## [0.4.0] - 2026-12-01
 
 ### Added
