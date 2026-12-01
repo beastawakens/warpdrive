@@ -359,6 +359,29 @@ func startLidWatch() {
     RunLoop.main.add(t, forMode: .common)
 }
 
+// The menu bar mark: three star streaks, the same mark as the site's logo and favicon.
+// Busy lights one streak at a time (frame picks which), so a move in progress reads at a glance.
+func markImage(busy: Bool, frame: Int = 0) -> NSImage {
+    let img = NSImage(size: NSSize(width: 18, height: 18), flipped: true) { _ in
+        let t = NSAffineTransform()   // drawn on the site's 16-unit grid, centred and turned like the SVG
+        t.translateX(by: 9, yBy: 9); t.rotate(byDegrees: -28); t.translateX(by: -8, yBy: -8)
+        t.concat()
+        let streaks: [(tail: CGFloat, head: CGFloat, y: CGFloat, r: CGFloat)] = [(4, 12.5, 4, 1.5), (1, 13.8, 8.5, 1.8), (5.5, 11, 13, 1.4)]
+        for (i, s) in streaks.enumerated() {
+            NSColor.black.withAlphaComponent(busy && i != frame % 3 ? 0.3 : 1).setFill()
+            let p = NSBezierPath()
+            p.move(to: NSPoint(x: s.tail, y: s.y))
+            p.line(to: NSPoint(x: s.head, y: s.y - s.r))
+            p.appendArc(withCenter: NSPoint(x: s.head, y: s.y), radius: s.r, startAngle: -90, endAngle: 90)
+            p.close(); p.fill()
+        }
+        return true
+    }
+    img.isTemplate = true
+    img.accessibilityDescription = busy ? "WarpDrive, working" : "WarpDrive"
+    return img
+}
+
 // ---- The menu bar item
 
 final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
@@ -368,6 +391,7 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
     var actions: [NSMenuItem: Action] = [:]
     var menuOpen = false, stale = false, fetching = false
     var updateInfo: Update?
+    var spin: Timer?, frame = 0      // steps the busy mark while an action runs
 
     func applicationDidFinishLaunching(_ n: Notification) {
         menu.delegate = self
@@ -389,9 +413,13 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     func redraw() {
-        let symbol = busy == nil ? "bolt.horizontal.circle" : "arrow.triangle.2.circlepath.circle"
+        if busy == nil { spin?.invalidate(); spin = nil }
+        else if spin == nil {
+            let t = Timer(timeInterval: 0.3, repeats: true) { _ in self.frame += 1; self.item.button?.image = markImage(busy: true, frame: self.frame) }
+            RunLoop.main.add(t, forMode: .common); spin = t
+        }
         if let b = item.button {
-            b.image = NSImage(systemSymbolName: symbol, accessibilityDescription: "WarpDrive")
+            b.image = markImage(busy: busy != nil, frame: frame)
             b.title = snap.away.isEmpty ? "" : " \(snap.away.count)"
             b.imagePosition = snap.away.isEmpty ? .imageOnly : .imageLeft
         }

@@ -5,251 +5,260 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>warpdrive: close the lid, your agents keep working</title>
 <meta name="description" content="warpdrive moves your running Claude Code and Codex sessions to another machine you own when you close your MacBook, and brings them back when you open it.">
-<meta name="theme-color" content="#17123d">
-<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect x='7' y='9' width='18' height='15' rx='2' fill='%23e6b77a'/%3E%3Crect x='14' y='9' width='4' height='15' fill='%23ff9f1c'/%3E%3Cpath d='M2 13h4M1 17h5M2 21h4' stroke='%236bf0c0' stroke-width='2' stroke-linecap='round'/%3E%3C/svg%3E">
+<meta name="color-scheme" content="light dark">
+<meta name="theme-color" content="#f6f7f9" media="(prefers-color-scheme: light)">
+<meta name="theme-color" content="#000000" media="(prefers-color-scheme: dark)">
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='1.9 0.5 13.4 13.4'%3E%3Cstyle%3Epath%7Bfill:%2314171c%7D.a%7Bfill:%231a5fd0%7D@media(prefers-color-scheme:dark)%7Bpath%7Bfill:%23eceef1%7D.a%7Bfill:%238cc4ff%7D%7D%3C/style%3E%3Cg transform='rotate(-28 8 8)'%3E%3Cpath d='M4 4L12.5 2.5A1.5 1.5 0 0 1 12.5 5.5Z'/%3E%3Cpath class='a' d='M1 8.5L13.8 6.7A1.8 1.8 0 0 1 13.8 10.3Z'/%3E%3Cpath d='M5.5 13L11 11.6A1.4 1.4 0 0 1 11 14.4Z'/%3E%3C/g%3E%3C/svg%3E">
+<script>try{var t=localStorage.getItem('warpdrive-theme');if(t==='light'||t==='dark')document.documentElement.dataset.theme=t}catch(e){}</script>
 <style>
 :root{
-  --space:#17123d; --space-2:#211a57; --deep:#120e33; --edge:#3d3496;
-  --tape:#ff9f1c; --amber:#ffc35c; --mint:#6bf0c0; --pink:#ff5fa2; --violet:#5b3fd6;
-  --kraft:#e6b77a; --paper:#fff3d1; --ink:#f3eeff; --muted:#c6bff0; --dark-ink:#231a12; --red:#b3123f;
-  --display: Futura, "Futura PT", "Century Gothic", "URW Gothic", "URW Gothic L", "Avenir Next", "Trebuchet MS", sans-serif;
-  --body: "Avenir Next", Avenir, "Segoe UI", "Helvetica Neue", Roboto, "Noto Sans", Arial, sans-serif;
-  --digits: "DIN Alternate", "DIN Condensed", Bahnschrift, "Avenir Next Condensed", "Roboto Condensed", "Arial Narrow", sans-serif;
-  --mono: ui-monospace, "SF Mono", Menlo, Consolas, "DejaVu Sans Mono", "Liberation Mono", monospace;
+  color-scheme:light dark;
+  --bg:light-dark(#f6f7f9,#000);
+  --panel:light-dark(#fff,#000);
+  --raise:light-dark(#eef0f3,#0f1114);
+  --line:light-dark(#d5d9df,#262a31);
+  --line-2:light-dark(#858d98,#5c636d);
+  --text:light-dark(#0e1116,#eceef1);
+  --muted:light-dark(#4b535e,#9aa3ae);
+  --accent:light-dark(#1a5fd0,#8cc4ff);
+  --accent-ink:light-dark(#fff,#000);
+  --warm:light-dark(#9a4d00,#ffb454);
+  --ok:light-dark(#17703f,#6fd39a);
+  --ship:light-dark(#14171c,#e6e9ee);
+  --ship-2:light-dark(#7a838f,#6f7987);
+  --sans:system-ui,-apple-system,"Segoe UI",Roboto,"Helvetica Neue",Arial,sans-serif;
+  --mono:ui-monospace,"SF Mono",Menlo,Consolas,"DejaVu Sans Mono","Liberation Mono",monospace;
 }
+:root[data-theme=light]{color-scheme:light}
+:root[data-theme=dark]{color-scheme:dark}
 *{box-sizing:border-box}
-html{background:var(--space);color:var(--ink);font:400 1.125rem/1.55 var(--body);-webkit-text-size-adjust:100%}
-body{margin:0;overflow-x:clip;background:
-  radial-gradient(1200px 600px at 75% -10%, #3a2a8f 0%, transparent 60%),
-  radial-gradient(900px 500px at -10% 40%, #2a1f6e 0%, transparent 65%), var(--space)}
-/* film grain over the whole scene, drawn once */
-body::after{content:"";position:fixed;inset:0;pointer-events:none;z-index:60;opacity:.09;
-  background-image:url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='180' height='180'%3E%3Cfilter id='n'%3E%3CfeTurbulence type='fractalNoise' baseFrequency='.85' numOctaves='3' stitchTiles='stitch'/%3E%3CfeColorMatrix values='0 0 0 0 1 0 0 0 0 .92 0 0 0 0 .8 0 0 0 .9 0'/%3E%3C/filter%3E%3Crect width='100%25' height='100%25' filter='url(%23n)'/%3E%3C/svg%3E")}
-a{color:var(--mint);text-underline-offset:.18em}
-a:hover{color:#fff}
-:focus-visible{outline:3px solid var(--tape);outline-offset:3px;border-radius:4px}
-.skip{position:absolute;left:1rem;top:-4rem;background:var(--tape);color:var(--dark-ink);padding:.5rem 1rem;border-radius:6px;font-weight:700;z-index:70}
+html{background:var(--bg);color:var(--text);font:400 1.0625rem/1.6 var(--sans);-webkit-text-size-adjust:100%}
+body{margin:0;overflow-x:clip}
+a{color:var(--accent);text-underline-offset:.2em;text-decoration-thickness:1px}
+a:hover{text-decoration-thickness:2px}
+:focus-visible{outline:2px solid var(--accent);outline-offset:3px;border-radius:4px}
+.skip{position:absolute;left:1rem;top:-4rem;background:var(--accent);color:var(--accent-ink);padding:.5rem 1rem;border-radius:6px;font-weight:600;z-index:70}
 .skip:focus{top:1rem}
-.wrap{max-width:1320px;margin:0 auto;padding:0 clamp(1rem,3vw,2.5rem)}
-h1,h2,h3{font-family:var(--display);font-weight:700;line-height:1.05;letter-spacing:-.01em;margin:0}
-p{margin:0 0 1rem;max-width:62ch}
+.wrap{max-width:1280px;margin:0 auto;padding:0 clamp(1rem,3vw,2.5rem)}
+h1,h2,h3{font-family:var(--sans);font-weight:600;line-height:1.1;letter-spacing:-.02em;margin:0}
+p{margin:0 0 1rem;max-width:64ch}
+code{font-family:var(--mono);font-size:.92em}
 .vh{position:absolute!important;width:1px;height:1px;overflow:hidden;clip:rect(0 0 0 0);white-space:nowrap}
 section[id]{scroll-margin-top:5rem}
 
-/* header: solid enough that nothing reads through it */
-.top{position:sticky;top:0;z-index:30;background:rgba(23,18,61,.9);-webkit-backdrop-filter:blur(10px);backdrop-filter:blur(10px);border-bottom:1px solid #2b2266}
-.topin{display:flex;align-items:center;justify-content:space-between;gap:1rem;padding-top:.7rem;padding-bottom:.7rem}
-.mark{display:flex;align-items:center;gap:.6rem;font:700 1.5rem/1 var(--display);color:var(--ink);text-decoration:none;letter-spacing:-.02em}
-.mark svg{width:58px;height:27px;flex:none}
-.top nav{display:flex;gap:1.4rem;font-weight:600}
-.top nav a{color:var(--ink);text-decoration:none;border-bottom:2px solid transparent}
-.top nav a:hover{border-color:var(--tape)}
+/* header */
+.top{position:sticky;top:0;z-index:30;background:color-mix(in srgb,var(--bg) 88%,transparent);-webkit-backdrop-filter:blur(12px);backdrop-filter:blur(12px);border-bottom:1px solid var(--line)}
+.topin{display:flex;align-items:center;gap:1.5rem;padding-top:.65rem;padding-bottom:.65rem}
+.mark{display:flex;align-items:center;gap:.55rem;font:650 1.25rem/1 var(--sans);color:var(--text);text-decoration:none;letter-spacing:-.025em;margin-right:auto}
+.mark svg{width:24px;height:24px;flex:none}
+.top nav{display:flex;gap:1.3rem;font-size:.95rem}
+.top nav a{color:var(--text);text-decoration:none;padding:.2rem 0;border-bottom:1px solid transparent}
+.top nav a:hover{border-color:currentColor}
+.theme{display:flex;border:1px solid var(--line);border-radius:8px;padding:2px;margin:0;gap:2px}
+.theme input{position:absolute;opacity:0;pointer-events:none}
+.theme label{display:flex;align-items:center;gap:.35rem;padding:.3rem .55rem;border-radius:6px;font-size:.85rem;color:var(--muted);cursor:pointer}
+.theme label:hover{color:var(--text)}
+.theme svg{width:16px;height:16px;flex:none;fill:none;stroke:currentColor;stroke-width:1.6;stroke-linecap:round}
+.theme input:checked+label{background:var(--raise);color:var(--text);box-shadow:inset 0 0 0 1px var(--line)}
+.theme input:focus-visible+label{outline:2px solid var(--accent);outline-offset:1px}
+
+/* the ship, drawn once and reused */
+.sh{fill:var(--ship)}.sw{fill:var(--ship-2)}.sd{fill:var(--accent)}
+.sl{stroke:var(--bg);stroke-width:1.2;fill:none}
+.sx{stroke:var(--accent);stroke-width:3;stroke-linecap:round;opacity:.85}
 
 /* hero */
-.hero{display:grid;grid-template-columns:minmax(0,1.3fr) minmax(0,1fr);grid-template-areas:"h van" "h copy";gap:.2rem 3rem;align-items:end;padding:1.2rem 0 1.8rem}
-.retro{color:var(--paper);text-shadow:.035em .035em 0 var(--amber),.07em .07em 0 var(--tape),.105em .105em 0 var(--pink),.14em .14em 0 var(--violet)}
-.hero h1{grid-area:h;align-self:center;font-size:clamp(2.3rem,4.3vw,4.15rem);line-height:1.02;text-wrap:balance;padding-bottom:.15em}
+.hero{display:grid;grid-template-columns:minmax(0,1.15fr) minmax(0,1fr);grid-template-areas:"h h" "copy flight";gap:1.2rem 4rem;align-items:center;padding:2.5rem 0 2rem}
+.hero h1{grid-area:h;font-size:clamp(2.5rem,5vw,4.6rem);line-height:1;letter-spacing:-.04em;font-weight:650;text-wrap:balance}
 .hero h1 span{display:block}
-.convoy-wrap{grid-area:van;justify-self:end;width:min(100%,520px)}
-.convoy{display:block;width:100%;height:auto;overflow:visible}
+.flight{grid-area:flight;width:100%;max-width:560px;justify-self:end}
+.flight svg{display:block;width:100%;height:auto;overflow:hidden;-webkit-mask-image:linear-gradient(90deg,transparent,#000 12%,#000 88%,transparent);mask-image:linear-gradient(90deg,transparent,#000 12%,#000 88%,transparent)}
+.streams line{stroke:var(--text);stroke-linecap:round}
+.streams line.hot{stroke:var(--accent)}
+.go .streams line{animation:pass 3s linear infinite}
+@keyframes pass{from{transform:translateX(300px)}to{transform:translateX(-460px)}}
+.go .cruise{animation:arrive 1.6s cubic-bezier(.2,.75,.25,1) both}
+@keyframes arrive{from{transform:translateX(-70vw);opacity:0}30%{opacity:1}to{transform:none}}
 .hero-copy{grid-area:copy}
-.lede{font-size:1.2rem;color:var(--ink)}
-.ctas{display:flex;flex-wrap:wrap;gap:.8rem;margin-top:.2rem}
-.btn{font:700 1rem/1 var(--body);padding:.85rem 1.2rem;border-radius:999px;border:2px solid var(--tape);background:var(--tape);color:var(--dark-ink);text-decoration:none;cursor:pointer;display:inline-flex;align-items:center;gap:.5rem}
-.btn:hover{background:#ffb44d;color:var(--dark-ink)}
-.btn.ghost{background:transparent;color:var(--ink);border-color:#7a6ee0}
-.btn.ghost:hover{border-color:var(--mint);color:#fff}
-
-/* the one page-load moment: the van flies in towing its crates */
-.go .convoy-wrap{animation:flyin 2.2s cubic-bezier(.16,.9,.3,1) both}
-.go .convoy{animation:bob 4s ease-in-out 2.2s infinite}
-@keyframes flyin{from{transform:translate3d(-115vw,60px,0) rotate(-5deg)}to{transform:none}}
-@keyframes bob{50%{transform:translateY(-8px) rotate(-1deg)}}
-.flame{animation:flick .16s steps(2) infinite alternate;transform-box:fill-box;transform-origin:100% 50%}
-@keyframes flick{to{transform:scaleX(.7)}}
+.lede{font-size:1.2rem;line-height:1.55}
+.ctas{display:flex;flex-wrap:wrap;gap:.75rem;margin-top:1.4rem}
+.btn{font:600 .98rem/1 var(--sans);padding:.8rem 1.15rem;border-radius:8px;border:1px solid var(--accent);background:var(--accent);color:var(--accent-ink);text-decoration:none;cursor:pointer;display:inline-flex;align-items:center;gap:.5rem}
+.btn:hover{background:color-mix(in srgb,var(--accent) 85%,var(--text));color:var(--accent-ink)}
+.btn.ghost{background:transparent;color:var(--text);border-color:var(--line-2)}
+.btn.ghost:hover{border-color:var(--text);color:var(--text)}
 
 /* console */
-.console{position:relative;border:2px solid var(--edge);border-radius:22px;background:linear-gradient(180deg,#221b5a,#1a1448);
-  display:grid;grid-template-columns:270px minmax(0,1fr) 300px;grid-template-areas:"dial scene telem";overflow:hidden;
-  box-shadow:0 0 0 6px var(--deep), 0 30px 80px -30px #000}
-.console::before{content:"";position:absolute;inset:0 0 auto 0;height:10px;background:repeating-linear-gradient(-45deg,var(--tape) 0 12px,#2b2266 12px 24px);opacity:.9;z-index:2}
-.bay{padding:1.6rem 1.2rem 1.2rem}
-.bay h3{font:700 1rem/1.2 var(--body);color:var(--muted);letter-spacing:.01em;margin-bottom:.4rem}
-.dial{grid-area:dial;border-right:2px solid var(--edge);display:flex;flex-direction:column}
+.console{position:relative;border:1px solid var(--line);border-radius:14px;background:var(--panel);
+  display:grid;grid-template-columns:260px minmax(0,1fr) 300px;grid-template-areas:"dial scene telem";overflow:hidden}
+.bay{padding:1.4rem 1.2rem 1.2rem}
+.bay h3{font:600 .9rem/1.2 var(--sans);color:var(--muted);letter-spacing:0;margin-bottom:.5rem}
+.dial{grid-area:dial;border-right:1px solid var(--line);display:flex;flex-direction:column}
 .dial > svg{width:100%;height:auto;display:block}
+.tk{stroke:var(--line-2);stroke-width:1.5}
+.tk45{stroke:var(--warm);stroke-width:3;stroke-linecap:round}
+.t45{fill:var(--warm);font:600 12px var(--sans)}
+#arcHot{stroke:var(--warm)}
+.base{fill:var(--line-2)}.lidr{fill:var(--text)}.glow{fill:var(--accent)}.hinge{fill:var(--text)}
 .dialrow{display:flex;align-items:center;justify-content:space-between;gap:.6rem}
-.angle{font:700 4rem/1 var(--digits);font-variant-numeric:tabular-nums;letter-spacing:-.02em;color:var(--ink);display:flex;flex-direction:column}
-.angle small{font:600 .95rem/1.2 var(--body);color:var(--muted);letter-spacing:0}
-.angle.hot{color:var(--tape)}
-.hold{display:flex;flex-direction:column;align-items:center;gap:.15rem;font-size:.8rem;color:var(--muted);text-align:center;width:88px}
-.ring{width:70px;height:70px}
-.ring circle{fill:none;stroke-width:8}
-.ring .bg{stroke:#2b2266}
-.ring .arc{stroke:var(--amber);stroke-linecap:round;transform:rotate(-90deg);transform-origin:32px 32px}
-.ring text{fill:var(--ink);font:700 13px var(--digits);text-anchor:middle}
-.hold.on{color:var(--amber);font-weight:700}
-.slider label{display:block;font-weight:600;margin:.8rem 0 .3rem}
+.angle{font:500 3rem/1 var(--mono);min-width:4ch;font-variant-numeric:tabular-nums;letter-spacing:-.04em;color:var(--text);display:flex;flex-direction:column}
+.angle small{font:500 .9rem/1.3 var(--sans);color:var(--muted);letter-spacing:0}
+.angle.hot{color:var(--warm)}
+.hold{display:flex;flex-direction:column;align-items:center;gap:.15rem;font-size:.8rem;color:var(--muted);text-align:center;width:88px;flex:none;white-space:nowrap}
+.ring{width:64px;height:64px}
+.ring circle{fill:none;stroke-width:4}
+.ring .bg{stroke:var(--line)}
+.ring .arc{stroke:var(--warm);transform:rotate(-90deg);transform-origin:32px 32px}
+.ring text{fill:var(--text);font:500 12px var(--mono);text-anchor:middle}
+.hold.on{color:var(--warm)}
+.slider label{display:block;font-weight:500;margin:.8rem 0 .3rem}
 input[type=range]{-webkit-appearance:none;appearance:none;width:100%;height:36px;background:transparent;cursor:grab;margin:0}
-input[type=range]::-webkit-slider-runnable-track{height:12px;border-radius:12px;background:linear-gradient(90deg,var(--pink) 0 34.6%,#3d3496 34.6% 100%)}
-input[type=range]::-moz-range-track{height:12px;border-radius:12px;background:linear-gradient(90deg,var(--pink) 0 34.6%,#3d3496 34.6% 100%)}
-input[type=range]::-webkit-slider-thumb{-webkit-appearance:none;width:30px;height:30px;margin-top:-9px;border-radius:50%;background:var(--paper);border:5px solid var(--tape);box-shadow:0 2px 0 #0006}
-input[type=range]::-moz-range-thumb{width:20px;height:20px;border-radius:50%;background:var(--paper);border:5px solid var(--tape)}
+input[type=range]::-webkit-slider-runnable-track{height:4px;border-radius:4px;background:linear-gradient(90deg,var(--warm) 0 34.6%,var(--line-2) 34.6% 100%)}
+input[type=range]::-moz-range-track{height:4px;border-radius:4px;background:linear-gradient(90deg,var(--warm) 0 34.6%,var(--line-2) 34.6% 100%)}
+input[type=range]::-webkit-slider-thumb{-webkit-appearance:none;width:22px;height:22px;margin-top:-9px;border-radius:50%;background:var(--panel);border:2px solid var(--text)}
+input[type=range]::-moz-range-thumb{width:18px;height:18px;border-radius:50%;background:var(--panel);border:2px solid var(--text)}
 .scale{position:relative;display:flex;justify-content:space-between;font-size:.8rem;color:var(--muted);margin-top:.1rem}
-.scale span:nth-child(2){position:absolute;left:34.6%;transform:translateX(-50%);color:var(--pink);font-weight:700}
+.scale span:nth-child(2){position:absolute;left:34.6%;transform:translateX(-50%);color:var(--warm);font-weight:600}
 .dial .demo{margin-top:auto;padding-top:1rem}
 .scene{grid-area:scene;position:relative;display:flex;flex-direction:column;min-width:0}
 .sky{position:relative;flex:1;min-height:410px}
 .sky canvas{position:absolute;inset:0;width:100%;height:100%;display:block}
-.dest{position:absolute;left:.9rem;top:1.3rem;z-index:1;display:flex;gap:.3rem;flex-wrap:wrap;align-items:center;border:0;margin:0;padding:0}
-.dest legend{float:left;font-size:.85rem;color:var(--muted);margin-right:.4rem;padding:.35rem 0}
-.dest label{font-size:.85rem;font-weight:600;padding:.3rem .7rem;border-radius:999px;border:2px solid #4a40a8;cursor:pointer;background:#1a1448cc}
+.dest{position:absolute;left:.9rem;top:1rem;z-index:1;display:flex;gap:.3rem;flex-wrap:wrap;align-items:center;border:0;margin:0;padding:0}
+.dest legend{float:left;font-size:.85rem;color:var(--muted);margin-right:.4rem;padding:.3rem 0}
+.dest label{font-size:.85rem;padding:.25rem .65rem;border-radius:6px;border:1px solid var(--line);cursor:pointer;background:var(--panel);color:var(--text)}
 .dest input{position:absolute;opacity:0;pointer-events:none}
-.dest input:checked+label{background:var(--tape);border-color:var(--tape);color:var(--dark-ink)}
-.dest input:focus-visible+label{outline:3px solid var(--mint);outline-offset:2px}
+.dest input:checked+label{background:var(--text);border-color:var(--text);color:var(--bg)}
+.dest input:focus-visible+label{outline:2px solid var(--accent);outline-offset:2px}
 
 /* arrival terminal on the other machine */
-.arrive{position:relative;margin:0 1rem 1rem;border:2px solid #2f8f7a;border-radius:12px;background:#0b0a22;overflow:hidden;box-shadow:0 0 24px -6px #6bf0c055}
-.tbar{display:flex;justify-content:space-between;gap:1rem;padding:.35rem .8rem;background:#16143a;font:600 .78rem/1.3 var(--body);color:var(--muted)}
-.tbar b{color:var(--ink)}
-.tbar .ex{color:var(--amber)}
-.term{list-style:none;margin:0;padding:.55rem .8rem;height:10.6rem;overflow:hidden;font:500 .8rem/1.5 var(--mono);color:#e5e0ff}
+.arrive{position:relative;margin:0 1rem 1rem;border:1px solid var(--line);border-radius:10px;background:var(--raise);overflow:hidden}
+.tbar{display:flex;justify-content:space-between;gap:1rem;padding:.35rem .8rem;border-bottom:1px solid var(--line);font:500 .78rem/1.3 var(--sans);color:var(--muted)}
+.tbar b{color:var(--text);font-weight:600}
+.term{list-style:none;margin:0;padding:.55rem .8rem;height:10.6rem;overflow:hidden;font:400 .8rem/1.5 var(--mono);color:var(--text)}
 .term li{white-space:pre-wrap;overflow-wrap:anywhere}
-.term .m{color:var(--pink)}.term .a{color:var(--amber)}.term .c{color:var(--mint)}.term .dim{color:#9d95cf}
+.term .m{color:var(--accent)}.term .a{color:var(--warm)}.term .c{color:var(--ok)}.term .dim{color:var(--muted)}
 .term li.new{animation:type .35s steps(12) both}
 @keyframes type{from{clip-path:inset(0 100% 0 0)}to{clip-path:inset(0 0 0 0)}}
+.delivered{position:absolute;right:.8rem;bottom:.7rem;margin:0;border:1px solid var(--ok);color:var(--ok);background:var(--raise);border-radius:6px;padding:.25rem .6rem;font:500 .8rem/1.3 var(--sans);opacity:0;visibility:hidden;transition:opacity .3s,visibility .3s;z-index:3}
+.delivered.on{opacity:1;visibility:visible}
 
-.telem{grid-area:telem;position:relative;border-left:2px solid var(--edge);display:flex;flex-direction:column;gap:.8rem}
-.readout{margin:0;display:grid;grid-template-columns:auto 1fr;gap:.35rem .8rem;font-size:.95rem}
+.telem{grid-area:telem;position:relative;border-left:1px solid var(--line);display:flex;flex-direction:column;gap:.8rem}
+.readout{margin:0;display:grid;grid-template-columns:auto 1fr;gap:.35rem .8rem;font-size:.92rem}
 .readout dt{color:var(--muted)}
-.readout dd{margin:0;font-weight:600;text-align:right}
-.status{font:700 1.3rem/1.15 var(--display);color:var(--mint);min-height:3rem;margin:0}
-.bar{height:16px;border-radius:10px;background:var(--deep);border:2px solid #3d3496;overflow:hidden}
-.bar i{display:block;height:100%;width:0;background:repeating-linear-gradient(-45deg,var(--tape) 0 10px,#ffc36b 10px 20px);background-size:28px 28px}
-.moving .bar i{animation:tape .6s linear infinite}
-@keyframes tape{to{background-position:28px 0}}
-.barcap{display:flex;justify-content:space-between;font-size:.85rem;color:var(--muted);margin-top:.3rem;font-variant-numeric:tabular-nums}
-.log{list-style:none;margin:0;padding:.7rem .8rem;background:var(--deep);border-radius:12px;font-size:.82rem;line-height:1.4;height:12rem;overflow-y:auto;display:flex;flex-direction:column;gap:.35rem;border:2px solid #2b2266;scrollbar-width:thin;scrollbar-color:#3d3496 transparent}
-.log li{color:#d9d2ff}
-.log li b{color:var(--tape);font-weight:700;font-variant-numeric:tabular-nums;margin-right:.35rem}
-.log li:last-child{color:#fff}
-.edited{display:flex;gap:.55rem;align-items:flex-start;font-size:.88rem;color:var(--ink);cursor:pointer}
-.edited input{accent-color:var(--tape);width:1.15rem;height:1.15rem;margin-top:.15rem;flex:none}
+.readout dd{margin:0;font-weight:500;text-align:right}
+.status{font:600 1.2rem/1.2 var(--sans);letter-spacing:-.01em;color:var(--text);min-height:3rem;margin:0}
+.bar{height:6px;border-radius:6px;background:var(--line);overflow:hidden}
+.bar i{display:block;height:100%;width:0;background:var(--accent)}
+.barcap{display:flex;justify-content:space-between;font:400 .82rem/1.3 var(--mono);color:var(--muted);margin-top:.45rem;font-variant-numeric:tabular-nums}
+.log{list-style:none;margin:0;padding:.7rem .8rem;background:var(--raise);border:1px solid var(--line);border-radius:10px;font-size:.82rem;line-height:1.4;height:12rem;overflow-y:auto;display:flex;flex-direction:column;gap:.35rem;scrollbar-width:thin;scrollbar-color:var(--line-2) transparent}
+.log li{color:var(--muted)}
+.log li b{color:var(--accent);font:500 .78rem var(--mono);font-variant-numeric:tabular-nums;margin-right:.45rem}
+.log li:last-child{color:var(--text)}
+.edited{display:flex;gap:.55rem;align-items:flex-start;font-size:.88rem;color:var(--text);cursor:pointer}
+.edited input{accent-color:var(--accent);width:1.1rem;height:1.1rem;margin-top:.15rem;flex:none}
 .mini-branch{width:100%;height:auto;display:block}
 .mini-branch[hidden]{display:none}
-.mini-branch text{fill:var(--muted);font:600 11px var(--body)}
-.mini-branch:not([hidden]){animation:pop .35s ease-out}
-@keyframes pop{from{opacity:0;transform:translateY(-6px)}}
-.delivered{position:absolute;right:1rem;bottom:.7rem;margin:0;transform:rotate(-9deg);border:3px solid var(--pink);color:var(--pink);background:#1a1448e6;border-radius:8px;padding:.3rem .7rem;font:700 1rem/1.05 var(--display);text-align:center;opacity:0;visibility:hidden;pointer-events:none;z-index:3}
-.delivered small{display:block;font:600 .72rem/1.2 var(--body)}
-.delivered.on{opacity:1;visibility:visible;animation:slam .45s cubic-bezier(.3,1.6,.5,1) both}
-@keyframes slam{from{opacity:0;transform:rotate(-20deg) scale(2.6)}to{opacity:1;transform:rotate(-9deg) scale(1)}}
+.mini-branch text{fill:var(--muted);font:500 11px var(--sans)}
+.b-main{stroke:var(--text)}.b-away{stroke:var(--accent)}.d-main{fill:var(--text)}.d-away{fill:var(--accent)}.d-open{fill:var(--panel);stroke:var(--text)}
 
 /* full-screen warp tunnel */
 .warp{position:fixed;inset:0;pointer-events:none;z-index:40;display:none}
 .warp.on{display:block}
 .warp canvas{position:absolute;inset:0;width:100%;height:100%}
-.warpvan{position:absolute;left:0;top:0;width:360px;height:auto;transform-origin:50% 50%;opacity:0;filter:drop-shadow(0 0 12px #ff4fb3aa)}
-.flash{position:absolute;inset:0;background:#fff;opacity:0}
+.warpship{position:absolute;left:0;top:0;width:300px;height:150px;transform-origin:50% 50%;opacity:0}
+.flash{position:absolute;inset:0;background:light-dark(#fff,#eaf3ff);opacity:0}
 
 /* sections */
-.tape{height:14px;background:repeating-linear-gradient(-45deg,var(--tape) 0 14px,var(--space) 14px 28px);margin:4.5rem 0 0}
-section.band{padding:4rem 0 1rem}
-.band h2{font-size:clamp(2rem,3.6vw,3.1rem);margin-bottom:1rem;max-width:22ch;color:var(--paper);text-shadow:2px 2px 0 var(--pink),4px 4px 0 var(--violet)}
-.intro{color:var(--muted);font-size:1.15rem}
-.steps{list-style:none;padding:0;margin:2.2rem 0 0;display:grid;grid-template-columns:repeat(5,minmax(0,1fr));gap:1.2rem;counter-reset:s;position:relative}
-.steps::before{content:"";position:absolute;left:2rem;right:2rem;top:2rem;border-top:3px dashed #5a4fc4}
+.rule{height:1px;background:var(--line);margin:5rem 0 0;border:0}
+section.band{padding:4.5rem 0 1rem}
+.band h2{font-size:clamp(1.9rem,3.4vw,2.9rem);letter-spacing:-.03em;margin-bottom:1rem;max-width:22ch}
+.intro{color:var(--muted);font-size:1.1rem}
+.steps{list-style:none;padding:0;margin:2.4rem 0 0;display:grid;grid-template-columns:repeat(5,minmax(0,1fr));gap:1.6rem;counter-reset:s;position:relative}
+.steps::before{content:"";position:absolute;left:24px;right:2rem;top:24px;border-top:1px solid var(--line)}
 .steps li{position:relative;counter-increment:s}
-.steps .ico{width:64px;height:64px;border-radius:50%;background:var(--space-2);border:3px solid var(--edge);display:grid;place-items:center;margin-bottom:1rem;position:relative}
-.steps .ico::after{content:counter(s);position:absolute;right:-8px;top:-8px;width:26px;height:26px;border-radius:50%;background:var(--tape);color:var(--dark-ink);font:700 .9rem/26px var(--display);text-align:center}
-.steps .ico svg{width:36px;height:36px}
-.steps h3{font-size:1.25rem;margin-bottom:.5rem}
-.steps p{color:var(--muted);font-size:1rem}
+.steps .ico{width:48px;height:48px;border-radius:10px;background:var(--panel);border:1px solid var(--line);display:grid;place-items:center;margin-bottom:1rem;position:relative;color:var(--accent)}
+.steps .ico::after{content:counter(s);position:absolute;right:-9px;top:-9px;width:20px;height:20px;border-radius:50%;background:var(--text);color:var(--bg);font:600 .72rem/20px var(--mono);text-align:center}
+.steps .ico svg{width:26px;height:26px;fill:none;stroke:currentColor;stroke-width:2;stroke-linecap:round;stroke-linejoin:round}
+.steps h3{font-size:1.1rem;margin-bottom:.45rem}
+.steps p{color:var(--muted);font-size:.98rem}
 
-/* delivery note */
-.note{margin-top:2rem;position:relative;background:var(--paper);color:var(--dark-ink);border-radius:6px;padding:1.8rem clamp(1rem,3vw,2.4rem) 2.6rem;max-width:1000px;transform:rotate(-.6deg);box-shadow:10px 12px 0 #0e0a2a}
-.note::before{content:"";position:absolute;left:50%;top:-14px;width:120px;height:30px;margin-left:-60px;background:#ffd98ccc;transform:rotate(2deg)}
-.note::after{content:"";position:absolute;inset:0;border-radius:6px;pointer-events:none;background:repeating-linear-gradient(180deg,transparent 0 2.1rem,rgba(91,63,214,.1) 2.1rem calc(2.1rem + 1px))}
-.note-top{display:flex;flex-wrap:wrap;justify-content:space-between;gap:.5rem 1.5rem;border-bottom:3px double #b98d4f;padding-bottom:.8rem;margin-bottom:.4rem}
-.note-title{font:700 1.6rem/1.1 var(--display);margin:0}
-.note-meta{font-size:.95rem;margin:0}
-.note table{width:100%;border-collapse:collapse;font-size:1.02rem;position:relative;z-index:1}
-.note caption{text-align:left;font-size:.95rem;padding:.4rem 0 .6rem;color:#5a4322}
-.note th,.note td{text-align:left;padding:.75rem .6rem .75rem 0;border-bottom:1px dashed #c9a46c;vertical-align:top}
-.note thead th{font-size:.9rem;color:#5a4322;font-weight:700;border-bottom:2px solid var(--dark-ink)}
-.note tbody th{font-weight:600;width:44%}
-.note code{font-size:.95em;background:#f3dfae;padding:.05rem .3rem;border-radius:4px}
-.tick{display:inline-block;width:1.05em;height:1.05em;border:2px solid var(--dark-ink);border-radius:3px;margin-right:.55rem;vertical-align:-.15em;position:relative}
-.tick::after{content:"";position:absolute;left:.22em;top:-.25em;width:.35em;height:.75em;border:solid var(--red);border-width:0 .2em .2em 0;transform:rotate(40deg)}
-.how{display:inline-block;font-weight:700;padding:.1rem .55rem;border-radius:999px;margin-right:.4rem;font-size:.85rem;white-space:nowrap}
-.how.exact{background:#18734f;color:#fff}.how.self{background:var(--violet);color:#fff}.how.copy{background:#c2410c;color:#fff}.how.apart{background:var(--red);color:#fff}
-.fragile{position:absolute;right:clamp(.5rem,3vw,2rem);bottom:-1.4rem;margin:0;transform:rotate(-8deg);border:4px solid var(--red);color:var(--red);border-radius:10px;padding:.35rem .9rem;font:700 1.1rem/1.15 var(--display);background:rgba(255,243,209,.94);text-align:center;z-index:2}
-.sign{display:flex;flex-wrap:wrap;gap:.3rem 2rem;margin-top:1.2rem;font-size:.95rem;position:relative;z-index:1}
+/* manifest */
+.manifest{margin-top:2.2rem;border:1px solid var(--line);border-radius:14px;background:var(--panel);padding:1.6rem clamp(1rem,3vw,2rem) 1.4rem;max-width:1000px}
+.man-top{display:flex;flex-wrap:wrap;justify-content:space-between;align-items:baseline;gap:.5rem 1.5rem;padding-bottom:.9rem;border-bottom:1px solid var(--line)}
+.man-title{font:600 1.3rem/1.2 var(--sans);letter-spacing:-.01em;margin:0}
+.man-meta{font-size:.92rem;color:var(--muted);margin:0}
+.manifest table{width:100%;border-collapse:collapse;font-size:1rem}
+.manifest caption{text-align:left;font-size:.92rem;padding:.8rem 0 .4rem;color:var(--muted)}
+.manifest th,.manifest td{text-align:left;padding:.8rem .8rem .8rem 0;border-bottom:1px solid var(--line);vertical-align:top}
+.manifest thead th{font-size:.85rem;color:var(--muted);font-weight:500}
+.manifest tbody th{font-weight:500;width:44%}
+.manifest tbody tr:last-child>*{border-bottom:0}
+.how{display:inline-block;font:500 .78rem/1.5 var(--sans);padding:0 .5rem;border-radius:5px;margin-right:.5rem;white-space:nowrap;border:1px solid currentColor}
+.how.exact{color:var(--accent)}.how.self{color:var(--text)}.how.copy{color:var(--warm)}.how.apart{color:var(--ok)}
+.sign{display:flex;flex-wrap:wrap;gap:.3rem 2rem;margin-top:1rem;padding-top:.9rem;border-top:1px solid var(--line);font-size:.9rem;color:var(--muted)}
 
-/* kraft boxes */
-.care{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:2rem;margin-top:2rem}
-.label{position:relative;background:var(--kraft);color:var(--dark-ink);padding:2rem 1.8rem 1.6rem;border-radius:4px;box-shadow:inset 0 0 0 10px #d9a55e}
-.label::after{content:"";position:absolute;top:0;bottom:0;left:62%;width:42px;background:#c98a3a55}
-.label > *{position:relative;z-index:1}
-.label h3{font-size:1.7rem;margin-bottom:.6rem;max-width:14ch}
-.label p{max-width:44ch}
-.stamp{position:absolute;right:1.2rem;top:1rem;transform:rotate(9deg);border:3px solid var(--red);color:var(--red);font:700 .95rem/1 var(--display);padding:.45rem .6rem;border-radius:6px;z-index:2}
-.label svg.glyph{width:54px;height:54px;margin-bottom:.6rem}
-.label .branches{width:100%;max-width:420px;height:auto;display:block;margin-top:.4rem}
-.branches text{font:600 13px var(--body);fill:var(--dark-ink)}
+.care{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:1.5rem;margin-top:2rem}
+.label{border:1px solid var(--line);border-radius:14px;background:var(--panel);padding:1.8rem 1.6rem 1.5rem}
+.label h3{font-size:1.4rem;margin-bottom:.6rem;max-width:20ch}
+.label p{max-width:46ch;color:var(--muted)}
+.label svg.glyph{width:36px;height:36px;margin-bottom:1rem;color:var(--accent);fill:none;stroke:currentColor;stroke-width:2.2;stroke-linecap:round;stroke-linejoin:round}
+.label .branches{width:100%;max-width:420px;height:auto;display:block;margin-top:.6rem}
+.branches text{font:500 13px var(--sans);fill:var(--muted)}
 
 .depot{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr);gap:3rem;align-items:center}
-.menu{justify-self:center;width:min(380px,100%);background:#f6f2ff;color:#1d1640;border-radius:16px;padding:.6rem;box-shadow:12px 14px 0 #0e0a2a;font-size:.98rem;position:relative;margin:3.4rem 0 0}
-.menu .bar-top{display:flex;justify-content:flex-end;gap:.6rem;align-items:center;margin:-3.4rem -.6rem 1.4rem;padding:.5rem .8rem;background:#2b2266;border-radius:10px;color:#fff;font-size:.85rem}
-.menu .bar-top .me{background:var(--tape);color:var(--dark-ink);border-radius:6px;padding:.15rem .45rem;display:flex;align-items:center;gap:.3rem;font-weight:700}
-.menu h3{font:700 .85rem/1.2 var(--body);color:#4f4485;padding:.6rem .8rem .3rem}
+.menu{justify-self:center;width:min(360px,100%);background:var(--panel);color:var(--text);border:1px solid var(--line);border-radius:12px;padding:.45rem;font-size:.95rem;position:relative;margin:3.2rem 0 0;box-shadow:0 24px 60px -30px rgba(0,0,0,.45)}
+.menu .bar-top{display:flex;justify-content:flex-end;gap:.9rem;align-items:center;margin:-3.2rem -.45rem 1.2rem;padding:.4rem .8rem;background:var(--raise);border:1px solid var(--line);border-radius:8px;color:var(--muted);font:500 .82rem/1.2 var(--sans)}
+.menu .bar-top .me{color:var(--text);display:flex;align-items:center;gap:.25rem;--mid:currentColor}
+.menu .bar-top svg{width:16px;height:16px}
+.menu h3{font:600 .8rem/1.2 var(--sans);color:var(--muted);padding:.55rem .75rem .3rem;letter-spacing:0}
 .menu ul{list-style:none;margin:0;padding:0}
-.menu li{padding:.5rem .8rem;border-radius:8px;display:flex;justify-content:space-between;gap:1rem}
-.menu li.hi{background:var(--violet);color:#fff}
-.menu li small{color:inherit;opacity:.8}
-.menu hr{border:0;border-top:1px solid #d7cff7;margin:.4rem .6rem}
-.figcap{font-size:.9rem;color:var(--muted);text-align:center;margin-top:.8rem}
+.menu li{padding:.4rem .75rem;border-radius:6px;display:flex;justify-content:space-between;gap:1rem}
+.menu li.hi{background:var(--accent);color:var(--accent-ink)}
+.menu li small{color:inherit;opacity:.75}
+.menu hr{border:0;border-top:1px solid var(--line);margin:.35rem .6rem}
 
-.install{display:grid;gap:1rem;margin-top:1.6rem;max-width:860px}
+.install{display:grid;gap:1.1rem;margin-top:1.6rem;max-width:860px}
 .install > *{min-width:0}
-.cmd{display:flex;align-items:center;gap:.8rem;background:#0f0b2b;border:2px solid var(--edge);border-radius:14px;padding:.4rem .4rem .4rem 1.1rem;min-width:0}
-.cmd code{flex:1;min-width:0;font:600 1.02rem/1.4 var(--mono);color:var(--paper);white-space:pre-wrap;overflow-wrap:break-word;padding:.6rem 0}
-.cmd code::before{content:"$ ";color:var(--mint)}
-.cmd .btn{padding:.65rem 1rem;flex:none}
-.cmdcap{font-size:.95rem;color:var(--muted);margin:.2rem 0 0;min-height:1.4em}
-.cmdlabel{font:700 1rem/1.2 var(--display);color:var(--amber);margin:0 0 .4rem}
+.cmd{display:flex;align-items:center;gap:.8rem;background:var(--raise);border:1px solid var(--line);border-radius:10px;padding:.35rem .35rem .35rem 1rem;min-width:0}
+.cmd code{flex:1;min-width:0;font:400 .98rem/1.4 var(--mono);color:var(--text);white-space:pre-wrap;overflow-wrap:break-word;padding:.55rem 0}
+.cmd code::before{content:"$ ";color:var(--muted)}
+.cmd .btn{padding:.6rem .95rem;flex:none}
+.cmdcap{font-size:.92rem;color:var(--muted);margin:.2rem 0 0;min-height:1.4em}
+.cmdlabel{font:600 .95rem/1.2 var(--sans);color:var(--text);margin:0 0 .45rem}
 
 .faq{max-width:820px;margin-top:1.6rem}
-.faq details{border-bottom:2px dashed #3d3496}
-.faq details:first-child{border-top:2px dashed #3d3496}
-.faq summary{cursor:pointer;list-style:none;display:flex;justify-content:space-between;align-items:center;gap:1rem;padding:1.1rem .2rem;font:700 1.3rem/1.2 var(--display)}
+.faq details{border-bottom:1px solid var(--line)}
+.faq details:first-child{border-top:1px solid var(--line)}
+.faq summary{cursor:pointer;list-style:none;display:flex;justify-content:space-between;align-items:center;gap:1rem;padding:1.1rem .2rem;font:600 1.15rem/1.3 var(--sans);letter-spacing:-.01em}
 .faq summary::-webkit-details-marker{display:none}
-.faq summary::after{content:"";flex:none;width:28px;height:28px;border-radius:50%;background:var(--tape) url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 28 28'%3E%3Cpath d='M8 14h12M14 8v12' stroke='%23231a12' stroke-width='3' stroke-linecap='round'/%3E%3C/svg%3E") center/100% no-repeat}
-.faq details[open] summary::after{background-image:url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 28 28'%3E%3Cpath d='M8 14h12' stroke='%23231a12' stroke-width='3' stroke-linecap='round'/%3E%3C/svg%3E")}
-.faq summary:hover{color:var(--amber)}
+.faq summary::after{content:"";flex:none;width:9px;height:9px;margin-right:.4rem;border-right:2px solid var(--muted);border-bottom:2px solid var(--muted);transform:translateY(-3px) rotate(45deg)}
+.faq details[open] summary::after{transform:translateY(2px) rotate(-135deg)}
+.faq summary:hover{color:var(--accent)}
 .faq .ans{padding:0 .2rem 1rem;color:var(--muted)}
 
-footer{margin-top:5rem;border-top:2px solid var(--edge);padding:2rem 0 3rem;color:var(--muted);font-size:1rem}
+footer{margin-top:5rem;border-top:1px solid var(--line);padding:2rem 0 3rem;color:var(--muted);font-size:.95rem}
 footer .wrap{display:flex;flex-wrap:wrap;justify-content:space-between;gap:1rem 3rem}
 footer p{margin:0 0 .4rem}
 
 @media (max-width:1100px){
-  .console{grid-template-columns:270px minmax(0,1fr);grid-template-areas:"scene scene" "dial telem"}
-  .dial{border-top:2px solid var(--edge)}
-  .telem{border-left:0;border-top:2px solid var(--edge)}
+  .console{grid-template-columns:260px minmax(0,1fr);grid-template-areas:"scene scene" "dial telem"}
+  .dial{border-top:1px solid var(--line)}
+  .telem{border-left:0;border-top:1px solid var(--line)}
   .steps{grid-template-columns:repeat(3,minmax(0,1fr))}
   .steps::before{display:none}
+  .theme .tl{display:none}
 }
 @media (max-width:760px){
-  html{font-size:16.5px}
-  .top nav{gap:.9rem;font-size:.95rem}
+  html{font-size:16px}
+  .topin{gap:.9rem}
+  .top nav{gap:.9rem;font-size:.92rem}
   .top nav .opt{display:none}
-  .mark{font-size:1.3rem}
-  .mark svg{width:48px;height:22px}
-  .hero{grid-template-columns:1fr;grid-template-areas:"h" "van" "copy";padding-top:1rem;gap:1rem}
-  .hero h1{font-size:clamp(2.1rem,10vw,2.6rem)}
-  .convoy-wrap{justify-self:start;width:100%}
-  .console{grid-template-columns:1fr;grid-template-areas:"scene" "dial" "telem";border-radius:16px}
-  .dest{position:static;margin:1.6rem .8rem 0}
+  .mark{font-size:1.1rem}
+  .mark svg{width:20px;height:20px}
+  .hero{grid-template-columns:1fr;grid-template-areas:"h" "flight" "copy";padding:2rem 0 1.5rem;gap:1.2rem}
+  .hero h1{font-size:clamp(2.2rem,10vw,2.8rem)}
+  .flight{justify-self:start}
+  .console{grid-template-columns:1fr;grid-template-areas:"scene" "dial" "telem";border-radius:12px}
+  .dest{position:static;margin:1.2rem .8rem 0}
   .dest legend{float:none;width:100%;padding:0 0 .3rem}
   .sky{min-height:300px}
   .arrive{margin:0 .6rem .8rem}
@@ -257,15 +266,15 @@ footer p{margin:0 0 .4rem}
   .dial{border-right:0}
   .dial > svg{max-width:230px;margin:0 auto}
   .steps,.care,.depot{grid-template-columns:1fr}
-  .note{transform:none}
-  .note thead{display:none}
-  .note tr{display:block;border-bottom:1px dashed #c9a46c;padding:.6rem 0}
-  .note th,.note td{display:block;border:0;padding:.15rem 0;width:auto!important}
-  .fragile{bottom:-1.8rem}
-  .cmd{padding:.4rem .4rem .4rem .9rem}
-  .cmd code{font-size:.9rem}
-  .faq summary{font-size:1.15rem}
+  .manifest thead{display:none}
+  .manifest tr{display:block;border-bottom:1px solid var(--line);padding:.7rem 0}
+  .manifest tbody tr:last-child{border-bottom:0}
+  .manifest th,.manifest td{display:block;border:0;padding:.15rem 0;width:auto!important}
+  .cmd{padding:.35rem .35rem .35rem .8rem}
+  .cmd code{font-size:.88rem}
+  .faq summary{font-size:1.05rem}
 }
+@media (max-width:480px){.top nav .gh{display:none}}
 @media (prefers-reduced-motion:reduce){
   *,*::before,*::after{animation:none!important;transition:none!important;scroll-behavior:auto!important}
 }
@@ -276,42 +285,15 @@ footer p{margin:0 0 .4rem}
 
 <svg width="0" height="0" style="position:absolute" aria-hidden="true" focusable="false">
   <defs>
-    <g id="ship">
-      <path class="flame" d="M-112-16Q-185 0-112 16Z" fill="#f2862e"/>
-      <path class="flame" d="M-112-9Q-150 0-112 9Z" fill="#ffc35c"/>
-      <path d="M-122-22L-100-30V30L-122 22Z" fill="#2a1236"/>
-      <path d="M-96-30H-40L-82-72H-104Z" fill="#ff5fa2" stroke="#2a1236" stroke-width="4" stroke-linejoin="round"/>
-      <path d="M-96 34H-40L-82 70H-104Z" fill="#ff5fa2" stroke="#2a1236" stroke-width="4" stroke-linejoin="round"/>
-      <path d="M-100-34H50Q120-34 132 4Q120 40 50 40H-100Q-108 40-108 32V-26Q-108-34-100-34Z" fill="#fff3d1" stroke="#2a1236" stroke-width="4"/>
-      <rect x="-104" y="9" width="200" height="7" fill="#ffc35c"/>
-      <rect x="-104" y="17" width="196" height="7" fill="#ff9f1c"/>
-      <rect x="-104" y="25" width="186" height="7" fill="#ff5fa2"/>
-      <path d="M64-27Q112-25 123-2H66Z" fill="#6bf0c0" stroke="#2a1236" stroke-width="4" stroke-linejoin="round"/>
-      <path d="M74-20Q98-19 106-9" stroke="#fff3d1" stroke-width="4" fill="none" stroke-linecap="round"/>
-      <text x="-20" y="-5" text-anchor="middle" font-family="Futura,'Century Gothic','URW Gothic','Trebuchet MS',sans-serif" font-weight="700" font-size="19" fill="#3a1f5c">Space Movers</text>
-      <path d="M24-34L34-56" stroke="#2a1236" stroke-width="4" stroke-linecap="round"/><circle cx="35" cy="-59" r="6" fill="#ffc35c" stroke="#2a1236" stroke-width="3"/>
-      <circle cx="-110" cy="22" r="5" fill="#2a1236"/>
-    </g>
-    <g id="crate">
-      <rect x="-28" y="-24" width="56" height="48" rx="5" fill="#e6b77a" stroke="#2a1236" stroke-width="4"/>
-      <path d="M-28-8H28M-28 8H28" stroke="#b56d2a" stroke-width="3"/>
-      <rect x="-15" y="-13" width="30" height="24" rx="3" fill="#2a1236"/>
-      <path d="M-9-6l6 5-6 5M1 5h7" stroke="#ffc35c" stroke-width="3" fill="none" stroke-linecap="round" stroke-linejoin="round"/>
-    </g>
-    <g id="convoy">
-      <path d="M118 112Q140 124 162 112M218 110Q240 122 262 112M318 112Q360 128 402 120" stroke="#fff3d1" stroke-width="3" fill="none" stroke-dasharray="7 6"/>
-      <use href="#crate" transform="translate(90 112) rotate(-4)"/>
-      <use href="#crate" transform="translate(190 108) rotate(3)"/>
-      <use href="#crate" transform="translate(290 112) rotate(-2)"/>
-      <use href="#ship" transform="translate(520 100) rotate(-4)"/>
-    </g>
+    <symbol id="streaks" viewBox="0 0 16 16"><g transform="rotate(-28 8 8)" fill="currentColor"><path d="M4 4L12.5 2.5A1.5 1.5 0 0 1 12.5 5.5Z"/><path d="M1 8.5L13.8 6.7A1.8 1.8 0 0 1 13.8 10.3Z" style="fill:var(--mid,var(--accent))"/><path d="M5.5 13L11 11.6A1.4 1.4 0 0 1 11 14.4Z"/></g></symbol>
+    <symbol id="ship" viewBox="0 0 200 100"><path class="sx" d="M40 45H6M40 55H6"/><path class="sw" d="M146 50 54 12h-8l18 38-18 38h8Z"/><path class="sh" d="M198 50c-14-6-44-9.5-74-9.8L52 41c-4 0-6 2-6 5v8c0 3 2 5 6 5l72 .8c30-.3 60-3.8 74-9.8Z"/><rect class="sh" x="38" y="42" width="10" height="6" rx="1"/><rect class="sh" x="38" y="52" width="10" height="6" rx="1"/><path class="sl" d="M60 50h84"/><path class="sd" d="M156 50c6-2.6 18-3.4 28 0-10 3.4-22 2.6-28 0Z"/></symbol>
   </defs>
 </svg>
 
 <header class="top">
   <div class="wrap topin">
     <a class="mark" href="#top" aria-label="warpdrive, back to top">
-      <svg viewBox="-190 -78 330 154" aria-hidden="true"><use href="#ship"/></svg>
+      <svg aria-hidden="true"><use href="#streaks"/></svg>
       warpdrive
     </a>
     <nav aria-label="Main">
@@ -319,17 +301,23 @@ footer p{margin:0 0 .4rem}
       <a href="#moves" class="opt">What moves</a>
       <a href="#install">Install</a>
       <a href="#faq">FAQ</a>
-      <a href="https://github.com/beastawakens/warpdrive">GitHub</a>
+      <a href="https://github.com/beastawakens/warpdrive" class="gh">GitHub</a>
     </nav>
+    <fieldset class="theme">
+      <legend class="vh">Colour theme</legend>
+      <input type="radio" name="theme" id="t-light" value="light"><label for="t-light" title="Light theme"><svg viewBox="0 0 16 16" aria-hidden="true"><circle cx="8" cy="8" r="3"/><path d="M8 1.5v1.5M8 13v1.5M1.5 8H3M13 8h1.5M3.4 3.4l1 1M11.6 11.6l1 1M3.4 12.6l1-1M11.6 4.4l1-1"/></svg><span class="tl">Light</span></label>
+      <input type="radio" name="theme" id="t-dark" value="dark"><label for="t-dark" title="Dark theme"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M13 10.2A5.5 5.5 0 0 1 5.8 3a5.5 5.5 0 1 0 7.2 7.2Z"/></svg><span class="tl">Dark</span></label>
+      <input type="radio" name="theme" id="t-system" value="system"><label for="t-system" title="Match your system"><svg viewBox="0 0 16 16" aria-hidden="true"><rect x="1.8" y="2.8" width="12.4" height="8.4" rx="1.2"/><path d="M5.5 13.8h5M8 11.2v2.6"/></svg><span class="tl">System</span></label>
+    </fieldset>
   </div>
 </header>
 
 <main id="main">
 <div class="wrap">
 <div class="hero">
-  <h1 class="retro"><span>Close the lid.</span> <span>The movers take it from here.</span></h1>
-  <div class="convoy-wrap" aria-hidden="true">
-    <svg class="convoy" viewBox="50 18 615 162"><use href="#convoy"/></svg>
+  <h1><span>Close the lid.</span> <span>The movers take&nbsp;it from&nbsp;here.</span></h1>
+  <div class="flight" aria-hidden="true">
+    <svg viewBox="0 0 560 220"><g class="streams"><line x1="472" y1="20" x2="528" y2="20" stroke-width="1.5" opacity="0.41" style="animation-duration:2.06s;animation-delay:-2.92s" class="hot"/><line x1="392" y1="155" x2="471" y2="155" stroke-width="1.9" opacity="0.37" style="animation-duration:3.11s;animation-delay:-2.54s"/><line x1="370" y1="87" x2="463" y2="87" stroke-width="1.5" opacity="0.71" style="animation-duration:1.72s;animation-delay:-2.74s"/><line x1="89" y1="165" x2="165" y2="165" stroke-width="1.7" opacity="0.54" style="animation-duration:3.63s;animation-delay:-2.75s"/><line x1="466" y1="184" x2="530" y2="184" stroke-width="1.3" opacity="0.33" style="animation-duration:2.34s;animation-delay:-3.35s"/><line x1="236" y1="74" x2="293" y2="74" stroke-width="1.8" opacity="0.69" style="animation-duration:3.66s;animation-delay:-2.23s" class="hot"/><line x1="161" y1="31" x2="241" y2="31" stroke-width="1.1" opacity="0.70" style="animation-duration:2.72s;animation-delay:-1.69s"/><line x1="205" y1="30" x2="266" y2="30" stroke-width="1.5" opacity="0.33" style="animation-duration:3.06s;animation-delay:-3.70s"/><line x1="166" y1="93" x2="229" y2="93" stroke-width="1.5" opacity="0.56" style="animation-duration:2.53s;animation-delay:-1.33s"/><line x1="465" y1="62" x2="536" y2="62" stroke-width="1.7" opacity="0.51" style="animation-duration:3.50s;animation-delay:-2.54s"/><line x1="361" y1="111" x2="476" y2="111" stroke-width="1.2" opacity="0.54" style="animation-duration:2.47s;animation-delay:-2.83s" class="hot"/><line x1="189" y1="83" x2="254" y2="83" stroke-width="1.0" opacity="0.66" style="animation-duration:3.35s;animation-delay:-3.51s"/><line x1="225" y1="34" x2="269" y2="34" stroke-width="1.1" opacity="0.57" style="animation-duration:1.77s;animation-delay:-3.98s"/><line x1="249" y1="46" x2="332" y2="46" stroke-width="2.0" opacity="0.70" style="animation-duration:1.90s;animation-delay:-3.69s"/><line x1="466" y1="179" x2="565" y2="179" stroke-width="1.1" opacity="0.29" style="animation-duration:2.21s;animation-delay:-0.04s"/><line x1="326" y1="20" x2="377" y2="20" stroke-width="1.8" opacity="0.37" style="animation-duration:3.23s;animation-delay:-1.96s" class="hot"/></g><g class="cruise"><use href="#ship" x="150" y="45" width="260" height="130"/></g></svg>
   </div>
   <div class="hero-copy">
     <p class="lede">warpdrive moves your running coding agents, Claude Code and Codex, to another machine you own when you close your MacBook. Open the lid and they come back, conversation and all.</p>
@@ -346,19 +334,19 @@ footer p{margin:0 0 .4rem}
     <h3>Lid angle</h3>
     <svg viewBox="0 0 260 175" aria-hidden="true">
       <g id="ticks"></g>
-      <path id="arcHot" fill="none" stroke="#ff5fa2" stroke-width="6" stroke-linecap="round"/>
-      <rect x="100" y="150" width="128" height="9" rx="4" fill="#bdb4ec"/>
-      <rect x="196" y="152" width="22" height="3" rx="1.5" fill="#6bf0c0"/>
+      <path id="arcHot" fill="none" stroke-width="3" stroke-linecap="round"/>
+      <rect class="base" x="100" y="150" width="128" height="7" rx="3.5"/>
+      <rect class="glow" x="196" y="151.5" width="22" height="2" rx="1"/>
       <g id="lid">
-        <rect x="100" y="141" width="104" height="9" rx="4" fill="#f3eeff"/>
-        <rect x="108" y="138" width="88" height="3" rx="1.5" fill="#6bf0c0" id="screenglow"/>
+        <rect class="lidr" x="100" y="143" width="104" height="7" rx="3.5"/>
+        <rect class="glow" x="108" y="140.5" width="88" height="2" rx="1" id="screenglow"/>
       </g>
-      <circle cx="100" cy="150" r="7" fill="#ff9f1c"/>
+      <circle class="hinge" cx="100" cy="150" r="5"/>
     </svg>
     <div class="dialrow">
       <div class="angle" id="angle" aria-hidden="true"><span><span id="angleNum">110</span>°</span><small id="angleNote">open</small></div>
       <div class="hold" id="hold" aria-hidden="true">
-        <svg class="ring" viewBox="0 0 64 64"><circle class="bg" cx="32" cy="32" r="26"/><circle class="arc" id="ringArc" cx="32" cy="32" r="26" stroke-dasharray="163.4" stroke-dashoffset="163.4"/><text x="32" y="37" id="ringT">5 s</text></svg>
+        <svg class="ring" viewBox="0 0 64 64"><circle class="bg" cx="32" cy="32" r="26"/><circle class="arc" id="ringArc" cx="32" cy="32" r="26" stroke-dasharray="163.4" stroke-dashoffset="163.4"/><text x="32" y="36" id="ringT">5 s</text></svg>
         <span id="ringCap">Sleep allowed</span>
       </div>
     </div>
@@ -378,12 +366,12 @@ footer p{margin:0 0 .4rem}
       <input type="radio" name="dest" id="d3" value="VPS"><label for="d3">VPS</label>
     </fieldset>
     <div class="sky">
-      <canvas id="sky" role="img" aria-label="A removals crew of small robots carries session crates through a wormhole from your MacBook to your other machine. A GitHub asteroid beams the repository and dependencies straight to the other machine."></canvas>
+      <canvas id="sky" role="img" aria-label="Four crates, for Claude Code, Codex, the git working tree and .env, travel through a warp gate from your MacBook to your other machine. GitHub sends the repository and dependencies straight to the other machine."></canvas>
     </div>
     <div class="arrive">
-      <div class="tbar"><span><b id="host">spark-01</b> ~/src/lid-sensor</span><span class="ex">Example output</span></div>
+      <div class="tbar"><span><b id="host">spark-01</b> ~/src/lid-sensor</span><span>Example output</span></div>
       <ol class="term" id="term" aria-label="Example terminal on the other machine"></ol>
-      <p class="delivered" id="stamp" aria-hidden="true">Delivered<small>in about 5 seconds</small></p>
+      <p class="delivered" id="stamp" aria-hidden="true">Arrived in about 5 seconds</p>
     </div>
   </div>
 
@@ -400,11 +388,11 @@ footer p{margin:0 0 .4rem}
     <ol class="log" id="log" tabindex="0" aria-label="Ground control log"><li><b>T+0.0</b>Crew on standby. Kettle on.</li></ol>
     <label class="edited"><input type="checkbox" id="edited"> I changed files on the Mac while the work was away</label>
     <svg class="mini-branch" id="miniBranch" viewBox="0 0 260 92" role="img" aria-label="Your Mac edits stay on your branch. The remote work comes back on its own branch." hidden>
-      <path d="M8 66H252" stroke="#6bf0c0" stroke-width="4" stroke-linecap="round"/>
-      <path d="M56 66C96 66 96 26 136 26H206" fill="none" stroke="#ff5fa2" stroke-width="4" stroke-linecap="round" stroke-dasharray="2 9"/>
-      <circle cx="56" cy="66" r="6" fill="#120e33" stroke="#6bf0c0" stroke-width="3"/>
-      <circle cx="190" cy="66" r="7" fill="#6bf0c0"/>
-      <circle cx="206" cy="26" r="7" fill="#ff5fa2"/>
+      <path class="b-main" d="M8 66H252" stroke-width="2.5" stroke-linecap="round"/>
+      <path class="b-away" d="M56 66C96 66 96 26 136 26H206" fill="none" stroke-width="2.5" stroke-linecap="round" stroke-dasharray="2 7"/>
+      <circle class="d-open" cx="56" cy="66" r="5.5" stroke-width="2"/>
+      <circle class="d-main" cx="190" cy="66" r="6"/>
+      <circle class="d-away" cx="206" cy="26" r="6"/>
       <text x="8" y="86">Your branch: your Mac edits stay</text>
       <text x="60" y="12">Remote work: its own branch</text>
     </svg>
@@ -412,22 +400,22 @@ footer p{margin:0 0 .4rem}
 </section>
 </div>
 
-<div class="tape" aria-hidden="true"></div>
+<div class="wrap"><hr class="rule"></div>
 
 <div class="wrap">
 <section class="band" id="how" aria-labelledby="how-h">
   <h2 id="how-h">How it works</h2>
   <p class="intro">It all happens between you starting to close the lid and the lid shutting. You don't press anything.</p>
   <ol class="steps">
-    <li><div class="ico" aria-hidden="true"><svg viewBox="0 0 36 36"><path d="M5 28h26" stroke="#bdb4ec" stroke-width="4" stroke-linecap="round"/><path d="M7 28 24 11" stroke="#f3eeff" stroke-width="4" stroke-linecap="round"/><path d="M20 28a13 13 0 0 0-4-9" fill="none" stroke="#ff5fa2" stroke-width="2.5"/></svg></div>
+    <li><div class="ico" aria-hidden="true"><svg viewBox="0 0 26 26"><path d="M3 21h20M5 21 18 8"/><path d="M14 21a9 9 0 0 0-3-6.5" stroke-width="1.5"/></svg></div>
       <h3>You start closing the lid</h3><p>warpdrive watches the lid angle sensor. At 45 degrees it starts the handover, before the lid shuts.</p></li>
-    <li><div class="ico" aria-hidden="true"><svg viewBox="0 0 36 36"><path d="M24 7a12 12 0 1 0 6 16A10 10 0 0 1 24 7z" fill="#ffd98c"/><path d="M8 8l20 20" stroke="#ff9f1c" stroke-width="4" stroke-linecap="round"/></svg></div>
+    <li><div class="ico" aria-hidden="true"><svg viewBox="0 0 26 26"><path d="M20 15.5A8 8 0 0 1 10.5 6a8 8 0 1 0 9.5 9.5Z"/></svg></div>
       <h3>Sleep waits</h3><p>It holds off sleep until the move is done. A mid-task handover took about 5 seconds, measured on one Mac to a DGX Spark over Tailscale.</p></li>
-    <li><div class="ico" aria-hidden="true"><svg viewBox="0 0 36 36"><rect x="9" y="8" width="6" height="20" rx="2" fill="#6bf0c0"/><rect x="21" y="8" width="6" height="20" rx="2" fill="#6bf0c0"/></svg></div>
+    <li><div class="ico" aria-hidden="true"><svg viewBox="0 0 26 26"><path d="M9.5 6v14M16.5 6v14"/></svg></div>
       <h3>The agent pauses mid-turn</h3><p>warpdrive interrupts the agent's turn and packs it with your git working tree.</p></li>
-    <li><div class="ico" aria-hidden="true"><svg viewBox="0 0 36 36"><ellipse cx="18" cy="18" rx="13" ry="8" fill="none" stroke="#ff5fa2" stroke-width="3"/><ellipse cx="18" cy="18" rx="6" ry="3.5" fill="#ff5fa2"/></svg></div>
+    <li><div class="ico" aria-hidden="true"><svg viewBox="0 0 26 26"><ellipse cx="13" cy="13" rx="10" ry="6"/><ellipse cx="13" cy="13" rx="4.5" ry="2.5"/></svg></div>
       <h3>It carries on elsewhere</h3><p>Your other machine clones the repo, installs dependencies, and the agent carries on where it left off.</p></li>
-    <li><div class="ico" aria-hidden="true"><svg viewBox="0 0 36 36"><path d="M5 28h26" stroke="#bdb4ec" stroke-width="4" stroke-linecap="round"/><path d="M8 28 6 7" stroke="#f3eeff" stroke-width="4" stroke-linecap="round"/><path d="M15 18l5-5 5 5M20 13v10" fill="none" stroke="#6bf0c0" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"/></svg></div>
+    <li><div class="ico" aria-hidden="true"><svg viewBox="0 0 26 26"><path d="M3 21h20M6 21 4.5 5"/><path d="M11 13l4-4 4 4M15 9v9"/></svg></div>
       <h3>You open the lid</h3><p>The work comes back to your MacBook, conversation and all.</p></li>
   </ol>
 </section>
@@ -435,26 +423,26 @@ footer p{margin:0 0 .4rem}
 <section class="band" id="moves" aria-labelledby="moves-h">
   <h2 id="moves-h">What moves and what stays</h2>
   <p class="intro">The other machine fetches what it can for itself. warpdrive only carries what it cannot get, which keeps a move to seconds.</p>
-  <div class="note">
-    <div class="note-top">
-      <p class="note-title">Delivery note</p>
-      <p class="note-meta">From: your MacBook<br>To: a machine you own</p>
+  <div class="manifest">
+    <div class="man-top">
+      <p class="man-title">Cargo manifest</p>
+      <p class="man-meta">From your MacBook to a machine you own</p>
     </div>
     <table>
       <caption>What travels, and how</caption>
       <thead><tr><th scope="col">Item</th><th scope="col">How it travels</th></tr></thead>
       <tbody>
-        <tr><th scope="row"><span class="tick" aria-hidden="true"></span>Running agents: Claude Code and Codex</th><td><span class="how exact">Moved</span>Interrupted mid-turn. They carry on where they left off.</td></tr>
-        <tr><th scope="row"><span class="tick" aria-hidden="true"></span>Uncommitted, staged and untracked files, and your branch</th><td><span class="how exact">Moved exactly</span>The git working tree arrives as you left it.</td></tr>
-        <tr><th scope="row"><span class="tick" aria-hidden="true"></span>The repository</th><td><span class="how self">Fetched there</span>The other machine clones it from GitHub itself.</td></tr>
-        <tr><th scope="row"><span class="tick" aria-hidden="true"></span>Dependencies</th><td><span class="how self">Fetched there</span>The other machine installs them itself.</td></tr>
-        <tr><th scope="row"><span class="tick" aria-hidden="true"></span><code>.env</code> and other ignored files that cannot be rebuilt</th><td><span class="how copy">Copied</span>There is no other way to get them.</td></tr>
-        <tr><th scope="row"><span class="tick" aria-hidden="true"></span>Your Claude settings, hooks, skills, memory and plugins</th><td><span class="how copy">Copied</span>So the other machine behaves the same.</td></tr>
-        <tr><th scope="row"><span class="tick" aria-hidden="true"></span>Work and personal Claude accounts</th><td><span class="how apart">Kept apart</span>On both machines.</td></tr>
+        <tr><th scope="row">Running agents: Claude Code and Codex</th><td><span class="how exact">Moved</span>Interrupted mid-turn. They carry on where they left off.</td></tr>
+        <tr><th scope="row">Uncommitted, staged and untracked files, and your branch</th><td><span class="how exact">Moved exactly</span>The git working tree arrives as you left it.</td></tr>
+        <tr><th scope="row">The repository</th><td><span class="how self">Fetched there</span>The other machine clones it from GitHub itself.</td></tr>
+        <tr><th scope="row">Dependencies</th><td><span class="how self">Fetched there</span>The other machine installs them itself.</td></tr>
+        <tr><th scope="row"><code>.env</code> and other ignored files that cannot be rebuilt</th><td><span class="how copy">Copied</span>There is no other way to get them.</td></tr>
+        <tr><th scope="row">Your Claude settings, hooks, skills and memory</th><td><span class="how copy">Copied</span>When you run <code>sync-config</code>, so the other machine behaves the same.</td></tr>
+        <tr><th scope="row">Plugins</th><td><span class="how self">Fetched there</span>The other machine installs them from their marketplaces.</td></tr>
+        <tr><th scope="row">Your Claude accounts, as many as you use</th><td><span class="how apart">Kept apart</span>Each session moves to the same account on the other machine.</td></tr>
       </tbody>
     </table>
     <div class="sign"><span>Carrier: Space Movers</span><span>Terminals run by Herdr</span></div>
-    <p class="fragile" aria-hidden="true">Fragile<br>agents at work</p>
   </div>
 </section>
 
@@ -462,27 +450,25 @@ footer p{margin:0 0 .4rem}
   <h2 id="care-h">Handled with care</h2>
   <div class="care">
     <div class="label">
-      <span class="stamp" aria-hidden="true">This way up</span>
-      <svg class="glyph" viewBox="0 0 54 54" aria-hidden="true"><path d="M14 30 27 12l13 18M27 12v32" fill="none" stroke="#231a12" stroke-width="5" stroke-linecap="round" stroke-linejoin="round"/></svg>
+      <svg class="glyph" viewBox="0 0 36 36" aria-hidden="true"><path d="M10 20 18 9l8 11M18 9v19"/></svg>
       <h3>Your edits always win</h3>
       <p>If you changed the Mac copy while your work was away, the remote work comes back on its own git branch. Nothing you wrote is overwritten.</p>
       <svg class="branches" viewBox="0 0 420 150" role="img" aria-label="Your Mac edits stay on your branch. The remote work comes back on its own branch.">
-        <path d="M14 104H406" stroke="#231a12" stroke-width="5" stroke-linecap="round"/>
-        <path d="M96 104C150 104 150 40 204 40H330" fill="none" stroke="#b3123f" stroke-width="5" stroke-linecap="round" stroke-dasharray="2 11"/>
-        <circle cx="96" cy="104" r="9" fill="#e6b77a" stroke="#231a12" stroke-width="4"/>
-        <circle cx="300" cy="104" r="10" fill="#231a12"/>
-        <circle cx="330" cy="40" r="10" fill="#b3123f"/>
+        <path class="b-main" d="M14 104H406" stroke-width="3" stroke-linecap="round"/>
+        <path class="b-away" d="M96 104C150 104 150 40 204 40H330" fill="none" stroke-width="3" stroke-linecap="round" stroke-dasharray="2 9"/>
+        <circle class="d-open" cx="96" cy="104" r="7" stroke-width="2.5"/>
+        <circle class="d-main" cx="300" cy="104" r="8"/>
+        <circle class="d-away" cx="330" cy="40" r="8"/>
         <text x="14" y="136">Lid closed</text>
         <text x="236" y="136">Your Mac edits stay put</text>
         <text x="186" y="20">Remote work, on its own branch</text>
       </svg>
     </div>
     <div class="label">
-      <span class="stamp" aria-hidden="true">Keep apart</span>
-      <svg class="glyph" viewBox="0 0 54 54" aria-hidden="true"><rect x="5" y="14" width="18" height="26" rx="3" fill="none" stroke="#231a12" stroke-width="4"/><rect x="31" y="14" width="18" height="26" rx="3" fill="none" stroke="#231a12" stroke-width="4"/><path d="M27 8v38" stroke="#b3123f" stroke-width="3" stroke-dasharray="4 4"/></svg>
-      <h3>Work and personal stay separate</h3>
-      <p>warpdrive keeps two Claude accounts apart, work and personal, on both machines.</p>
-      <p>It also copies your Claude settings, hooks, skills, memory and plugins, so the other machine behaves the same as your Mac.</p>
+      <svg class="glyph" viewBox="0 0 36 36" aria-hidden="true"><rect x="3" y="9" width="8" height="18" rx="2"/><rect x="14" y="9" width="8" height="18" rx="2"/><rect x="25" y="9" width="8" height="18" rx="2"/></svg>
+      <h3>Every account stays separate</h3>
+      <p>warpdrive supports multiple Claude accounts. Each session moves to the same account on the other machine, so nothing crosses over.</p>
+      <p>Run <code>sync-config</code> and it copies your Claude settings, hooks, skills and memory, and the other machine installs the same plugins.</p>
     </div>
   </div>
 </section>
@@ -495,7 +481,7 @@ footer p{margin:0 0 .4rem}
       <p class="intro">warpdrive uses <a href="https://herdr.dev">Herdr</a> to run and show the terminals.</p>
     </div>
     <figure class="menu">
-      <div class="bar-top" aria-hidden="true"><span>11:42</span><span class="me"><svg viewBox="0 0 38 30" width="18" height="14"><rect x="12" y="4" width="24" height="22" rx="3" fill="#231a12"/><path d="M2 10h7M0 15h9M2 20h7" stroke="#231a12" stroke-width="3" stroke-linecap="round"/></svg>2 away</span></div>
+      <div class="bar-top" aria-hidden="true"><span>11:42</span><span class="me"><svg><use href="#streaks"/></svg>2</span></div>
       <h3>Away on DGX Spark</h3>
       <ul>
         <li>api-server, Claude Code <small>working</small></li>
@@ -519,7 +505,7 @@ footer p{margin:0 0 .4rem}
 </section>
 </div>
 
-<div class="tape" aria-hidden="true"></div>
+<div class="wrap"><hr class="rule"></div>
 
 <div class="wrap">
 <section class="band" id="install" aria-labelledby="install-h">
@@ -560,7 +546,7 @@ footer p{margin:0 0 .4rem}
     </details>
     <details>
       <summary>What can the other machine be?</summary>
-      <div class="ans"><p>Another machine you own, such as a DGX Spark, a Mac mini or a VPS. It clones your repository from GitHub and installs dependencies itself. warpdrive copies your Claude setup across so it behaves the same, and keeps your work and personal Claude accounts apart there too.</p></div>
+      <div class="ans"><p>Another machine you own, such as a DGX Spark, a Mac mini or a VPS. It clones your repository from GitHub and installs dependencies itself. Run <code>warpdrive sync-config</code> and it copies your Claude setup across, so it behaves the same. Each session runs under the same Claude account there.</p></div>
     </details>
     <details>
       <summary>Which agents does it move?</summary>
@@ -583,10 +569,9 @@ footer p{margin:0 0 .4rem}
 
 <div class="warp" id="warp" aria-hidden="true">
   <canvas id="tunnel"></canvas>
-  <svg class="warpvan" id="warpvan" viewBox="50 18 615 162"><use href="#convoy"/></svg>
+  <svg class="warpship" id="warpship" viewBox="0 0 200 100"><use href="#ship"/></svg>
   <div class="flash" id="flash"></div>
 </div>
-
 <script>
 (() => {
 const $ = id => document.getElementById(id);
@@ -599,18 +584,30 @@ const seg = (p, a, b) => clamp((p - a) / (b - a));
 const HOSTS = { 'DGX Spark': 'spark-01', 'Mac mini': 'mac-mini', 'VPS': 'vps-01' };
 if (!reduced) document.documentElement.classList.add('go');
 
+/* theme: Light, Dark or System; the inline script in <head> applies a saved choice before first paint */
+const root = document.documentElement, darkMq = matchMedia('(prefers-color-scheme: dark)');
+const isDark = () => root.dataset.theme ? root.dataset.theme === 'dark' : darkMq.matches;
+let P;
+function palette() {
+  P = isDark()
+    ? { star: '236,240,245', streak: '236,240,245', ta: 1, acc: '140,196,255', text: '#eceef1', muted: '#9aa3ae', line: '#5c636d', bg: '#000000', fill: '#0f1114' }
+    : { star: '20,24,32', streak: '75,83,94', ta: .5, acc: '26,95,208', text: '#0e1116', muted: '#4b535e', line: '#858d98', bg: '#ffffff', fill: '#eef0f3' };
+  document.querySelectorAll('meta[name=theme-color]').forEach(m => m.content = isDark() ? '#000000' : '#f6f7f9');
+}
+palette();
+
 /* lid dial */
 const HX = 100, HY = 150, R = 118;
 const pt = (deg, r) => [HX + r * Math.cos(deg * Math.PI / 180), HY - r * Math.sin(deg * Math.PI / 180)];
 let tk = '';
 for (let d = 0; d <= 130; d += 10) {
   const [x1, y1] = pt(d, R - (d % 30 ? 5 : 10)), [x2, y2] = pt(d, R + 2);
-  tk += '<line x1="' + x1 + '" y1="' + y1 + '" x2="' + x2 + '" y2="' + y2 + '" stroke="#6f63d8" stroke-width="2"/>';
+  tk += '<line x1="' + x1 + '" y1="' + y1 + '" x2="' + x2 + '" y2="' + y2 + '" class="tk"/>';
 }
 const [tx, ty] = pt(45, R + 6), [lx, ly] = pt(45, R + 20);
 $('ticks').innerHTML = tk +
-  '<line x1="' + pt(45, R - 16)[0] + '" y1="' + pt(45, R - 16)[1] + '" x2="' + tx + '" y2="' + ty + '" stroke="#ff9f1c" stroke-width="4" stroke-linecap="round"/>' +
-  '<text x="' + (lx + 4) + '" y="' + (ly + 2) + '" fill="#ff9f1c" font-size="13" font-weight="700" font-family="sans-serif">45°</text>';
+  '<line x1="' + pt(45, R - 16)[0] + '" y1="' + pt(45, R - 16)[1] + '" x2="' + tx + '" y2="' + ty + '" class="tk45"/>' +
+  '<text x="' + (lx + 4) + '" y="' + (ly + 2) + '" class="t45">45°</text>';
 const [ax, ay] = pt(T, R - 22);
 $('arcHot').setAttribute('d', 'M' + (HX + R - 22) + ' ' + HY + ' A' + (R - 22) + ' ' + (R - 22) + ' 0 0 0 ' + ax + ' ' + ay);
 
@@ -620,13 +617,12 @@ let warp = 0, autoJumps = 0, bigJump = false;
 const N = 4, LABELS = ['claude', 'codex', 'git', '.env'];
 const OUT = [
   [0, 'Lid at 45°. Starting the handover before it shuts.'],
-  [0.02, 'Holding off sleep. Nobody nap yet.'],
+  [0.02, 'Holding off sleep until the move is done.'],
   [0.1, "Interrupting the agent's turn. It will pick up where it left off."],
   [0.28, 'Packing the git tree: uncommitted, staged and untracked files, plus the branch.'],
   [0.45, '{d} is cloning from GitHub and installing dependencies itself.'],
   [0.62, 'Copying .env and the ignored files that cannot be rebuilt.'],
-  [0.78, 'Copying Claude settings, hooks, skills, memory and plugins.'],
-  [1, 'The agent carries on, now on {d}. Sleep released. Night night.']
+  [1, 'The agent carries on, now on {d}. Sleep released.']
 ];
 const BACK = [
   [1, 'Lid open. Bringing everything home.'],
@@ -638,7 +634,6 @@ const TERM = [
   [0.66, '<span class="m">warpdrive</span> session arrived from your MacBook'],
   [0.72, '<span class="m">warpdrive</span> cloned from GitHub: feature/lid-sensor'],
   [0.78, '<span class="m">warpdrive</span> dependencies installed, .env copied'],
-  [0.84, '<span class="m">warpdrive</span> Claude setup copied: settings, hooks, skills, memory, plugins'],
   [0.92, '<span class="a">●</span> Picking up where I left off: npm test'],
   [1, '<span class="c">✓</span> 42 tests passed']
 ];
@@ -749,124 +744,99 @@ function resize() {
   ctx.setTransform(DPR, 0, 0, DPR, 0, 0); draw(performance.now());
   sizeTunnel();
 }
-const stars = Array.from({ length: 170 }, () => ({ a: Math.random() * 6.283, d: Math.random() * 1.1 + .02, s: Math.random() * 1.4 + .3, h: Math.random() }));
-const FONT = 'Futura, "Century Gothic", "URW Gothic", "Avenir Next", system-ui, sans-serif';
+const stars = Array.from({ length: 170 }, () => ({ a: Math.random() * 6.283, d: Math.random() * 1.1 + .02, s: Math.random() * 1.3 + .4, h: Math.random() }));
+const SANS = 'system-ui, -apple-system, "Segoe UI", Roboto, sans-serif', MONO = 'ui-monospace, "SF Mono", Menlo, Consolas, monospace';
+const rgba = (c, a) => 'rgba(' + c + ',' + a + ')';
 
 function geo() {
   const s = Math.max(.6, Math.min(W / 720, H / 440));
-  const r = Math.min(H * .19, W * .16);
-  const cy = H * .7;
-  const L = Math.max(r + 30, W * .2), Rx = Math.min(W - r - 30, W * .8);
-  // keep the two planet rings apart on narrow screens
-  const rk = Math.max(1.15, Math.min(1.55, ((Rx - L) / 2 - 8) / r));
-  return { s, r, cy, L, Rx, rk, cx: W * .5, wy: H * .42 };
+  const r = Math.min(H * .15, W * .12);
+  const cy = H * .72;
+  const L = Math.max(r + 40, W * .18), Rx = Math.min(W - r - 40, W * .82);
+  return { s, r, cy, L, Rx, cx: W * .5, wy: H * .4 };
 }
-const SLOT = [-50, -17, 17, 50];
-function slot(g, i, right) {
-  const a = (right ? -SLOT[i] : SLOT[i]) * Math.PI / 180, x = right ? g.Rx : g.L;
-  return [x + g.r * Math.sin(a), g.cy - g.r * Math.cos(a)];
+function slot(g, i, right) { // crates sit stacked two by two on top of each machine
+  const sc = crateScale(g), x = right ? g.Rx : g.L;
+  return [x + (i % 2 ? 23 : -23) * sc, g.cy - g.r - (i < 2 ? 36 : 12) * sc];
 }
+const crateScale = g => Math.max(.8, g.s * (W > 640 ? 1.25 : 1.05));
 function crateP(i) { const st = i * .12; return Math.max(0, Math.min(1, (prog - st) / .64)); }
 function qb(p0, c, p1, t) { const u = 1 - t; return [u * u * p0[0] + 2 * u * t * c[0] + t * t * p1[0], u * u * p0[1] + 2 * u * t * c[1] + t * t * p1[1]]; }
 
-function label(txt, x, y, size, fill, align) {
-  ctx.font = '700 ' + Math.round(size) + 'px ' + FONT; ctx.textAlign = align || 'center';
-  ctx.lineWidth = 5; ctx.strokeStyle = '#17123d'; ctx.lineJoin = 'round'; ctx.strokeText(txt, x, y);
+function label(txt, x, y, size, fill, align, weight) {
+  ctx.font = (weight || 500) + ' ' + Math.round(size) + 'px ' + SANS; ctx.textAlign = align || 'center';
+  ctx.lineWidth = 4; ctx.strokeStyle = P.bg; ctx.lineJoin = 'round'; ctx.strokeText(txt, x, y);
   ctx.fillStyle = fill; ctx.fillText(txt, x, y);
 }
 
-function planet(x, y, r, c1, c2, ring, name, t, rk) {
-  const g = ctx.createRadialGradient(x - r * .35, y - r * .4, r * .1, x, y, r);
-  g.addColorStop(0, c1); g.addColorStop(1, c2);
-  ctx.save();
-  ctx.strokeStyle = ring; ctx.lineWidth = 3; ctx.beginPath(); ctx.ellipse(x, y, r * rk, r * .32, -.18, Math.PI * .98, Math.PI * 2.02); ctx.stroke();
-  ctx.fillStyle = g; ctx.beginPath(); ctx.arc(x, y, r, 0, 6.283); ctx.fill();
-  ctx.clip();
-  ctx.globalAlpha = .18; ctx.fillStyle = '#fff';
-  for (let k = 0; k < 3; k++) { ctx.beginPath(); ctx.ellipse(x + Math.sin(t * .0002 + k) * r * .3, y + (k - .6) * r * .5, r * 1.1, r * .07, 0, 0, 6.283); ctx.fill(); }
+function machine(x, y, r, name, asleep, laptop) { // a machine: a body inside a dotted orbit
+  ctx.save(); ctx.globalAlpha = asleep ? .45 : 1;
+  ctx.strokeStyle = P.line; ctx.lineWidth = 1.2; ctx.setLineDash([2, 5]);
+  ctx.beginPath(); ctx.arc(x, y, r, 0, 6.283); ctx.stroke(); ctx.setLineDash([]);
+  ctx.fillStyle = P.fill; ctx.lineWidth = 1.5;
+  ctx.beginPath(); ctx.arc(x, y, r * .55, 0, 6.283); ctx.fill(); ctx.stroke();
+  const u = r * .2; // line glyph: a laptop, or a two-unit box for the other machine
+  ctx.strokeStyle = P.muted; ctx.lineCap = 'round'; ctx.lineJoin = 'round'; ctx.beginPath();
+  if (laptop) { ctx.roundRect(x - u * 1.1, y - u * .9, u * 2.2, u * 1.4, u * .15); ctx.moveTo(x - u * 1.5, y + u * .8); ctx.lineTo(x + u * 1.5, y + u * .8); }
+  else { ctx.roundRect(x - u * 1.3, y - u * .95, u * 2.6, u * .85, u * .15); ctx.roundRect(x - u * 1.3, y + u * .1, u * 2.6, u * .85, u * .15); ctx.moveTo(x + u * .7, y - u * .52); ctx.lineTo(x + u * .9, y - u * .52); ctx.moveTo(x + u * .7, y + u * .52); ctx.lineTo(x + u * .9, y + u * .52); }
+  ctx.stroke();
   ctx.restore();
-  ctx.save(); ctx.strokeStyle = ring; ctx.lineWidth = 3; ctx.beginPath(); ctx.ellipse(x, y, r * rk, r * .32, -.18, 0, Math.PI * .98); ctx.stroke(); ctx.restore();
-  label(name, x, Math.min(H - 10, y + r + 22), 13 + r * .05, '#f3eeff');
+  label(asleep ? name + ', asleep' : name, x, Math.min(H - 10, y + r + 20), 13 + r * .03, asleep ? P.muted : P.text, 'center', 600);
 }
 
-function wormhole(x, y, s, t, w) {
-  const rr = 70 * s;
-  const g = ctx.createRadialGradient(x, y, 0, x, y, rr * 1.7);
-  g.addColorStop(0, '#fff3d1'); g.addColorStop(.12, '#ff5fa2'); g.addColorStop(.45, '#5b3fd6aa'); g.addColorStop(1, '#17123d00');
-  ctx.fillStyle = g; ctx.beginPath(); ctx.ellipse(x, y, rr * 1.7, rr * 1.7, 0, 0, 6.283); ctx.fill();
-  const spin = t * (.0006 + w * .004);
-  for (let k = 0; k < 7; k++) {
-    const f = 1 - k / 7, pulse = 1 + Math.sin(t * .003 - k) * .04 * (1 + w * 2);
-    ctx.strokeStyle = k % 2 ? 'rgba(107,240,192,' + (.25 + f * .5) + ')' : 'rgba(255,95,162,' + (.3 + f * .6) + ')';
-    ctx.lineWidth = 1.5 + f * 2.5;
-    ctx.beginPath(); ctx.ellipse(x, y, rr * f * pulse, rr * .55 * f * pulse, spin * (k % 2 ? -1 : 1) + k * .4, .2, 5.6); ctx.stroke();
+function gate(x, y, s, t, w) { // the warp gate: thin rings that spin up during a move
+  const rr = 64 * s;
+  const g = ctx.createRadialGradient(x, y, 0, x, y, rr * 1.4);
+  g.addColorStop(0, rgba(P.acc, .22 + w * .3)); g.addColorStop(1, rgba(P.acc, 0));
+  ctx.fillStyle = g; ctx.beginPath(); ctx.ellipse(x, y, rr * 1.4, rr * 1.4, 0, 0, 6.283); ctx.fill();
+  for (let k = 0; k < 5; k++) {
+    const f = 1 - k / 5;
+    ctx.strokeStyle = rgba(P.acc, .2 + f * .5); ctx.lineWidth = 1 + f * .6;
+    ctx.setLineDash([rr * f * .9, rr * f * .3]);
+    ctx.lineDashOffset = (reduced ? 0 : t * .015 * (1 + w * 8)) * (k % 2 ? 1 : -1);
+    ctx.beginPath(); ctx.ellipse(x, y, rr * f, rr * .42 * f, 0, 0, 6.283); ctx.stroke();
   }
+  ctx.setLineDash([]);
+  ctx.fillStyle = rgba(P.acc, 1); ctx.beginPath(); ctx.arc(x, y, 2.5 * s, 0, 6.283); ctx.fill();
 }
 
-const ROCK = [[-30, 4], [-26, -16], [-8, -25], [12, -21], [28, -10], [31, 8], [18, 22], [-4, 25], [-22, 18]];
-function asteroid(g, t) {
+function github(g, t) {
   const s = Math.max(.75, g.s);
-  const x = Math.min(W - 36 * s, g.Rx + g.r * .95), y = Math.max(48, H * .15);
-  const to = [g.Rx, g.cy - g.r - 8];
+  const x = Math.min(W - 40 * s, g.Rx + g.r * .9), y = Math.max(52, H * .15);
+  const to = [g.Rx, g.cy - g.r - 6];
   // dotted beam: GitHub sends the repo and dependencies straight to the other machine
   const beam = mode === 'out' ? seg(prog, .4, .5) : mode === 'away' ? 1 : mode === 'back' ? seg(prog, .6, .9) * .5 : 0;
   if (beam > 0) {
-    ctx.save(); ctx.globalAlpha = beam; ctx.strokeStyle = '#6bf0c0'; ctx.lineWidth = 4; ctx.lineCap = 'round';
-    ctx.setLineDash([2, 10]); ctx.lineDashOffset = reduced ? 0 : -t * .03;
-    ctx.beginPath(); ctx.moveTo(x - 6 * s, y + 24 * s); ctx.quadraticCurveTo(x + 6, (y + to[1]) / 2 + 10, to[0] + 10, to[1]); ctx.stroke();
+    ctx.save(); ctx.globalAlpha = beam; ctx.strokeStyle = rgba(P.acc, 1); ctx.lineWidth = 2; ctx.lineCap = 'round';
+    ctx.setLineDash([2, 7]); ctx.lineDashOffset = reduced ? 0 : -t * .03;
+    ctx.beginPath(); ctx.moveTo(x, y + 14 * s); ctx.quadraticCurveTo(x + 6, (y + to[1]) / 2 + 10, to[0] + 8, to[1]); ctx.stroke();
     ctx.setLineDash([]);
-    const fs = Math.max(11, 12 * s), lx = x - 40 * s;
-    label('clones the repo,', lx, y + 4, fs, '#6bf0c0', 'right');
-    label('installs dependencies', lx, y + 4 + fs * 1.25, fs, '#6bf0c0', 'right');
+    const fs = Math.max(11, 12 * s), lx = x - (W < 640 ? 44 : 34) * s;
+    label('clones the repo,', lx, y + 4, fs, P.muted, 'right');
+    label('installs dependencies', lx, y + 4 + fs * 1.3, fs, P.muted, 'right');
     ctx.restore();
   }
-  ctx.save(); ctx.translate(x, y); ctx.rotate(reduced ? 0 : Math.sin(t * .0004) * .12); ctx.scale(s, s);
-  ctx.fillStyle = '#4a2a6c'; ctx.strokeStyle = '#0e0a2a'; ctx.lineWidth = 3;
-  ctx.beginPath(); ROCK.forEach(([a, b], k) => k ? ctx.lineTo(a, b) : ctx.moveTo(a, b)); ctx.closePath(); ctx.fill(); ctx.stroke();
-  ctx.fillStyle = '#35204f';
-  for (const [a, b, c] of [[-11, -6, 7], [12, 8, 8], [14, -11, 3.5], [-12, 13, 3]]) { ctx.beginPath(); ctx.arc(a, b, c, 0, 6.283); ctx.fill(); }
+  ctx.save(); ctx.translate(x, y); ctx.rotate(Math.PI / 4);
+  ctx.fillStyle = P.fill; ctx.strokeStyle = P.text; ctx.lineWidth = 1.5;
+  ctx.beginPath(); ctx.rect(-8 * s, -8 * s, 16 * s, 16 * s); ctx.fill(); ctx.stroke();
   ctx.restore();
-  label('GitHub', x, y + 44 * s, 13 * s + 2, '#f3eeff');
+  label('GitHub', x, y + 30 * s, 12 * s + 1, P.text, 'center', 600);
 }
 
-function crate(x, y, sc, name, rot) {
-  ctx.save(); ctx.translate(x, y); ctx.rotate(rot || 0); ctx.scale(sc, sc);
-  ctx.fillStyle = '#e6b77a'; ctx.strokeStyle = '#7a5222'; ctx.lineWidth = 1.5;
-  ctx.beginPath(); ctx.roundRect(-17, -13, 34, 22, 2); ctx.fill(); ctx.stroke();
-  ctx.fillStyle = '#ff9f1c'; ctx.fillRect(-17, -10, 34, 4);
-  ctx.fillStyle = '#fff3d1'; ctx.fillRect(-14, -4, 28, 10);
-  ctx.fillStyle = '#231a12'; ctx.font = '700 7.5px ' + FONT; ctx.textAlign = 'center';
-  ctx.fillText(name, 0, 4);
+const trail = [[], [], [], []];
+function crate(x, y, sc, name, hot) {
+  ctx.save(); ctx.translate(x, y); ctx.scale(sc, sc);
+  ctx.fillStyle = P.bg; ctx.strokeStyle = hot ? rgba(P.acc, 1) : P.line; ctx.lineWidth = 1.5;
+  ctx.beginPath(); ctx.roundRect(-21, -10, 42, 20, 4); ctx.fill(); ctx.stroke();
+  ctx.fillStyle = P.text; ctx.font = '500 10px ' + MONO; ctx.textAlign = 'center';
+  ctx.fillText(name, 0, 3.5);
   ctx.restore();
 }
 
-function robot(x, y, sc, t, i, carrying, name, rot) {
-  ctx.save(); ctx.translate(x, y); ctx.rotate(rot || 0); ctx.scale(sc, sc);
-  const bob = reduced ? 0 : Math.sin(t * .006 + i * 1.7) * (carrying ? 2.5 : 1.2);
-  ctx.translate(0, bob);
-  if (carrying) { // jet flame
-    const f = 6 + Math.sin(t * .05 + i) * 3;
-    const g = ctx.createLinearGradient(0, -2, 0, f + 4);
-    g.addColorStop(0, '#fff3d1'); g.addColorStop(.4, '#ff9f1c'); g.addColorStop(1, '#ff5fa200');
-    ctx.fillStyle = g; ctx.beginPath(); ctx.moveTo(-5, -2); ctx.lineTo(0, f + 4); ctx.lineTo(5, -2); ctx.fill();
-  } else { ctx.fillStyle = '#2b2266'; ctx.beginPath(); ctx.arc(-5, -1, 3, 0, 6.283); ctx.arc(5, -1, 3, 0, 6.283); ctx.fill(); }
-  ctx.fillStyle = '#e9e4ff'; ctx.strokeStyle = '#2b2266'; ctx.lineWidth = 1.4;
-  ctx.beginPath(); ctx.roundRect(-10, -22, 20, 19, 5); ctx.fill(); ctx.stroke();
-  ctx.fillStyle = '#231a4f'; ctx.beginPath(); ctx.roundRect(-7, -19, 14, 7, 3); ctx.fill();
-  const blink = !reduced && (Math.floor(t / 180) + i * 7) % 23 === 0;
-  ctx.fillStyle = '#6bf0c0'; if (!blink) { ctx.fillRect(-4.5, -17, 3, 3); ctx.fillRect(1.5, -17, 3, 3); } else { ctx.fillRect(-4.5, -16, 3, 1); ctx.fillRect(1.5, -16, 3, 1); }
-  ctx.strokeStyle = '#bdb4ec'; ctx.lineWidth = 2.2; ctx.lineCap = 'round';
-  ctx.beginPath(); ctx.moveTo(-10, -14); ctx.lineTo(-14, -26); ctx.moveTo(10, -14); ctx.lineTo(14, -26); ctx.stroke();
-  ctx.lineWidth = 1.2; ctx.beginPath(); ctx.moveTo(7, -22); ctx.lineTo(12, -30 + (carrying ? 0 : 2)); ctx.stroke();
-  ctx.fillStyle = (Math.floor(t / 400) + i) % 2 ? '#ff9f1c' : '#ff5fa2'; ctx.beginPath(); ctx.arc(12.5, -30, 2, 0, 6.283); ctx.fill();
-  ctx.restore();
-  crate(x + Math.sin(rot || 0) * 35 * sc, y - Math.cos(rot || 0) * 35 * sc + bob * sc, sc, name, rot);
-}
-
-function working(x, y, sc, t, i) { // the agent typing away inside its crate
+function working(x, y, sc, t, i) { // the agent still working inside its crate
   for (let k = 0; k < 3; k++) {
-    const a = reduced ? .9 : .35 + .65 * Math.max(0, Math.sin(t * .006 - k * .9 + i));
-    ctx.fillStyle = 'rgba(107,240,192,' + a + ')'; ctx.beginPath(); ctx.arc(x - 6 * sc + k * 6 * sc, y, 2 * sc, 0, 6.283); ctx.fill();
+    const a = reduced ? .9 : .3 + .7 * Math.max(0, Math.sin(t * .006 - k * .9 + i));
+    ctx.fillStyle = rgba(P.acc, a); ctx.beginPath(); ctx.arc(x - 6 * sc + k * 6 * sc, y, 1.8 * sc, 0, 6.283); ctx.fill();
   }
 }
 
@@ -877,45 +847,48 @@ function draw(t) {
   const target = (mode === 'out' || mode === 'back') ? 1 : 0;
   warp += (target - warp) * (reduced ? 1 : .05);
   const SR = Math.hypot(W, H) * .6;
-  for (const st of stars) {
+  for (const st of stars) { // the streaming stars: points at rest, streaks in a move
     const x = g.cx + Math.cos(st.a) * st.d * SR, y = g.wy + Math.sin(st.a) * st.d * SR * .75;
-    const tw = reduced ? .8 : .55 + .45 * Math.sin(t * .002 + st.h * 20);
-    ctx.globalAlpha = tw * Math.min(1, st.d * 3);
+    const tw = reduced ? .7 : .45 + .35 * Math.sin(t * .002 + st.h * 20);
+    const al = tw * Math.min(1, st.d * 3);
     if (warp > .05 && !reduced) {
       const len = warp * st.d * 46;
-      ctx.strokeStyle = st.h > .8 ? '#ff9f1c' : st.h > .6 ? '#6bf0c0' : '#e9e4ff'; ctx.lineWidth = st.s;
+      ctx.strokeStyle = rgba(st.h > .8 ? P.acc : P.star, al); ctx.lineWidth = st.s; ctx.lineCap = 'round';
       ctx.beginPath(); ctx.moveTo(x, y); ctx.lineTo(x - Math.cos(st.a) * len, y - Math.sin(st.a) * len * .75); ctx.stroke();
-    } else { ctx.fillStyle = '#e9e4ff'; ctx.fillRect(x, y, st.s, st.s); }
+    } else { ctx.fillStyle = rgba(P.star, al); ctx.fillRect(x, y, st.s, st.s); }
   }
-  ctx.globalAlpha = 1;
-  wormhole(g.cx, g.wy, g.s, t, warp);
-  asteroid(g, t);
-  planet(g.L, g.cy, g.r, '#8f7cff', '#2b2370', '#6bf0c0', 'Your MacBook', t, g.rk);
-  planet(g.Rx, g.cy, g.r, '#ffc36b', '#b8461b', '#ff5fa2', dest, t, g.rk);
-  if (angle <= 3) { // lid shut: the MacBook planet dozes
-    ctx.fillStyle = '#17123d99'; ctx.beginPath(); ctx.arc(g.L, g.cy, g.r, 0, 6.283); ctx.fill();
-    label('z z z', g.L, g.cy + 5, 15 * g.s, '#ffd98c');
-  }
-  const sc = g.s * (W > 640 ? 1.65 : 1.3);
-  const order = [...Array(N).keys()].sort((a, b) => Math.abs(crateP(a) - .5) - Math.abs(crateP(b) - .5)).reverse();
-  for (const i of order) {
-    const p = crateP(i), A = slot(g, i, false), B = slot(g, i, true), Wm = [g.cx, g.wy + 30 * g.s];
-    const lift = H * .28;
-    let x, y, k, rot = 0, carrying = p > 0 && p < 1;
-    if (p <= 0) { [x, y] = A; k = sc; rot = SLOT[i] * Math.PI / 180 * .6; }
-    else if (p >= 1) { [x, y] = B; k = sc; rot = -SLOT[i] * Math.PI / 180 * .6; }
-    else if (p < .5) { const u = p / .5; [x, y] = qb(A, [(A[0] + Wm[0]) / 2, Math.min(A[1], Wm[1]) - lift], Wm, u); k = sc * (1 - u * .9); rot = u * u * 2.5; }
-    else { const u = (p - .5) / .5; [x, y] = qb(Wm, [(B[0] + Wm[0]) / 2, Math.min(B[1], Wm[1]) - lift], B, u); k = sc * (.1 + u * .9); rot = (1 - u) * (1 - u) * -2.5; }
-    robot(x, y, k, t, i, carrying, LABELS[i], rot);
-    if (!carrying && i < 2 && !(p <= 0 && angle <= 3) && mode !== 'back' && mode !== 'out') working(x + Math.sin(rot) * 60 * k, y - Math.cos(rot) * 60 * k, k, t, i);
+  gate(g.cx, g.wy, g.s, t, warp);
+  github(g, t);
+  machine(g.L, g.cy, g.r, 'Your MacBook', angle <= 3, true);
+  machine(g.Rx, g.cy, g.r, dest, false);
+  const sc = crateScale(g);
+  for (let i = 0; i < N; i++) {
+    const p = crateP(i), A = slot(g, i, false), B = slot(g, i, true), Wm = [g.cx, g.wy];
+    const lift = H * .22;
+    let x, y, k, carrying = p > 0 && p < 1;
+    if (p <= 0) { [x, y] = A; k = sc; }
+    else if (p >= 1) { [x, y] = B; k = sc; }
+    else if (p < .5) { const u = p / .5; [x, y] = qb(A, [(A[0] + Wm[0]) / 2, Math.min(A[1], Wm[1]) - lift], Wm, u); k = sc * (1 - u * .85); }
+    else { const u = (p - .5) / .5; [x, y] = qb(Wm, [(B[0] + Wm[0]) / 2, Math.min(B[1], Wm[1]) - lift], B, u); k = sc * (.15 + u * .85); }
+    const tr = trail[i];
+    if (carrying && !reduced) { // a short streak behind each crate in flight
+      tr.push([x, y]); if (tr.length > 10) tr.shift();
+      ctx.lineCap = 'round';
+      for (let n = 1; n < tr.length; n++) {
+        if (Math.hypot(tr[n][0] - tr[n - 1][0], tr[n][1] - tr[n - 1][1]) > 60) continue;
+        ctx.strokeStyle = rgba(P.acc, n / tr.length * .6); ctx.lineWidth = 2 * k * n / tr.length;
+        ctx.beginPath(); ctx.moveTo(tr[n - 1][0], tr[n - 1][1]); ctx.lineTo(tr[n][0], tr[n][1]); ctx.stroke();
+      }
+    } else tr.length = 0;
+    crate(x, y, k, LABELS[i], carrying);
+    if (!carrying && i < 2 && !(p <= 0 && angle <= 3) && mode !== 'back' && mode !== 'out') working(x, y - 18 * k, k, t, i);
   }
 }
 
-/* full-screen warp tunnel: the payoff as the crates enter the wormhole */
-const wv = $('warp'), tv = $('tunnel'), tc = tv.getContext('2d'), van = $('warpvan'), flash = $('flash');
+/* full-screen warp tunnel: the payoff as the crates enter the gate */
+const wv = $('warp'), tv = $('tunnel'), tc = tv.getContext('2d'), ship = $('warpship'), flash = $('flash');
 let TW = 0, TH = 0, tstars = [], wOn = false;
-const COLS = ['243,236,255', '89,243,255', '255,79,179', '255,195,92'];
-const mk = z => ({ x: Math.random() * 2 - 1, y: Math.random() * 2 - 1, z: z ?? (Math.random() * .95 + .05), c: 1 + (Math.random() * 3 | 0) });
+const mk = z => ({ x: Math.random() * 2 - 1, y: Math.random() * 2 - 1, z: z ?? (Math.random() * .95 + .05), c: Math.random() < .25 });
 function sizeTunnel() {
   const d = Math.min(1.5, devicePixelRatio || 1);
   TW = innerWidth; TH = innerHeight; tv.width = TW * d; tv.height = TH * d; tc.setTransform(d, 0, 0, d, 0, 0);
@@ -925,12 +898,12 @@ function tunnel(dt, w, cx, cy, now) {
   tc.clearRect(0, 0, TW, TH);
   const f = Math.max(TW, TH) * .5, speed = .1 + w * w * 2.6;
   const g = tc.createRadialGradient(cx, cy, 0, cx, cy, Math.max(TW, TH) * .7);
-  g.addColorStop(0, 'rgba(255,79,179,' + (.4 * w) + ')'); g.addColorStop(.35, 'rgba(89,243,255,' + (.12 * w) + ')'); g.addColorStop(1, 'rgba(13,7,38,0)');
+  g.addColorStop(0, rgba(P.acc, .3 * w)); g.addColorStop(1, rgba(P.acc, 0));
   tc.fillStyle = g; tc.fillRect(0, 0, TW, TH);
-  const t = now / 1000; tc.lineWidth = 3;
-  for (let i = 0; i < 7; i++) { // tunnel rings rushing past
-    const k = (t * 1.2 + i / 7) % 1;
-    tc.strokeStyle = 'rgba(' + COLS[i % 3 + 1] + ',' + (w * .55 * (1 - k)) + ')';
+  const t = now / 1000; tc.lineWidth = 1.5;
+  for (let i = 0; i < 6; i++) { // tunnel rings rushing past
+    const k = (t * 1.2 + i / 6) % 1;
+    tc.strokeStyle = rgba(P.acc, w * .4 * (1 - k));
     tc.beginPath(); tc.ellipse(cx, cy, k * k * TW * .95 + 4, k * k * TH * .95 + 3, 0, 0, 6.283); tc.stroke();
   }
   tc.lineCap = 'round';
@@ -940,8 +913,8 @@ function tunnel(dt, w, cx, cy, now) {
     const sx = cx + s.x / s.z * f, sy = cy + s.y / s.z * f;
     if (sx < -80 || sx > TW + 80 || sy < -80 || sy > TH + 80) { Object.assign(s, mk(1)); continue; }
     const tz = Math.min(1.2, s.z * (1.02 + w * 1.6)), qx = cx + s.x / tz * f, qy = cy + s.y / tz * f;
-    tc.strokeStyle = 'rgba(' + COLS[s.c] + ',' + Math.min(1, (1 - s.z) * 1.3 + .15) * w + ')';
-    tc.lineWidth = (1 - s.z) * 2.6 + .5;
+    tc.strokeStyle = rgba(s.c ? P.acc : P.streak, Math.min(1, (1 - s.z) * 1.3 + .15) * w * P.ta);
+    tc.lineWidth = (1 - s.z) * 2.4 + .5;
     tc.beginPath(); tc.moveTo(qx, qy); tc.lineTo(sx + .01, sy); tc.stroke();
   }
 }
@@ -954,20 +927,22 @@ function warpFx(now) {
     f = prog < .68 ? seg(prog, .6, .68) : 1 - seg(prog, .68, .8);
     v = seg(prog, .08, .64);
   }
-  if (w <= 0 && f <= 0) { if (wOn) { wOn = false; wv.classList.remove('on'); van.style.opacity = 0; flash.style.opacity = 0; } return; }
+  if (w <= 0 && f <= 0) { if (wOn) { wOn = false; wv.classList.remove('on'); ship.style.opacity = 0; flash.style.opacity = 0; } return; }
   if (!wOn) { wOn = true; wv.classList.add('on'); }
   const r = cv.getBoundingClientRect(), g = geo();
   const cx = r.left + g.cx, cy = r.top + g.wy;
   tunnel(dt, w, cx, cy, now);
   tv.style.opacity = Math.min(1, w * 1.5).toFixed(3);
-  flash.style.opacity = (f * .42).toFixed(3);
-  if (v > 0 && v < 1) { // the van tows the crates out of the sleeping MacBook and into the wormhole
+  flash.style.opacity = (f * .35).toFixed(3);
+  if (v > 0 && v < 1) { // the ship leaves the sleeping MacBook and jumps into the gate, nose first
     const e = v * v, x0 = r.left + g.L, y0 = r.top + g.cy - g.r * 1.4;
-    const [x, y] = qb([x0, y0], [(x0 + cx) / 2, Math.min(y0, cy) - 140], [cx, cy], e);
-    const s = (Math.min(TW, 900) / 900) * (1.1 * (1 - e) + .04);
-    van.style.transform = 'translate(' + (x - 180) + 'px,' + (y - 47) + 'px) scale(' + s.toFixed(3) + ') rotate(' + (-12 + 24 * e) + 'deg)';
-    van.style.opacity = v < .88 ? 1 : ((1 - v) / .12).toFixed(3);
-  } else van.style.opacity = 0;
+    const c = [(x0 + cx) / 2, Math.min(y0, cy) - 140];
+    const [x, y] = qb([x0, y0], c, [cx, cy], e);
+    const dx = 2 * (1 - e) * (c[0] - x0) + 2 * e * (cx - c[0]), dy = 2 * (1 - e) * (c[1] - y0) + 2 * e * (cy - c[1]);
+    const s = (Math.min(TW, 900) / 900) * (1.2 * (1 - e) + .04);
+    ship.style.transform = 'translate(' + (x - 150) + 'px,' + (y - 75) + 'px) rotate(' + (Math.atan2(dy, dx) * 57.3).toFixed(1) + 'deg) scale(' + s.toFixed(3) + ')';
+    ship.style.opacity = v < .88 ? 1 : ((1 - v) / .12).toFixed(3);
+  } else ship.style.opacity = 0;
 }
 
 /* main loop */
@@ -987,11 +962,12 @@ function runDemo(dt) {
   else if (demoStep === 'rest') { demoWait -= dt; if (demoWait <= 0) demoStep = 'closing'; }
 }
 let visible = true, inView = true;
-new IntersectionObserver(e => { const r = e[e.length - 1]; visible = r.isIntersecting; inView = r.intersectionRatio >= .35; }, { threshold: [0, .35] }).observe(cv);
+new IntersectionObserver(e => { const r = e[e.length - 1]; visible = r.isIntersecting; inView = r.intersectionRatio >= .2; }, { threshold: [0, .2] }).observe(cv);
 
 /* controls */
 function setDemo(on) {
   demo = on; const b = $('demoBtn');
+  $('status').setAttribute('aria-live', on ? 'off' : 'polite'); // announce only what the user causes
   b.textContent = on ? 'Pause the demo' : 'Play the demo'; b.setAttribute('aria-pressed', String(!on));
   if (on) demoStep = angle > T ? 'closing' : 'wait';
 }
@@ -1020,6 +996,17 @@ function applyMotion() {
   } else if (!looping) { looping = true; prev = 0; requestAnimationFrame(frame); }
 }
 mq.addEventListener('change', applyMotion);
+function themeChanged() { palette(); draw(performance.now()); }
+darkMq.addEventListener('change', themeChanged);
+const saved = root.dataset.theme || 'system';
+document.querySelectorAll('input[name=theme]').forEach(r => {
+  r.checked = r.value === saved;
+  r.addEventListener('change', () => {
+    if (r.value === 'system') delete root.dataset.theme; else root.dataset.theme = r.value;
+    try { localStorage.setItem('warpdrive-theme', r.value); } catch {}
+    themeChanged();
+  });
+});
 addEventListener('resize', resize);
 resize(); paintDial(); paintTelemetry();
 if (!reduced) { setDemo(true); demoStep = 'rest'; demoWait = 2400; }

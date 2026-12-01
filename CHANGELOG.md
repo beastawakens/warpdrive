@@ -4,6 +4,8 @@ All notable changes to warpdrive are in this file. The format follows [Keep a Ch
 
 ## [Unreleased]
 
+## [0.2.0] - 2026-12-01
+
 ### Added
 
 - A moved session gets the same space and tab names in Herdr on the remote as on the Mac, rather than a space named after its folder. Sessions from one Mac space share one remote space, and dependency installs sit in a `deps` tab beside them. The `remote_space` setting changes the space name: for example `"{space} ({from})"` adds the Mac's name. Naming happens after the handover is saved and gives up after 3 seconds, so a slow Herdr app never holds up a lid close.
@@ -11,6 +13,12 @@ All notable changes to warpdrive are in this file. The format follows [Keep a Ch
 ### Fixed
 
 - After a handover, `go` switches the Mac pane to hold when the pane runs its shell inside another shell. It used to wait 5 seconds and give up.
+
+### Changed
+
+- The menu bar icon is a streaming-stars mark instead of a bolt. While a move runs, its streaks light up in turn.
+- The website has a cleaner look: a black or light theme with a Light, Dark and System switch, a new ship and the same mark as its logo and favicon.
+- `scripts/bump-tap.sh` leaves out the formula's first comment line, which only makes sense in this repository.
 
 ## [0.1.1] - 2026-12-01
 
