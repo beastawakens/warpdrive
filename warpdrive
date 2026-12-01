@@ -43,7 +43,8 @@ NET_TIMEOUT = 900  # backstop for one ssh, rsync or git transfer; ServerAlive ca
 DEFAULTS = {'agents': ['claude-code', 'codex'], 'return_on_open': True,
             'handover_with_external_display': False, 'max_repos_per_session': 8,
             'max_plain_dir_mb': 200, 'max_ignored_file_mb': 10, 'install_deps': True,
-            'env_vars': [], 'notify': True, 'regenerable': REGENERABLE, 'lid_states': ['working', 'blocked']}
+            'env_vars': [], 'notify': True, 'regenerable': REGENERABLE, 'lid_states': ['working', 'blocked'],
+            'remote_space': '{space}'}
 # One ssh connection shared by every ssh, rsync and git call in a run: the lid is closing.
 SSH_OPTS = ['-o', 'BatchMode=yes', '-o', 'ControlMaster=auto', '-o', 'ControlPath=~/.ssh/wd-%C',
             '-o', 'ControlPersist=60', '-o', 'ConnectTimeout=5', '-o', 'ServerAliveInterval=5',
@@ -503,6 +504,9 @@ class Hc:
     def rm(self, t):
         return self.call('rm', t)
 
+    def label(self, t, labels):
+        return self.call('label', t, *[f'{k}={v}' for k, v in labels.items()])
+
     def machines(self):
         return self.call('machine', 'ls').get('machines', [])
 
@@ -512,6 +516,8 @@ class Hc:
 
 
 HC = Hc()
+SHELLS = {'zsh', 'bash', 'fish', 'sh', 'dash', 'ksh', 'tcsh', 'nu'}
+HERDR_APP = 'herdr-app'  # the Herdr desktop app's CLI; tests point it elsewhere
 
 
 def qualify(machine, addr):
@@ -1435,6 +1441,60 @@ def dest_lock(path):
         return _dest_locks.setdefault(path, threading.Lock())
 
 
+def herdr_place(cfg, s):
+    """Where the session shows in Herdr on the remote: the Mac's tab name, in a space named by remote_space. Herdr groups terminals by the herdr.space label, so IDs made from the names put sessions from
+    one Mac space, moved together or not, in one remote space."""
+    if not s.get('space'):
+        return None
+    names = {'space': s['space'], 'tab': s.get('tab') or '', 'from': local_name(), 'to': cfg['remote']['name']}
+    try:
+        space = cfg['remote_space'].format(**names)
+    except (KeyError, IndexError, ValueError) as e:  # never fail a lid-close handover on a config typo
+        log(f'remote_space is not a valid template ({e!r}); using the space name on this Mac')
+        space = names['space']
+    tab = names['tab']
+    h = lambda x: hashlib.sha1(x.encode()).hexdigest()[:32]  # noqa: E731
+    sp = 'sp' + h('space:' + space)
+    return {'space': sp, 'tab': 'tb' + h(f'tab:{sp}:{s["id"]}'), 'deps_tab': 'tb' + h('deps:' + sp),
+            'space_name': space, 'tab_name': tab}
+
+
+def name_place(cfg, hc, place, deps, deadline):
+    """Put the dependency terminals beside the session and name the space and tabs in the Herdr app.
+    Best effort, and only until deadline: without the app, Herdr names the space after the folder."""
+    m = cfg['remote']['hc_machine']
+    live = []
+    for t in deps or []:
+        try:
+            if (hc.get(t) or {}).get('state') == 'live':  # a finished one has no pane to move
+                hc.label(t, {'herdr.space': place['space'], 'herdr.tab': place['deps_tab']})
+                live.append(t)
+        except WdError as e:
+            log(f'could not move {t} into the session\'s space: {e}')
+    app = shutil.which(HERDR_APP)
+    if not app:
+        return
+    names = [('space', place['space'], place['space_name']), ('tab', place['tab'], place['tab_name'])]
+    names += [('tab', place['deps_tab'], 'deps')] if live else []
+    for kind, pid, name in names:
+        if not name:
+            continue
+        while True:  # the app picks up a new terminal's space within about a second
+            try:
+                p = subprocess.run([app, 'do', f'{kind}.rename', '--id', f'{m}/{pid}', '--name', name],
+                                   capture_output=True, text=True, stdin=subprocess.DEVNULL,
+                                   timeout=max(0.5, deadline - time.time()))
+                done, err = p.returncode == 0, (p.stdout or p.stderr).strip()
+            except (OSError, subprocess.TimeoutExpired) as e:
+                done, err = False, str(e)
+            if done:
+                break
+            if time.time() + 0.5 > deadline:
+                log(f'could not name the {kind} "{name}" in Herdr: {err}')
+                break
+            time.sleep(0.5)
+
+
 def launch(cfg, hc, s, deps):
     m = cfg['remote']['hc_machine']
     args = ['launch', '--agent', s['agent'], '--id', s['id'], '--account', s['account']]
@@ -1449,8 +1509,12 @@ def launch(cfg, hc, s, deps):
         args += ['--prompt', prompt]
     # No --keep (the spec has it): with keep, hc swaps an agent that exits for a shell, so the terminal
     # never finishes and hold cannot see that the remote agent ended.
+    place = s['herdr_place'] = herdr_place(cfg, s)
+    labels = ['--label', 'warpdrive=' + s['id']]
+    if place:
+        labels += ['--label', 'herdr.space=' + place['space'], '--label', 'herdr.tab=' + place['tab']]
     info = hc.run(['--on', m, '--bg', '--name', 'wd-' + s['id'][:8], '--outlive-parent', '--no-parent',
-                   '--cwd', s['remote_cwd'], '--label', 'warpdrive=' + s['id'], remote_cmd(args)])
+                   '--cwd', s['remote_cwd'], *labels, remote_cmd(args)])
     t = qualify(m, info['address'])
     s['remote_terminal'] = t
     deadline = time.time() + 15
@@ -1487,8 +1551,10 @@ def finish_local(hc, s):
     deadline = time.time() + 5
     while True:
         info = hc.get(t) or {}
-        fg = (info.get('foreground') or {}).get('pid')
-        if info.get('state') == 'live' and info.get('pid') != s['pid'] and fg in (None, info.get('pid')):
+        fg = info.get('foreground') or {}
+        # The pane's own program, or any shell: a pane can run its shell inside another (zsh -lic "zsh -l").
+        if info.get('state') == 'live' and info.get('pid') != s['pid'] and \
+                (fg.get('pid') in (None, info.get('pid')) or fg.get('name') in SHELLS):
             break
         if time.time() > deadline:
             raise WdError(f'no shell came back in {t}; run warpdrive hold {s["id"]} there')
@@ -1720,6 +1786,12 @@ def go(cfg, terminals=None, all_=False, trigger='manual', hc=None, states=None, 
                 save_repos(record(ok))
             except Exception as e:
                 log(f'could not take undone handovers out of {repos_path()}: {e}')
+
+    # Last: the handovers are saved and complete before any cosmetic rename, which gets 3 s in all.
+    deadline = time.time() + 3
+    for s in ok:
+        if s.get('herdr_place'):
+            name_place(cfg, hc, s['herdr_place'], s.get('deps_terminals'), deadline)
 
     # Repos synced only for sessions that failed (repos.json kept their old record): old baseline pinned, deps stopped.
     used = {r for s in ok for r in s['repos']}
