@@ -4,6 +4,12 @@ All notable changes to warpdrive are in this file. The format follows [Keep a Ch
 
 ## [Unreleased]
 
+## [0.1.1] - 2026-12-01
+
+### Fixed
+
+- The menu bar app no longer takes a fully shut lid for an open one. The lid sensor can read 359° when shut, and the app read that as open: it brought sessions back as soon as they had moved, which interrupted them on the remote, and again when the Mac woke briefly in the night.
+
 ## [0.1.0] - 2026-11-30
 
 First release.
