@@ -255,7 +255,9 @@ func lidAngle(_ dev: IOHIDDevice) -> Int? {
     var buf = [UInt8](repeating: 0, count: 8); var len = CFIndex(buf.count)
     let rc = IOHIDDeviceGetReport(dev, kIOHIDReportTypeFeature, 1, &buf, &len)
     guard rc == kIOReturnSuccess, len >= 3 else { return nil }
-    return Int(UInt16(buf[2]) << 8 | UInt16(buf[1]))   // degrees, little-endian
+    let deg = Int(UInt16(buf[2]) << 8 | UInt16(buf[1]))   // degrees, little-endian
+    // A shut lid can read just under 360 (359 is -1°), which looked like "open" and brought sessions back.
+    return deg > 180 ? deg - 360 : deg
 }
 func externalDisplay() -> Bool {
     var ids = [CGDirectDisplayID](repeating: 0, count: 16); var n: UInt32 = 0
