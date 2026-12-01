@@ -109,15 +109,15 @@ string-mapping the local slug (cwd under a symlinked directory resolves elsewher
   "install_deps": true,
   "env_vars": ["SHORTCUT_API_TOKEN"],
   "notify": true,
-  "remote_space": "{space}",
-  "remote_tab": "{tab}"
+  "remote_space": "{space}"
 }
 ```
 
-`remote_space` and `remote_tab` name the space and tab a moved session gets in Herdr on the
-remote. `{space}` and `{tab}` are the names on the Mac, `{from}` is the Mac's host name and `{to}`
-the remote's name, so `"{space} ({from})"` adds a suffix. Sessions whose spaces get the same name
-share one remote space, a tab each, with a `deps` tab for dependency installs.
+`remote_space` names the space a moved session gets in Herdr on the remote; its tab keeps the
+Mac's tab name. `{space}` and `{tab}` are the names on the Mac, `{from}` is the Mac's host name
+and `{to}` the remote's name, so `"{space} ({from})"` adds a suffix. Sessions whose spaces get the
+same name share one remote space, a tab each, with a `deps` tab for dependency installs. go names
+them in the Herdr app after every handover is saved, and gives up after 3 s in all.
 
 `~` in remote_* values expands on the remote. Defaults: if accounts is missing, use one
 account `{name: default, local_dir: ~/.claude, local_json: ~/.claude.json}` mirrored on the

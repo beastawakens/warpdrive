@@ -834,6 +834,16 @@ class EndToEndTests(Base):
         self.assertIn(f'do tab.rename --id spark/{place["tab"]} --name reviews', renames)
         self.assertIn(f'do tab.rename --id spark/{place["deps_tab"]} --name deps', renames)
 
+    def test_a_hung_herdr_app_does_not_hold_up_the_handover(self):
+        proj = self.make_repo('proj')
+        self.claude_session(proj)
+        self.hc.terms['t1']['where'] = 'daily / reviews'
+        write(wd.HERDR_APP, '#!/bin/sh\nsleep 30\n', 0o755)
+        t = time.time()
+        self.assertEqual(wd.go(self.cfg, ['t1'], hc=self.hc), 0)
+        self.assertLess(time.time() - t, 8)
+        self.assertEqual(wd.load_session(SID)['owner'], 'remote')
+
     def live_agents(self, sid):
         return [a for a, x in self.hc.terms.items() if (x.get('labels') or {}).get('warpdrive') == sid
                 and x['state'] == 'live']
