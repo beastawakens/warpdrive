@@ -4,6 +4,10 @@ All notable changes to warpdrive are in this file. The format follows [Keep a Ch
 
 ## [Unreleased]
 
+### Changed
+
+- The website's demo shows one generic "other machine" (a DGX Spark, a Mac mini or a VPS) instead of a switch between the three, which only changed a label.
+
 ## [0.3.0] - 2026-12-01
 
 ### Added

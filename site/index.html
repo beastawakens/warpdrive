@@ -122,12 +122,6 @@ input[type=range]::-moz-range-thumb{width:18px;height:18px;border-radius:50%;bac
 .scene{grid-area:scene;position:relative;display:flex;flex-direction:column;min-width:0}
 .sky{position:relative;flex:1;min-height:410px}
 .sky canvas{position:absolute;inset:0;width:100%;height:100%;display:block}
-.dest{position:absolute;left:.9rem;top:1rem;z-index:1;display:flex;gap:.3rem;flex-wrap:wrap;align-items:center;border:0;margin:0;padding:0}
-.dest legend{float:left;font-size:.85rem;color:var(--muted);margin-right:.4rem;padding:.3rem 0}
-.dest label{font-size:.85rem;padding:.25rem .65rem;border-radius:6px;border:1px solid var(--line);cursor:pointer;background:var(--panel);color:var(--text)}
-.dest input{position:absolute;opacity:0;pointer-events:none}
-.dest input:checked+label{background:var(--text);border-color:var(--text);color:var(--bg)}
-.dest input:focus-visible+label{outline:2px solid var(--accent);outline-offset:2px}
 
 /* arrival terminal on the other machine */
 .arrive{position:relative;margin:0 1rem 1rem;border:1px solid var(--line);border-radius:10px;background:var(--raise);overflow:hidden}
@@ -258,8 +252,6 @@ footer p{margin:0 0 .4rem}
   .hero h1{font-size:clamp(2.2rem,10vw,2.8rem)}
   .flight{justify-self:start}
   .console{grid-template-columns:1fr;grid-template-areas:"scene" "dial" "telem";border-radius:12px}
-  .dest{position:static;margin:1.2rem .8rem 0}
-  .dest legend{float:none;width:100%;padding:0 0 .3rem}
   .sky{min-height:300px}
   .arrive{margin:0 .6rem .8rem}
   .term{font-size:.74rem;height:15.5rem}
@@ -359,17 +351,11 @@ footer p{margin:0 0 .4rem}
   </div>
 
   <div class="scene">
-    <fieldset class="dest">
-      <legend>Other machine</legend>
-      <input type="radio" name="dest" id="d1" value="DGX Spark" checked><label for="d1">DGX Spark</label>
-      <input type="radio" name="dest" id="d2" value="Mac mini"><label for="d2">Mac mini</label>
-      <input type="radio" name="dest" id="d3" value="VPS"><label for="d3">VPS</label>
-    </fieldset>
     <div class="sky">
       <canvas id="sky" role="img" aria-label="Four crates, for Claude Code, Codex, the git working tree and .env, travel through a warp gate from your MacBook to your other machine. GitHub sends the repository and dependencies straight to the other machine."></canvas>
     </div>
     <div class="arrive">
-      <div class="tbar"><span><b id="host">spark-01</b> ~/src/lid-sensor</span><span>Example output</span></div>
+      <div class="tbar"><span><b id="host">remote</b> ~/src/lid-sensor</span><span>Example output</span></div>
       <ol class="term" id="term" aria-label="Example terminal on the other machine"></ol>
       <p class="delivered" id="stamp" aria-hidden="true">Arrived in about 5 seconds</p>
     </div>
@@ -581,7 +567,6 @@ const DUR = 5000; // a mid-task handover takes about 5 seconds
 const T = 45;     // the handover starts when the lid passes 45 degrees
 const clamp = v => v < 0 ? 0 : v > 1 ? 1 : v;
 const seg = (p, a, b) => clamp((p - a) / (b - a));
-const HOSTS = { 'DGX Spark': 'spark-01', 'Mac mini': 'mac-mini', 'VPS': 'vps-01' };
 if (!reduced) document.documentElement.classList.add('go');
 
 /* theme: Light, Dark or System; the inline script in <head> applies a saved choice before first paint */
@@ -612,7 +597,7 @@ const [ax, ay] = pt(T, R - 22);
 $('arcHot').setAttribute('d', 'M' + (HX + R - 22) + ' ' + HY + ' A' + (R - 22) + ' ' + (R - 22) + ' 0 0 0 ' + ax + ' ' + ay);
 
 /* state */
-let angle = 110, mode = 'home', prog = 0, demo = !reduced, dest = 'DGX Spark', movedOnce = false;
+let angle = 110, mode = 'home', prog = 0, demo = !reduced, movedOnce = false;
 let warp = 0, autoJumps = 0, bigJump = false;
 const N = 4, LABELS = ['claude', 'codex', 'git', '.env'];
 const OUT = [
@@ -620,9 +605,9 @@ const OUT = [
   [0.02, 'Holding off sleep until the move is done.'],
   [0.1, "Interrupting the agent's turn. It will pick up where it left off."],
   [0.28, 'Packing the git tree: uncommitted, staged and untracked files, plus the branch.'],
-  [0.45, '{d} is cloning from GitHub and installing dependencies itself.'],
+  [0.45, 'Your other machine is cloning from GitHub and installing dependencies itself.'],
   [0.62, 'Copying .env and the ignored files that cannot be rebuilt.'],
-  [1, 'The agent carries on, now on {d}. Sleep released.']
+  [1, 'The agent carries on, now on your other machine. Sleep released.']
 ];
 const BACK = [
   [1, 'Lid open. Bringing everything home.'],
@@ -642,7 +627,7 @@ const log = $('log');
 function say(text, secs) { // secs from progress, so the log reads the same with or without motion
   const li = document.createElement('li');
   li.innerHTML = '<b>T+' + (secs || 0).toFixed(1) + '</b>';
-  li.appendChild(document.createTextNode(text.replace(/\{d\}/g, dest)));
+  li.appendChild(document.createTextNode(text));
   log.appendChild(li);
   while (log.children.length > 9) log.firstChild.remove();
   log.scrollTop = log.scrollHeight;
@@ -700,9 +685,9 @@ let lastStatus = '', lastTerm = '';
 const RING = 163.4;
 function paintTelemetry() {
   const moving = mode === 'out' || mode === 'back';
-  const st = mode === 'home' ? 'All work is on your MacBook' : mode === 'out' ? 'Handover under way' : mode === 'away' ? 'Working on ' + dest : 'Coming home';
+  const st = mode === 'home' ? 'All work is on your MacBook' : mode === 'out' ? 'Handover under way' : mode === 'away' ? 'Working on your other machine' : 'Coming home';
   if (st !== lastStatus) { $('status').textContent = st; lastStatus = st; }
-  $('rAgent').textContent = mode === 'home' ? 'Working on MacBook' : mode === 'away' ? 'Working on ' + dest : mode === 'out' ? 'Paused, packing' : 'Paused, travelling';
+  $('rAgent').textContent = mode === 'home' ? 'Working on MacBook' : mode === 'away' ? 'Working elsewhere' : mode === 'out' ? 'Paused, packing' : 'Paused, travelling';
   $('barFill').style.width = (prog * 100).toFixed(1) + '%';
   const moved = LABELS.filter((_, i) => crateP(i) >= 1).length;
   $('crates').textContent = moved + ' of 4 crates away';
@@ -765,11 +750,12 @@ function qb(p0, c, p1, t) { const u = 1 - t; return [u * u * p0[0] + 2 * u * t *
 
 function label(txt, x, y, size, fill, align, weight) {
   ctx.font = (weight || 500) + ' ' + Math.round(size) + 'px ' + SANS; ctx.textAlign = align || 'center';
+  if (!align || align === 'center') { const hw = ctx.measureText(txt).width / 2 + 6; x = Math.max(hw, Math.min(W - hw, x)); } // keep it on a narrow canvas
   ctx.lineWidth = 4; ctx.strokeStyle = P.bg; ctx.lineJoin = 'round'; ctx.strokeText(txt, x, y);
   ctx.fillStyle = fill; ctx.fillText(txt, x, y);
 }
 
-function machine(x, y, r, name, asleep, laptop) { // a machine: a body inside a dotted orbit
+function machine(x, y, r, name, asleep, laptop, sub) { // a machine: a body inside a dotted orbit
   ctx.save(); ctx.globalAlpha = asleep ? .45 : 1;
   ctx.strokeStyle = P.line; ctx.lineWidth = 1.2; ctx.setLineDash([2, 5]);
   ctx.beginPath(); ctx.arc(x, y, r, 0, 6.283); ctx.stroke(); ctx.setLineDash([]);
@@ -781,7 +767,9 @@ function machine(x, y, r, name, asleep, laptop) { // a machine: a body inside a 
   else { ctx.roundRect(x - u * 1.3, y - u * .95, u * 2.6, u * .85, u * .15); ctx.roundRect(x - u * 1.3, y + u * .1, u * 2.6, u * .85, u * .15); ctx.moveTo(x + u * .7, y - u * .52); ctx.lineTo(x + u * .9, y - u * .52); ctx.moveTo(x + u * .7, y + u * .52); ctx.lineTo(x + u * .9, y + u * .52); }
   ctx.stroke();
   ctx.restore();
-  label(asleep ? name + ', asleep' : name, x, Math.min(H - 10, y + r + 20), 13 + r * .03, asleep ? P.muted : P.text, 'center', 600);
+  const ly = Math.min(H - (sub ? 26 : 10), y + r + 20);
+  label(asleep ? name + ', asleep' : name, x, ly, 13 + r * .03, asleep ? P.muted : P.text, 'center', 600);
+  if (sub) label(sub, x, ly + 17, 11 + r * .02, P.muted, 'center', 400);
 }
 
 function gate(x, y, s, t, w) { // the warp gate: thin rings that spin up during a move
@@ -860,7 +848,7 @@ function draw(t) {
   gate(g.cx, g.wy, g.s, t, warp);
   github(g, t);
   machine(g.L, g.cy, g.r, 'Your MacBook', angle <= 3, true);
-  machine(g.Rx, g.cy, g.r, dest, false);
+  machine(g.Rx, g.cy, g.r, 'Your other machine', false, false, 'DGX Spark, Mac mini or VPS');
   const sc = crateScale(g);
   for (let i = 0; i < N; i++) {
     const p = crateP(i), A = slot(g, i, false), B = slot(g, i, true), Wm = [g.cx, g.wy];
@@ -974,9 +962,6 @@ function setDemo(on) {
 $('demoBtn').addEventListener('click', () => setDemo(!demo));
 $('lidRange').addEventListener('input', e => { if (demo) setDemo(false); setAngle(+e.target.value); });
 $('edited').addEventListener('change', e => { $('miniBranch').hidden = !e.target.checked; paintTerm(); });
-document.querySelectorAll('input[name=dest]').forEach(r => r.addEventListener('change', e => {
-  dest = e.target.value; $('host').textContent = HOSTS[dest]; lastStatus = ''; paintTelemetry(); draw(performance.now());
-}));
 document.querySelectorAll('.copy').forEach(b => b.addEventListener('click', async () => {
   const code = $(b.dataset.for), txt = code.textContent;
   try { await navigator.clipboard.writeText(txt); b.textContent = 'Copied'; $('copied').textContent = 'Copied: ' + txt; }
