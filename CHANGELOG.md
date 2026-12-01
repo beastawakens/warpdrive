@@ -12,6 +12,11 @@ All notable changes to warpdrive are in this file. The format follows [Keep a Ch
 
 - After a handover, `go` switches the Mac pane to hold when the pane runs its shell inside another shell. It used to wait 5 seconds and give up.
 
+### Changed
+
+- The menu bar icon is a streaming-stars mark instead of a bolt. While a move runs, its streaks light up in turn.
+- The website has a cleaner look: a black or light theme with a Light, Dark and System switch, a new ship and the same mark as its logo and favicon.
+
 ## [0.1.1] - 2026-12-01
 
 ### Fixed
