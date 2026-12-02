@@ -39,8 +39,7 @@ REGENERABLE = ['node_modules', '.venv', 'venv', '__pycache__', '.pytest_cache', 
                '.ruff_cache', 'target', 'dist', 'build', 'out', '.next', '.nuxt', '.turbo', '.cache',
                '.parcel-cache', 'coverage', '.gradle', '.terraform', 'vendor', '.bundle', 'tmp', 'log',
                'logs', '.DS_Store', '_build', '.codegraph', '.tox', '.nox', '.direnv', '.svelte-kit',
-               '.angular', 'Pods', 'DerivedData', '.dart_tool', '*.egg-info', '.yarn/cache', '.pnpm-store',
-               '.dvc/cache']  # DVC: the workspace copies of tracked files are copied; dvc pull refills its cache
+               '.angular', 'Pods', 'DerivedData', '.dart_tool', '*.egg-info', '.yarn/cache', '.pnpm-store']
 EXIT_RETRY = 3  # lid open: the remote was not reachable; the menu bar app runs it again later
 NET_TIMEOUT = 900  # backstop for one ssh, rsync or git transfer; ServerAlive catches a dead link sooner
 DEFAULTS = {'agents': ['claude-code', 'codex'], 'return_on_open': True,
@@ -948,12 +947,27 @@ def build_manifest(root, rels, max_mb, total_mb=None):
     return files, dropped
 
 
+def dvc_cache_is_a_copy(repo):
+    """True for a DVC repo whose tracked files are not symlinks into .dvc/cache (cache.type symlink)."""
+    if not os.path.isdir(os.path.join(repo, '.dvc')):
+        return False
+    for n in ('config', 'config.local'):
+        with contextlib.suppress(OSError):
+            with open(os.path.join(repo, '.dvc', n), errors='replace') as f:
+                if 'symlink' in f.read():
+                    return False
+    # shortcut: a cache.type set in DVC's global or system config is not read; check it if one turns up.
+    return True
+
+
 def ignored_manifest(repo, names, max_mb, total_mb=None):
     """Ignored files the remote cannot regenerate: {relpath: [size, mtime_ns, sha1]}, dropped."""
     out = run(['git', '-C', repo, 'ls-files', '-z', '-o', '-i', '--exclude-standard', '--directory'],
               env=GIT_ENV).stdout
     if os.path.exists(os.path.join(repo, 'mix.lock')):
         names = list(names) + ['deps']  # Elixir: mix deps.get rebuilds it; elsewhere deps/ may be source
+    if dvc_cache_is_a_copy(repo):
+        names = list(names) + ['.dvc/cache']  # it duplicates the tracked files, which are copied anyway
     rels, dropped = [], []
     for e in out.split('\0'):
         if not e:

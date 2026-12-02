@@ -170,6 +170,8 @@ class FakeHc:
 
     def read(self, t):
         self.calls.append(('read', t))
+        if t not in self.terms:
+            raise wd.HcError(f'hc read {t}: no terminal')
         return self.terms[t].get('screen') or f'screen of {t}\n\n'
 
     def label(self, t, labels):
@@ -1026,7 +1028,33 @@ class EndToEndTests(Base):
         self.assertIn('spark/t102 was waiting for an answer at start (a trust, login or other dialog); its screen:\n'
                       'screen of spark/t102\n', logged)
         self.assertNotIn('hc attach', logged, 'the rollback removes the terminal, so nothing is left to attach to')
-        self.assertIn(('rm', 'spark/t102'), self.hc.calls)
+        self.assertLess(self.hc.calls.index(('read', 'spark/t102')), self.hc.calls.index(('rm', 'spark/t102')))
+
+    def test_start_failed_keeps_the_last_30_lines_or_says_it_could_not_read(self):
+        self.hc.add('spark/t9', screen='\n'.join(f'line {i}' for i in range(40)) + '\n\n')
+        with self.assertRaisesRegex(wd.WdError, r'^spark/t9 broke; its screen is in the warpdrive log$'):
+            wd.start_failed(self.hc, 'spark/t9', 'broke')
+        logged = read(os.path.join(wd.state_dir(), 'warpdrive.log')).decode()
+        self.assertIn('spark/t9 broke; its screen:\nline 10\n', logged)
+        self.assertNotIn('line 9\n', logged)
+        with self.assertRaisesRegex(wd.WdError, r'^spark/t8 ended; see the warpdrive log$'):
+            wd.start_failed(self.hc, 'spark/t8', 'ended')
+        self.assertIn('spark/t8 ended; could not read its screen: hc read spark/t8: no terminal',
+                      read(os.path.join(wd.state_dir(), 'warpdrive.log')).decode())
+
+    def test_dvc_cache_is_skipped_unless_tracked_files_link_into_it(self):
+        repo = self.make_repo('dvc')
+        write(os.path.join(repo, '.gitignore'), '/model.onnx\n')
+        write(os.path.join(repo, '.dvc/.gitignore'), '/cache\n/tmp\n')
+        write(os.path.join(repo, '.dvc/config'), "[core]\n    remote = s3\n")
+        write(os.path.join(repo, '.dvc/cache/files/md5/ab/cdef'), 'weights')
+        write(os.path.join(repo, 'model.onnx'), 'weights')
+        files, dropped = wd.ignored_manifest(repo, wd.REGENERABLE, 10)
+        self.assertEqual(sorted(files), ['model.onnx'])
+        self.assertIn('.dvc/cache/', dropped)
+        write(os.path.join(repo, '.dvc/config.local'), '[cache]\n    type = symlink\n')
+        files, _ = wd.ignored_manifest(repo, wd.REGENERABLE, 10)
+        self.assertIn('.dvc/cache/files/md5/ab/cdef', files)
 
     def test_account_detection_and_stale_pid(self):
         proj = self.make_repo('proj')
@@ -2279,8 +2307,7 @@ class TrustTests(Base):
     def test_regenerable(self):
         names = wd.REGENERABLE
         for rel, want in (('pkg.egg-info/PKG-INFO', True), ('.yarn/cache/x.zip', True), ('.yarn/releases/y.js', False),
-                          ('_build/dev/lib.beam', True), ('src/.env', False), ('deps/x', False),
-                          ('.dvc/cache/files/md5/7a/0806', True), ('.dvc/config.local', False)):
+                          ('_build/dev/lib.beam', True), ('src/.env', False), ('deps/x', False)):
             with self.subTest(rel):
                 self.assertEqual(wd.is_regenerable(rel, names), want)
         repo = self.make_repo()
