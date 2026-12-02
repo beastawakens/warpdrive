@@ -903,10 +903,11 @@ def file_sig(path):
 
 
 def walk_files(root, rel_dir, names, nested=None):
-    """Files under rel_dir, minus regenerable ones and other repos and worktrees (appended to nested):
-    a session that uses one of those syncs it as a repo of its own."""
+    """Files under rel_dir, minus regenerable ones. With a nested list, also minus other repos and worktrees
+    (appended to it): a session that uses one of those syncs it as a repo of its own. Without one, a cloned
+    skill or a skills dir that is a repo still syncs."""
     base = os.path.join(root, rel_dir)
-    if rel_dir and os.path.lexists(os.path.join(base, '.git')):
+    if nested is not None and rel_dir and os.path.lexists(os.path.join(base, '.git')):
         nested is not None and nested.append(rel_dir.rstrip('/') + '/')
         return
     for d, dirs, files in os.walk(base):
@@ -914,11 +915,10 @@ def walk_files(root, rel_dir, names, nested=None):
         for x in dirs:
             if x == '.git' or is_regenerable(os.path.relpath(os.path.join(d, x), root), names):
                 continue
-            if os.path.lexists(os.path.join(d, x, '.git')):
-                nested is not None and nested.append(os.path.relpath(os.path.join(d, x), root) + '/')
-                continue
             if os.path.islink(os.path.join(d, x)):
                 files.append(x)  # copy symlinked dirs as links, never follow them
+            elif nested is not None and os.path.lexists(os.path.join(d, x, '.git')):
+                nested.append(os.path.relpath(os.path.join(d, x), root) + '/')
             else:
                 keep.append(x)
         dirs[:] = keep
@@ -1385,6 +1385,11 @@ def plan(cfg, s):
         while d != '/' and not os.path.isdir(d):
             d = os.path.dirname(d)
         r = next((k for k in counts if d == k or d.startswith(k + '/')), None)
+        x = d
+        while r and x != r and not os.path.lexists(os.path.join(x, '.git')):
+            x = os.path.dirname(x)
+        if r and x != r:  # a nested repo or worktree sits between the counted repo and d
+            r = None
         if r is None:
             if d not in cache:
                 cache[d] = toplevel(d)
@@ -1447,7 +1452,7 @@ def sync_repo(cfg, remote, hc, root):
                 '--worktree', snap['worktree'], '--index', snap['index']], local_excludes(root))
     files, dropped = ignored_manifest(root, cfg['regenerable'], cfg['max_ignored_file_mb'], cfg['max_plain_dir_mb'])
     if dropped:
-        log(f'{root}: ignored files not copied (regenerable or too big): {", ".join(dropped)}')
+        log(f'{root}: ignored files not copied (regenerable, too big, or a repo of their own): {", ".join(dropped)}')
     push_files(remote, root, sorted(files), rpath)
     files = with_stale(files, remote.json(['ignored', rpath], ignored_payload(cfg))['files'])
     deps = start_deps(cfg, hc, rpath) if cfg['install_deps'] else None
@@ -1471,7 +1476,7 @@ def start_deps(cfg, hc, rpath):
 def sync_plain(cfg, remote, d):
     files, dropped = dir_manifest(d, cfg['regenerable'], cfg['max_ignored_file_mb'])
     if dropped:
-        log(f'{d}: not copied (too big): {", ".join(dropped)}')
+        log(f'{d}: not copied (too big, or a repo of their own): {", ".join(dropped)}')
     rd = map_path(d, cfg['path_map'])
     remote.run(['mkdir', rd])
     push_files(remote, d, sorted(files), rd)
