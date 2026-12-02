@@ -4,6 +4,10 @@ All notable changes to warpdrive are in this file. The format follows [Keep a Ch
 
 ## [Unreleased]
 
+### Fixed
+
+- Moving a repo no longer copies other repos or git worktrees inside it that git ignores, such as Claude Code's `.claude/worktrees`. One repo with 26 worktrees there sent 59,000 files. A session that works in one of them still takes it along as a repo of its own.
+
 ## [0.4.2] - 2026-12-02
 
 ### Changed

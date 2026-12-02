@@ -902,12 +902,20 @@ def file_sig(path):
     return [st.st_size, st.st_mtime_ns, h.hexdigest()]
 
 
-def walk_files(root, rel_dir, names):
+def walk_files(root, rel_dir, names, nested=None):
+    """Files under rel_dir, minus regenerable ones and other repos and worktrees (appended to nested):
+    a session that uses one of those syncs it as a repo of its own."""
     base = os.path.join(root, rel_dir)
+    if rel_dir and os.path.lexists(os.path.join(base, '.git')):
+        nested is not None and nested.append(rel_dir.rstrip('/') + '/')
+        return
     for d, dirs, files in os.walk(base):
         keep = []
         for x in dirs:
             if x == '.git' or is_regenerable(os.path.relpath(os.path.join(d, x), root), names):
+                continue
+            if os.path.lexists(os.path.join(d, x, '.git')):
+                nested is not None and nested.append(os.path.relpath(os.path.join(d, x), root) + '/')
                 continue
             if os.path.islink(os.path.join(d, x)):
                 files.append(x)  # copy symlinked dirs as links, never follow them
@@ -968,22 +976,24 @@ def ignored_manifest(repo, names, max_mb, total_mb=None):
         names = list(names) + ['deps']  # Elixir: mix deps.get rebuilds it; elsewhere deps/ may be source
     if dvc_cache_is_a_copy(repo):
         names = list(names) + ['.dvc/cache']  # it duplicates the tracked files, which are copied anyway
-    rels, dropped = [], []
+    rels, dropped, nested = [], [], []
     for e in out.split('\0'):
         if not e:
             continue
         if is_regenerable(e, names):
             dropped.append(e)
         elif e.endswith('/'):
-            rels.extend(walk_files(repo, e, names))
+            rels.extend(walk_files(repo, e, names, nested))
         else:
             rels.append(e)
     files, big = build_manifest(repo, rels, max_mb, total_mb)
-    return files, dropped + big
+    return files, dropped + [f'{n} (a repo or worktree of its own)' for n in nested] + big
 
 
 def dir_manifest(root, names, max_mb):
-    return build_manifest(root, list(walk_files(root, '', names)), max_mb)
+    nested = []
+    files, dropped = build_manifest(root, list(walk_files(root, '', names, nested)), max_mb)
+    return files, [f'{n} (a repo or worktree of its own)' for n in nested] + dropped
 
 
 def link_parent(root, rel):

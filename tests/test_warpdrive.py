@@ -2304,6 +2304,21 @@ class TrustTests(Base):
         self.assertEqual(wd.place_back(root, ['link/evil'], staged, {}, 'abcd1234'), ([], []))
         self.assertFalse(os.path.exists(os.path.join(self.tmp, 'evil')))
 
+    def test_ignored_repos_and_worktrees_are_not_copied(self):
+        repo = self.make_repo('proj')
+        write(os.path.join(repo, '.gitignore'), '.claude/worktrees/\nlocal/\n')
+        write(os.path.join(repo, '.claude/worktrees/wt1/.git'), 'gitdir: ../../../.git/worktrees/wt1\n')
+        write(os.path.join(repo, '.claude/worktrees/wt1/app.rb'), 'x')
+        write(os.path.join(repo, 'local/notes.txt'), 'keep me')
+        write(os.path.join(repo, 'local/clone/.git/HEAD'), 'ref: refs/heads/main\n')
+        write(os.path.join(repo, 'local/clone/src.py'), 'x')
+        files, dropped = wd.ignored_manifest(repo, wd.REGENERABLE, 10)
+        self.assertEqual(sorted(files), ['local/notes.txt'])
+        self.assertIn('.claude/worktrees/wt1/ (a repo or worktree of its own)', dropped)
+        self.assertIn('local/clone/ (a repo or worktree of its own)', dropped)
+        files, dropped = wd.dir_manifest(os.path.join(repo, 'local'), wd.REGENERABLE, 10)
+        self.assertEqual((sorted(files), dropped), (['notes.txt'], ['clone/ (a repo or worktree of its own)']))
+
     def test_regenerable(self):
         names = wd.REGENERABLE
         for rel, want in (('pkg.egg-info/PKG-INFO', True), ('.yarn/cache/x.zip', True), ('.yarn/releases/y.js', False),
