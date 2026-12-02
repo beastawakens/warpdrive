@@ -32,7 +32,7 @@ import time
 import urllib.request
 from concurrent.futures import ThreadPoolExecutor, wait as wait_all
 
-VERSION = '0.4.1'
+VERSION = '0.4.2'
 SCRIPT = os.path.realpath(__file__)
 # Path components (fnmatch patterns; a pattern with "/" matches consecutive components) the remote rebuilds.
 REGENERABLE = ['node_modules', '.venv', 'venv', '__pycache__', '.pytest_cache', '.mypy_cache',
@@ -554,6 +554,9 @@ class Hc:
     def rm(self, t):
         return self.call('rm', t)
 
+    def read(self, t):
+        return self.call('read', t).get('text', '')
+
     def label(self, t, labels):
         return self.call('label', t, *[f'{k}={v}' for k, v in labels.items()])
 
@@ -944,12 +947,27 @@ def build_manifest(root, rels, max_mb, total_mb=None):
     return files, dropped
 
 
+def dvc_cache_is_a_copy(repo):
+    """True for a DVC repo whose tracked files are not symlinks into .dvc/cache (cache.type symlink)."""
+    if not os.path.isdir(os.path.join(repo, '.dvc')):
+        return False
+    for n in ('config', 'config.local'):
+        with contextlib.suppress(OSError):
+            with open(os.path.join(repo, '.dvc', n), errors='replace') as f:
+                if 'symlink' in f.read():
+                    return False
+    # shortcut: a cache.type set in DVC's global or system config is not read; check it if one turns up.
+    return True
+
+
 def ignored_manifest(repo, names, max_mb, total_mb=None):
     """Ignored files the remote cannot regenerate: {relpath: [size, mtime_ns, sha1]}, dropped."""
     out = run(['git', '-C', repo, 'ls-files', '-z', '-o', '-i', '--exclude-standard', '--directory'],
               env=GIT_ENV).stdout
     if os.path.exists(os.path.join(repo, 'mix.lock')):
         names = list(names) + ['deps']  # Elixir: mix deps.get rebuilds it; elsewhere deps/ may be source
+    if dvc_cache_is_a_copy(repo):
+        names = list(names) + ['.dvc/cache']  # it duplicates the tracked files, which are copied anyway
     rels, dropped = [], []
     for e in out.split('\0'):
         if not e:
@@ -1571,17 +1589,29 @@ def launch(cfg, hc, s, deps):
     while True:
         info = hc.get(t)
         if not info or info.get('state') != 'live':
-            raise WdError(f'{t} ended at start ({(info or {}).get("reason") or "gone"}); see hc read {t}')
+            start_failed(hc, t, f'ended at start ({(info or {}).get("reason") or "gone"})')
         st = info.get('status') or {}
         if st.get('state') == 'error':
-            raise WdError(f'{t} reports an error at start; see hc read {t}')
+            start_failed(hc, t, 'reported an error at start')
         if st.get('state') == 'blocked':
-            raise WdError(f'{t} is blocked (a trust or login dialog?); answer it with hc attach {t}')
+            start_failed(hc, t, 'was waiting for an answer at start (a trust, login or other dialog)')
         if st.get('app') in cfg['agents'] and st.get('state') in ('idle', 'working', 'done'):
             return
         if time.time() > deadline:
-            raise WdError(f'{t} showed no running agent within 15 s; see hc read {t}')
+            start_failed(hc, t, 'showed no running agent within 15 s')
         time.sleep(0.5)
+
+
+def start_failed(hc, t, why):
+    """Log the screen of a remote agent that did not start: the rollback removes its terminal."""
+    try:
+        lines = [l.rstrip() for l in hc.read(t).splitlines() if l.strip()]
+        log(f'{t} {why}; its screen:\n' + '\n'.join(lines[-30:]))
+        where = 'its screen is in the warpdrive log'
+    except WdError as e:
+        log(f'{t} {why}; could not read its screen: {e}')
+        where = 'see the warpdrive log'
+    raise WdError(f'{t} {why}; {where}')
 
 
 def finish_local(hc, s):

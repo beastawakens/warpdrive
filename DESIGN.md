@@ -292,7 +292,7 @@ that remote, its sessions stay there, and it exits 1.
       drop regenerable paths (any path component in `regenerable`, default: node_modules,
       .venv, venv, __pycache__, .pytest_cache, .mypy_cache, .ruff_cache, target, dist, build,
       out, .next, .nuxt, .turbo, .cache, .parcel-cache, coverage, .gradle, .terraform, vendor,
-      .bundle, tmp, log, logs, .DS_Store) and files over `max_ignored_file_mb` (default 10),
+      .bundle, tmp, log, logs, .DS_Store and the rest of REGENERABLE; .dvc/cache too unless .dvc/config sets cache.type symlink) and files over `max_ignored_file_mb` (default 10),
       log what was dropped, then rsync the rest (-r, --files-from) to the remote repo. Record
       a manifest (relpath -> size, mtime_ns) in repos.json so back can return edits to them.
    g. Dependencies: after checkout, start `warpdrive remote install-deps RPATH` in its own

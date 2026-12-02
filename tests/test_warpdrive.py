@@ -109,6 +109,7 @@ class FakeHc:
         self.terms, self.calls, self.n = {}, [], 100
         self.lock = threading.Lock()  # go starts agents from several threads
         self.start_state = 'live'
+        self.start_status = 'idle'  # status.state a launched agent shows
         self.on_attach = None
         self.machine_state = {}  # hc machine ls; a machine not in it is unknown, so go asks ssh
 
@@ -145,7 +146,7 @@ class FakeHc:
         agent = name and name.startswith('wd-') and not name.startswith('wd-deps')
         app = 'codex' if '--agent codex' in args[-1] else 'claude-code'
         self.add(full, name=name, state=self.start_state, argv=args[-1], keep='--keep' in args, labels=labels,
-                 status={'app': app, 'state': 'idle'} if agent else None)
+                 status={'app': app, 'state': self.start_status} if agent else None)
         return {'address': addr}
 
     def interrupt(self, t):
@@ -166,6 +167,12 @@ class FakeHc:
     def rm(self, t):
         self.calls.append(('rm', t))
         self.terms.pop(t, None)
+
+    def read(self, t):
+        self.calls.append(('read', t))
+        if t not in self.terms:
+            raise wd.HcError(f'hc read {t}: no terminal')
+        return self.terms[t].get('screen') or f'screen of {t}\n\n'
 
     def label(self, t, labels):
         self.calls.append(('label', t, labels))
@@ -1009,6 +1016,45 @@ class EndToEndTests(Base):
         self.assertEqual(sorted(c[1] for c in self.hc.calls if c[0] == 'rm'), ['spark/t101', 'spark/t102'])
         self.assertFalse([c for c in self.hc.calls if c[0] in ('keep', 'kill')])
         self.assertEqual(g(proj, 'for-each-ref', 'refs/warpdrive/base'), '', 'no pin left for a failed handover')
+
+    def test_blocked_start_logs_the_screen_and_rolls_back(self):
+        proj = self.make_repo('proj')
+        agent, _ = self.claude_session(proj, working=False)
+        self.hc.start_status = 'blocked'
+        self.assertEqual(wd.go(self.cfg, ['t1'], hc=self.hc), 1)
+        self.assertIsNone(agent.poll(), 'the local agent keeps running')
+        self.assertEqual(wd.load_session(SID)['owner'], 'local')
+        logged = read(os.path.join(wd.state_dir(), 'warpdrive.log')).decode()
+        self.assertIn('spark/t102 was waiting for an answer at start (a trust, login or other dialog); its screen:\n'
+                      'screen of spark/t102\n', logged)
+        self.assertNotIn('hc attach', logged, 'the rollback removes the terminal, so nothing is left to attach to')
+        self.assertLess(self.hc.calls.index(('read', 'spark/t102')), self.hc.calls.index(('rm', 'spark/t102')))
+
+    def test_start_failed_keeps_the_last_30_lines_or_says_it_could_not_read(self):
+        self.hc.add('spark/t9', screen='\n'.join(f'line {i}' for i in range(40)) + '\n\n')
+        with self.assertRaisesRegex(wd.WdError, r'^spark/t9 broke; its screen is in the warpdrive log$'):
+            wd.start_failed(self.hc, 'spark/t9', 'broke')
+        logged = read(os.path.join(wd.state_dir(), 'warpdrive.log')).decode()
+        self.assertIn('spark/t9 broke; its screen:\nline 10\n', logged)
+        self.assertNotIn('line 9\n', logged)
+        with self.assertRaisesRegex(wd.WdError, r'^spark/t8 ended; see the warpdrive log$'):
+            wd.start_failed(self.hc, 'spark/t8', 'ended')
+        self.assertIn('spark/t8 ended; could not read its screen: hc read spark/t8: no terminal',
+                      read(os.path.join(wd.state_dir(), 'warpdrive.log')).decode())
+
+    def test_dvc_cache_is_skipped_unless_tracked_files_link_into_it(self):
+        repo = self.make_repo('dvc')
+        write(os.path.join(repo, '.gitignore'), '/model.onnx\n')
+        write(os.path.join(repo, '.dvc/.gitignore'), '/cache\n/tmp\n')
+        write(os.path.join(repo, '.dvc/config'), "[core]\n    remote = s3\n")
+        write(os.path.join(repo, '.dvc/cache/files/md5/ab/cdef'), 'weights')
+        write(os.path.join(repo, 'model.onnx'), 'weights')
+        files, dropped = wd.ignored_manifest(repo, wd.REGENERABLE, 10)
+        self.assertEqual(sorted(files), ['model.onnx'])
+        self.assertIn('.dvc/cache/', dropped)
+        write(os.path.join(repo, '.dvc/config.local'), '[cache]\n    type = symlink\n')
+        files, _ = wd.ignored_manifest(repo, wd.REGENERABLE, 10)
+        self.assertIn('.dvc/cache/files/md5/ab/cdef', files)
 
     def test_account_detection_and_stale_pid(self):
         proj = self.make_repo('proj')
