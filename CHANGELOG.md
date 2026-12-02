@@ -4,6 +4,8 @@ All notable changes to warpdrive are in this file. The format follows [Keep a Ch
 
 ## [Unreleased]
 
+## [0.6.0] - 2026-12-02
+
 ### Added
 
 - The menu bar app has an Open config item. It opens `~/.config/warpdrive/config.json` in your default text editor, or tells you to run `warpdrive init --remote HOST` if there is no config yet.
