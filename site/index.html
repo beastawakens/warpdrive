@@ -644,7 +644,7 @@ const TERM = [
 ];
 
 /* remotes in priority order: a lid close sends the work to the first that is ready */
-const REM = [['DGX Spark', 'spark'], ['Mac mini', 'mini'], ['VPS', 'vps']].map(([name, host]) => ({ name, host, asleep: false }));
+const REM = [['DGX Spark', 'spark', 'Spark'], ['Mac mini', 'mini', 'Mini'], ['VPS', 'vps', 'VPS']].map(([name, host, short]) => ({ name, host, short, asleep: false }));
 let dest = REM[0], stuck = false; // dest stays fixed from lid close until the work is home
 const pick = () => REM.find(m => !m.asleep);
 const shown = () => mode === 'home' ? pick() : dest;
@@ -893,10 +893,11 @@ function draw(t) {
   }
   gate(g.cx, g.wy, g.s, t, warp);
   github(g, t);
-  machine(g.L, g.cy, g.r, 'Your MacBook', angle <= 3, true, angle <= 3 ? 'asleep' : '');
+  const narrow = W < 340; // the remotes sit under 60 px apart on a small phone, so full names collide
+  machine(g.L, g.cy, g.r, narrow ? 'MacBook' : 'Your MacBook', angle <= 3, true, angle <= 3 ? 'asleep' : '');
   const on = shown();
   REM.forEach((m, k) => {
-    machine(g.rx(k), g.cy, g.rr, m.name, m.asleep, false, m.asleep ? 'asleep' : m === on ? 'first ready' : '');
+    machine(g.rx(k), g.cy, g.rr, narrow ? m.short : m.name, m.asleep, false, m.asleep ? 'asleep' : m === on ? 'first ready' : '');
     badge(g.rx(k), g.cy, g.rr, k + 1, m === on, m.asleep);
   });
   const sc = crateScale(g);
