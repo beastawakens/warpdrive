@@ -10,11 +10,11 @@ All notable changes to warpdrive are in this file. The format follows [Keep a Ch
 ### Added
 
 - While a move runs, the menu bar app shows what warpdrive is doing, such as "Syncing to spark", and how far a long copy has got, such as "Copying cvml: 40 of 144 files, 60 of 165 MB". It shows this for moves the lid starts too.
-- When a move must copy more than `large_copy_mb` megabytes of ignored files (100 by default), warpdrive sends one notification saying how much and to which machine, so you know before it uses your phone data. It does not stop or ask.
+- When a move must copy more than `large_copy_mb` megabytes of ignored files (100 by default), warpdrive sends one notification saying at least how much and to which machine, so you know before it uses your phone data. It does not stop or ask.
 
 ### Changed
 
-- warpdrive now copies ignored files in up to about 20 batches, so it can count them. It no longer counts files the remote already has.
+- warpdrive now copies ignored files in up to about 40 batches, so it can count them. It no longer counts files the remote already has.
 
 ## [0.6.0] - 2026-12-02
 

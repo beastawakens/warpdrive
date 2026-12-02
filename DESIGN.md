@@ -132,8 +132,9 @@ what `hc attach` shows, so Herdr does not list the pane as a second agent beside
 to true to keep them. It must be true or false.
 
 `large_copy_mb` (default 100): when the ignored files a move must copy (go 4f and 5, what the remote
-lacks) add up to more than this many megabytes, go sends one notification saying how much and to which
-remote, so someone on phone data knows. It does not wait or ask: a closed lid has nobody to answer. It
+lacks) add up to more than this many megabytes, go sends one notification saying at least how much and to
+which remote, so someone on phone data knows. The figure counts only the repos and folders whose copy
+has started, so the move may copy more. It does not wait or ask: a closed lid has nobody to answer. It
 must be a number, 0 or more.
 
 `remotes` lists the machines in priority order. Each takes the keys above (`name`, `ssh`,
@@ -315,10 +316,11 @@ that remote, its sessions stay there, and it exits 1.
       log what was dropped. Ask the remote for its manifest of the same files (`warpdrive remote
       ignored`); a file with the same size and sha1 there is not counted. rsync the rest
       (--files-from) to the remote repo in batches of at most max(500, n/20) files or max(8 MB, total/20),
-      so about 20 at most, and write the count to the progress file after each (openrsync has no
+      so about 40 at most (20 by count, 20 by bytes), and write the count to the progress file after each (openrsync has no
       `--info=progress2`, and its other output differs from rsync 3). The files the remote already has
       go with the first batch, so rsync still sets their times and modes. When the bytes this move
-      copies pass `large_copy_mb`, notify once. Record
+      copies pass `large_copy_mb`, notify once with the total so far, worded as "at least", since repos
+      and folders that start later are not counted yet. Record
       a manifest (relpath -> size, mtime_ns) in repos.json so back can return edits to them.
    g. Dependencies: after checkout, start `warpdrive remote install-deps RPATH` in its own
       remote terminal (`hc run --on M --bg --name wd-deps-<repo8> --outlive-parent --no-parent --cwd RPATH`),

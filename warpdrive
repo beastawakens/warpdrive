@@ -504,7 +504,7 @@ def push_files(remote, src_root, rels, dst_root, update=False, follow=False):
 
 
 def copy_batches(items):
-    """(rel, size) items in about 20 batches by count or bytes, so the menu can count a long copy. Each batch
+    """(rel, size) items in at most about 40 batches (20 by count, 20 by bytes), so the menu can count a long copy. Each batch
     costs an rsync start (openrsync has no --info=progress2), so a small copy stays in one."""
     total = sum(n for _, n in items)
     most_n, most_b = max(500, len(items) // 20), max(8 << 20, total // 20)
@@ -530,7 +530,8 @@ def push_counted(cfg, remote, key, root, files, theirs, dst):
         _copying['warned'] |= warn
         moving = _copying['bytes']
     if warn:  # one per move, and never a question: a closed lid has nobody to answer
-        notify(cfg, f'Copying {moving / mb:.0f} MB of ignored files to {cfg["remote"]["name"]}')
+        # shortcut: a floor, as repos and folders still to start are not counted yet; sum all manifests first if it must be exact
+        notify(cfg, f'Copying at least {moving / mb:.0f} MB of ignored files to {cfg["remote"]["name"]}')
     name, done, sent = os.path.basename(root), 0, 0
     for i, batch in enumerate(copy_batches(todo)):
         if todo:

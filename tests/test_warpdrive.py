@@ -1035,6 +1035,8 @@ class ProgressTests(Base):
         out = wd.copy_batches(big)
         self.assertEqual([len(b) for b in out], [8] * 12 + [4])
         self.assertEqual(sum(out, []), [r for r, _ in big])
+        mixed = [(f'e{i}', 0) for i in range(10_000)] + [(f'b{i}', 10 << 20) for i in range(20)]
+        self.assertLessEqual(len(wd.copy_batches(mixed)), 40)  # 20 by count, then 20 by bytes
 
     def test_copy_is_counted_in_batches(self):
         notes = os.path.join(self.work, 'notes')
@@ -1070,7 +1072,7 @@ class ProgressTests(Base):
                 wd.shows_progress(lambda: [wd.sync_repo(self.cfg, self.remote, self.hc, r) for r in (a, b)])()
             return [c.args[1] for c in n.call_args_list]
         self.assertEqual(move(b'x', 2), [])  # 1.2 MB is under 2 MB
-        self.assertEqual(move(b'y', 1), ['Copying 1 MB of ignored files to spark'])  # both repos, one notice
+        self.assertEqual(move(b'y', 1), ['Copying at least 1 MB of ignored files to spark'])  # both repos, one notice
         self.assertEqual(move(b'y', 1), [])  # the remote has them: nothing to copy
 
     def test_large_copy_mb_must_be_a_number(self):
