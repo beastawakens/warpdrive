@@ -608,18 +608,24 @@ def run_without_status(argv):
         while data:
             data = data[os.write(to, data):]
 
-    saved, old_winch, carry = termios.tcgetattr(0), signal.signal(signal.SIGWINCH, size), b''
+    saved, old_winch, carry, watch = termios.tcgetattr(0), signal.signal(signal.SIGWINCH, size), b'', [0, fd]
     size()
     tty.setraw(0)
     try:
         while True:
             # A lone ESC may start a report: wait briefly for the rest, then let it through.
-            ready = select.select([0, fd], [], [], 0.05 if carry else None)[0]
+            ready = select.select(watch, [], [], 0.05 if carry else None)[0]
             if not ready:
                 put(1, carry)
                 carry = b''
             if 0 in ready:
-                put(fd, os.read(0, 4096))
+                keys = os.read(0, 4096)
+                if not keys:
+                    watch.remove(0)  # stdin hung up: stop selecting on it
+                try:
+                    put(fd, keys)
+                except OSError:  # EIO: the child closed its end as we typed
+                    break
             if fd in ready:
                 try:
                     data = os.read(fd, 65536)  # EIO once the child is gone (macOS)
@@ -634,7 +640,8 @@ def run_without_status(argv):
         termios.tcsetattr(0, termios.TCSADRAIN, saved)
         signal.signal(signal.SIGWINCH, old_winch)
         os.close(fd)
-    return os.waitstatus_to_exitcode(os.waitpid(pid, 0)[1])
+        status = os.waitpid(pid, 0)[1]
+    return os.waitstatus_to_exitcode(status)
 SHELLS = {'zsh', 'bash', 'fish', 'sh', 'dash', 'ksh', 'tcsh', 'nu'}
 HERDR_APP = 'herdr-app'  # the Herdr desktop app's CLI; tests point it elsewhere
 

@@ -323,6 +323,31 @@ class StatusFilterTests(unittest.TestCase):
         self.assertEqual((out, carry), (b'a' + junk, b''))
 
 
+class RunWithoutStatusTests(unittest.TestCase):
+    def test_a_key_after_the_child_closes_its_end_ends_cleanly(self):
+        import pty
+        pid, master = pty.fork()
+        if pid == 0:
+            code = 99
+            real, calls = wd.select.select, []
+
+            def late(w, *a):  # the key comes in after the child has gone, before the loop looks at the child
+                if calls:
+                    return real(w, *a)
+                calls.append(1)
+                time.sleep(0.5)
+                return [0], [], []
+            wd.select.select = late
+            try:
+                code = wd.run_without_status(['true'])
+            finally:
+                os._exit(code)
+        time.sleep(0.2)
+        os.write(master, b'x')
+        _, status = os.waitpid(pid, 0)
+        self.assertEqual(os.waitstatus_to_exitcode(status), 0)
+
+
 class PathTests(unittest.TestCase):
     def test_account_prefs(self):
         j = {'codeModeCaveatsAcceptedV1': True, 'hasCompletedOnboarding': True, 'autoModeEnvSetup': 'x',
