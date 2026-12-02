@@ -178,8 +178,9 @@ class FakeHc:
         self.calls.append(('label', t, labels))
         self.terms[t].setdefault('labels', {}).update(labels)
 
-    def attach(self, t):
+    def attach(self, t, keep_status=True):
         self.calls.append(('attach', t))
+        self.attach_keep_status = keep_status
         if self.on_attach:
             self.on_attach(t)
         return 0
@@ -283,6 +284,43 @@ class Base(unittest.TestCase):
 
 
 # ---------------------------------------------------------------- paths
+
+
+class StatusFilterTests(unittest.TestCase):
+    REPORT = b'\x1b]7501;state=working\x07'
+
+    def feed(self, chunks):
+        out, carry = b'', b''
+        for c in chunks:
+            o, carry = wd.strip_status(carry + c)
+            out += o
+        return out + carry
+
+    def test_reports_go_with_either_terminator(self):
+        for end in (b'\x07', b'\x1b\\'):
+            self.assertEqual(self.feed([b'a\x1b]7501;state=working:msg=x' + end + b'b']), b'ab')
+
+    def test_a_report_cut_at_any_position_still_goes(self):
+        data = b'one' + self.REPORT + b'two\x1b]7501;state=idle\x1b\\three'
+        for i in range(len(data) + 1):
+            self.assertEqual(self.feed([data[:i], data[i:]]), b'onetwothree', i)
+        self.assertEqual(self.feed([bytes([b]) for b in data]), b'onetwothree')
+
+    def test_other_sequences_and_text_stay(self):
+        keep = b'plain \x1b[1;31mred\x1b[0m \x1b]0;title\x07 \x1b]7500;x\x07 \x1b]7502;y\x1b\\ end'
+        self.assertEqual(self.feed([keep]), keep)
+        self.assertEqual(wd.strip_status(b'abc'), (b'abc', b''))
+        for i in range(len(keep) + 1):
+            self.assertEqual(self.feed([keep[:i], keep[i:]]), keep, i)
+
+    def test_a_cut_start_waits_in_the_carry(self):
+        self.assertEqual(wd.strip_status(b'a\x1b]75'), (b'a', b'\x1b]75'))
+        self.assertEqual(wd.strip_status(b'a\x1b]7501;state=wor'), (b'a', b'\x1b]7501;state=wor'))
+
+    def test_a_long_unended_report_is_let_through(self):
+        junk = b'\x1b]7501;' + b'x' * 2000
+        out, carry = wd.strip_status(b'a' + junk)
+        self.assertEqual((out, carry), (b'a' + junk, b''))
 
 
 class PathTests(unittest.TestCase):
@@ -2070,6 +2108,32 @@ class MultiRemoteTests(Base):
                 wd.hold(self.cfg, SID, hc=self.hc)
         self.assertIn('Running on mini as mini/t', sys.stdout.getvalue())
         self.assertEqual(wd.load_session(SID)['owner'], 'local')
+
+    def hold_attach_flag(self, **cfg):
+        self.cfg.update(cfg)
+        self.claude_session(self.make_repo('proj'), working=False)
+        self.assertEqual(wd.go(self.cfg, ['t1'], hc=self.hc), 0)
+        self.addCleanup(os.chdir, os.getcwd())
+        self.hc.on_attach = lambda t: self.hc.terms[t].update(state='finished')
+        with mock.patch.object(wd.os, 'execvpe', side_effect=KeyError):
+            with self.assertRaises(KeyError):
+                wd.hold(self.cfg, SID, hc=self.hc)
+        return self.hc.attach_keep_status
+
+    def test_hold_strips_status_by_default(self):
+        self.assertIs(self.hold_attach_flag(), False)
+
+    def test_hold_shows_status_when_asked(self):
+        self.assertIs(self.hold_attach_flag(hold_shows_status=True), True)
+
+    def test_hold_shows_status_must_be_a_boolean(self):
+        cfgp = wd.config_path()
+        good = json.loads(read(cfgp))
+        write(cfgp, json.dumps(dict(good, hold_shows_status=True)))
+        self.assertIs(wd.load_config()['hold_shows_status'], True)
+        write(cfgp, json.dumps(dict(good, hold_shows_status='yes')))
+        with self.assertRaisesRegex(wd.WdError, 'hold_shows_status'):
+            wd.load_config()
 
     def test_sync_config_and_setup_remote_reach_every_remote(self):
         write(os.path.join(self.lhome, '.claude/settings.json'), '{}')

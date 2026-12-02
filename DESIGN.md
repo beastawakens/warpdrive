@@ -110,7 +110,8 @@ string-mapping the local slug (cwd under a symlinked directory resolves elsewher
   "env_vars": ["SHORTCUT_API_TOKEN"],
   "notify": true,
   "remote_space": "{space}",
-  "stay_if_used_remotely": true
+  "stay_if_used_remotely": true,
+  "hold_shows_status": false
 }
 ```
 
@@ -124,6 +125,10 @@ them in the Herdr app after every handover is saved, and gives up after 3 s in a
 remote since the handover stays there, and later lid opens leave it too (its trigger becomes manual).
 Tool results, notes the harness adds and warpdrive's own carry-on prompt do not count. Bring it back from
 the menu or with `warpdrive back`.
+
+`hold_shows_status` (default false): the local hold pane drops the agent's status reports (OSC 7501) from
+what `hc attach` shows, so Herdr does not list the pane as a second agent beside the remote one. Set it
+to true to keep them. It must be true or false.
 
 `remotes` lists the machines in priority order. Each takes the keys above (`name`, `ssh`,
 `hc_machine`, `home_links`) and may have its own `path_map`; a remote without one uses the
@@ -366,6 +371,11 @@ Loop:
    exactly one of them starts the agent; exec releases the lock.
 2. Print one line naming the session's remote ("Running on spark as spark/t9. Ctrl+ to detach.") and run
    `hc attach <remote terminal>`. The user sees and can drive the remote agent in the same pane.
+   Unless `hold_shows_status` is true (and when stdin or stdout is not a terminal), attach runs on a
+   pty of its own that copies bytes both ways, passes the window size on, and removes OSC 7501
+   reports (`ESC ] 7501 ; state=working` ended by BEL or `ESC \`). Nothing else is changed, so
+   Ctrl+\ still detaches. A report cut by a read waits up to 50 ms for its end, and a start with no
+   end within 1024 bytes passes through.
 3. When attach returns: reload state. If owner is local, go to 1. If the remote terminal is
    finished, run back for this id, then go to 1. If the attach ended because the user
    detached, ask "b = bring back here, a = attach again, q = leave it on <remote>" (default a

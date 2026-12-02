@@ -8,6 +8,10 @@ All notable changes to warpdrive are in this file. The format follows [Keep a Ch
 
 - Moving a repo no longer copies other repos or git worktrees inside it that git ignores, such as Claude Code's `.claude/worktrees`. One repo with 26 worktrees there sent 59,000 files. A session that works in one of them still takes it along as a repo of its own.
 
+### Changed
+
+- The pane that `warpdrive hold` runs in no longer counts as a second working agent in Herdr. It now removes the agent's status reports from what it shows. Set `hold_shows_status` to `true` in the config to keep the old behaviour.
+
 ## [0.4.2] - 2026-12-02
 
 ### Changed

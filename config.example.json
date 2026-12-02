@@ -66,5 +66,6 @@
   ],
   "notify": true,
   "remote_space": "{space}",
-  "stay_if_used_remotely": true
+  "stay_if_used_remotely": true,
+  "hold_shows_status": false
 }

@@ -166,6 +166,8 @@ List each Claude account in `accounts`. If you keep a setup token in the Keychai
 
 Session IDs can be shortened to their first 8 characters.
 
+The `hold` pane hides the agent's status reports, so Herdr counts only the remote terminal as an agent. Set `hold_shows_status` to `true` in the config to show them again.
+
 In the pane that `hold` runs in, press `Ctrl+\` to detach. warpdrive then asks whether to bring the session back, attach again or leave it on the remote.
 
 Logs go to `~/.local/state/warpdrive/warpdrive.log`. Session state is in `~/.local/state/warpdrive/sessions/`, and every session event is also in `~/.local/state/warpdrive/events.jsonl`. When that file passes 1 MB, warpdrive moves it to `events.jsonl.1` and starts a new one.

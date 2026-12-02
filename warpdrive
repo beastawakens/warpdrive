@@ -17,6 +17,7 @@ import io
 import json
 import os
 import platform
+import pty
 import re
 import select
 import shlex
@@ -27,8 +28,10 @@ import subprocess
 import sys
 import tarfile
 import tempfile
+import termios
 import threading
 import time
+import tty
 import urllib.request
 from concurrent.futures import ThreadPoolExecutor, wait as wait_all
 
@@ -46,7 +49,7 @@ DEFAULTS = {'agents': ['claude-code', 'codex'], 'return_on_open': True,
             'handover_with_external_display': False, 'max_repos_per_session': 8,
             'max_plain_dir_mb': 200, 'max_ignored_file_mb': 10, 'install_deps': True,
             'env_vars': [], 'notify': True, 'regenerable': REGENERABLE, 'lid_states': ['working', 'blocked'],
-            'remote_space': '{space}', 'stay_if_used_remotely': True}
+            'remote_space': '{space}', 'stay_if_used_remotely': True, 'hold_shows_status': False}
 # One ssh connection shared by every ssh, rsync and git call in a run: the lid is closing.
 SSH_OPTS = ['-o', 'BatchMode=yes', '-o', 'ControlMaster=auto', '-o', 'ControlPath=~/.ssh/wd-%C',
             '-o', 'ControlPersist=60', '-o', 'ConnectTimeout=5', '-o', 'ServerAliveInterval=5',
@@ -263,6 +266,8 @@ def load_config():
             raise WdError(f'{p}: account name {a["name"]!r} must use only a-z, 0-9, _ and -')
         if not re.match(r'^[\w~./-]+$', a['remote_dir']):
             raise WdError(f'{p}: remote_dir {a["remote_dir"]!r} must use only letters, digits and ~ . / _ -')
+    if not isinstance(cfg['hold_shows_status'], bool):
+        raise WdError(f'{p}: hold_shows_status must be true or false')
     for v in cfg['env_vars']:
         if not re.match(r'^[A-Za-z_][A-Za-z0-9_]*$', v):
             raise WdError(f'{p}: env_vars entry {v!r} is not a variable name')
@@ -563,12 +568,73 @@ class Hc:
     def machines(self, timeout=30):
         return self.call('machine', 'ls', timeout=timeout).get('machines', [])
 
-    def attach(self, t):
+    def attach(self, t, keep_status=True):
         # Exit code is 0 for detach, program exit and kill alike (tested), so callers look at hc get.
-        return subprocess.call(['hc', 'attach', t])
+        if keep_status or not (sys.stdin.isatty() and sys.stdout.isatty()):
+            return subprocess.call(['hc', 'attach', t])
+        return run_without_status(['hc', 'attach', t])
 
 
 HC = Hc()
+# OSC 7501 is how an agent tells herdr-core its state: ESC ] 7501 ; state=working BEL (or ESC \ ends it).
+OSC_7501 = re.compile(rb'\x1b\]7501;[^\x07\x1b]*(?:\x07|\x1b\\)')
+OSC_7501_CUT = re.compile(rb'\x1b(?:\]7501;[^\x07\x1b]*\x1b?|\](?:7(?:5(?:0(?:1)?)?)?)?)?$')
+CARRY_MAX = 1024
+
+
+def strip_status(buf):
+    """(output, carry): buf without OSC 7501 reports, and a cut-off report start to prepend to the next chunk."""
+    buf = OSC_7501.sub(b'', buf)
+    m = OSC_7501_CUT.search(buf)
+    if not m or len(buf) - m.start() > CARRY_MAX:  # a long unended one is not a report
+        return buf, b''
+    return buf[:m.start()], buf[m.start():]
+
+
+def run_without_status(argv):
+    """Run argv on a pty of its own, passing everything through except agent status reports."""
+    pid, fd = pty.fork()
+    if pid == 0:
+        try:
+            os.execvp(argv[0], argv)
+        finally:
+            os._exit(127)
+
+    def size(*_):
+        with contextlib.suppress(OSError):
+            fcntl.ioctl(fd, termios.TIOCSWINSZ, fcntl.ioctl(0, termios.TIOCGWINSZ, b'\0' * 8))
+
+    def put(to, data):
+        while data:
+            data = data[os.write(to, data):]
+
+    saved, old_winch, carry = termios.tcgetattr(0), signal.signal(signal.SIGWINCH, size), b''
+    size()
+    tty.setraw(0)
+    try:
+        while True:
+            # A lone ESC may start a report: wait briefly for the rest, then let it through.
+            ready = select.select([0, fd], [], [], 0.05 if carry else None)[0]
+            if not ready:
+                put(1, carry)
+                carry = b''
+            if 0 in ready:
+                put(fd, os.read(0, 4096))
+            if fd in ready:
+                try:
+                    data = os.read(fd, 65536)  # EIO once the child is gone (macOS)
+                except OSError:
+                    data = b''
+                if not data:
+                    break
+                out, carry = strip_status(carry + data)
+                put(1, out)
+        put(1, carry)
+    finally:
+        termios.tcsetattr(0, termios.TCSADRAIN, saved)
+        signal.signal(signal.SIGWINCH, old_winch)
+        os.close(fd)
+    return os.waitstatus_to_exitcode(os.waitpid(pid, 0)[1])
 SHELLS = {'zsh', 'bash', 'fish', 'sh', 'dash', 'ksh', 'tcsh', 'nu'}
 HERDR_APP = 'herdr-app'  # the Herdr desktop app's CLI; tests point it elsewhere
 
@@ -2399,7 +2465,7 @@ def hold_loop(cfg, sid, name, hc):
                 continue
             if info and info.get('state') == 'live' and is_ours(info, sid):
                 print(f'Running on {name} as {rt}. Ctrl+\\ to detach.', flush=True)
-                hc.attach(rt)
+                hc.attach(rt, keep_status=cfg['hold_shows_status'])
                 s = find_session(sid)
                 if s.get('owner') != 'remote' or not s.get('remote_terminal'):
                     continue
