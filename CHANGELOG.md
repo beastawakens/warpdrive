@@ -4,8 +4,16 @@ All notable changes to warpdrive are in this file. The format follows [Keep a Ch
 
 ## [Unreleased]
 
+## [0.7.0] - 2026-12-02
+
+### Added
+
+- While a move runs, the menu bar app shows what warpdrive is doing, such as "Syncing to spark", and how far a long copy has got, such as "Copying cvml: 40 of 144 files, 60 of 165 MB". It shows this for moves the lid starts too.
+- When a move must copy more than `large_copy_mb` megabytes of ignored files (100 by default), warpdrive sends one notification saying at least how much and to which machine, so you know before it uses your phone data. It does not stop or ask.
+
 ### Changed
 
+- warpdrive now copies ignored files in up to about 40 batches, so it can count them. It no longer counts files the remote already has.
 - The site's demo shows three machines in priority order: a DGX Spark, a Mac mini and a VPS. Mark one asleep or move it up the list, and the next lid close sends the work to the first one that is ready. If none is ready, the work stays on the Mac. The rest of the site no longer says you have only one other machine.
 
 ## [0.6.0] - 2026-12-02

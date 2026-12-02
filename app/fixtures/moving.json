@@ -1,0 +1,19 @@
+{
+  "busy": "move portal",
+  "progress": {"pid": 4242, "lines": ["Syncing to spark", "Copying cvml: 40 of 144 files, 60 of 165 MB", "Syncing portal"]},
+  "list": {
+    "remote": {"name": "spark", "hc_machine": "spark"},
+    "lid": {"paused": false, "state": "open"},
+    "away": [
+      {"id": "3f2a9c01-0000-0000-0000-000000000001", "agent": "claude-code", "space": "daily", "tab": "infosec",
+       "local_terminal": "t12", "remote_terminal": "spark/t5", "remote_status": "working", "handed_at": "2026-11-30T13:18:00+0000", "trigger": "manual"}
+    ],
+    "here": [
+      {"space": "portal", "tab": "billing", "terminal": "t14", "agent": "claude-code", "status": "working"},
+      {"space": "portal", "tab": "cvml", "terminal": "t15", "agent": "codex", "status": "idle"}
+    ]
+  },
+  "history": [
+    {"at": "2026-11-30T13:18:00+0000", "event": "handed over", "id": "3f2a9c01", "space": "daily", "tab": "infosec"}
+  ]
+}

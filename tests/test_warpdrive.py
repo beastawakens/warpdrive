@@ -989,6 +989,104 @@ class SnapshotTests(Base):
         self.assertEqual(sorted(os.listdir(notes)), ['f', 'f.warpdrive-abcd1234', 'f.warpdrive-abcd1234-2'])
 
 
+class ProgressTests(Base):
+    def shown(self):
+        return json.loads(read(wd.progress_path()))
+
+    def test_progress_is_written_updated_and_removed_on_error(self):
+        def move():
+            wd.progress('step', 'Syncing to spark')
+            wd.progress('/r', 'Syncing r')
+            self.assertEqual(self.shown(), {'pid': os.getpid(), 'lines': ['Syncing to spark', 'Syncing r']})
+            wd.progress('/r', 'Copying r: 1 of 2 files')
+            self.assertEqual(self.shown()['lines'], ['Syncing to spark', 'Copying r: 1 of 2 files'])
+            wd.progress('/r', None)
+            self.assertEqual(self.shown()['lines'], ['Syncing to spark'])
+            raise wd.WdError('cut off')
+        with self.assertRaises(wd.WdError):
+            wd.shows_progress(move)()
+        self.assertFalse(os.path.exists(wd.progress_path()))
+
+    def test_go_removes_progress_when_it_fails(self):
+        def ls():
+            self.assertEqual(self.shown()['lines'], ['Resolving sessions'])
+            raise wd.HcError('hc is not running')
+        self.hc.ls = ls
+        with self.assertRaises(wd.HcError):
+            wd.go(self.cfg, ['t1'], hc=self.hc)
+        self.assertFalse(os.path.exists(wd.progress_path()))
+
+    def test_threads_never_leave_a_broken_file(self):
+        def churn(i):
+            for n in range(30):
+                wd.progress(i, f'{i}: {n}')
+                self.assertIsInstance(self.shown()['lines'], list)  # whole JSON every time, never half a write
+            wd.progress(i, None)
+        res, crash = wd.in_parallel(churn, list(range(8)))
+        self.assertEqual([e for _, _, e in res if e], [])
+        self.assertEqual(self.shown()['lines'], [])
+
+    def test_copy_batches(self):
+        self.assertEqual(wd.copy_batches([('a', 1), ('b', 2)]), [['a', 'b']])  # small: one rsync
+        self.assertEqual(wd.copy_batches([]), [[]])
+        many = [(f'f{i}', 1000) for i in range(1200)]
+        self.assertEqual([len(b) for b in wd.copy_batches(many)], [500, 500, 200])
+        big = [(f'f{i}', 1 << 20) for i in range(100)]
+        out = wd.copy_batches(big)
+        self.assertEqual([len(b) for b in out], [8] * 12 + [4])
+        self.assertEqual(sum(out, []), [r for r, _ in big])
+        mixed = [(f'e{i}', 0) for i in range(10_000)] + [(f'b{i}', 10 << 20) for i in range(20)]
+        self.assertLessEqual(len(wd.copy_batches(mixed)), 40)  # 20 by count, then 20 by bytes
+
+    def test_copy_is_counted_in_batches(self):
+        notes = os.path.join(self.work, 'notes')
+        for i in range(1200):
+            write(os.path.join(notes, f'n{i:04}.md'), 'note\n')
+        seen, push = [], wd.push_files
+
+        def counted(*a, **k):
+            seen.append(self.shown()['lines'])
+            return push(*a, **k)
+        with mock.patch.object(wd, 'push_files', counted):
+            manifest = wd.sync_plain(self.cfg, self.remote, notes)
+        self.assertEqual(seen, [['Copying notes: 0 of 1200 files'], ['Copying notes: 500 of 1200 files'],
+                                ['Copying notes: 1000 of 1200 files']])
+        self.assertEqual(len(os.listdir(self.mirror_of(notes))), 1200)
+        self.assertEqual(len(manifest), 1200)
+        self.assertEqual(self.shown()['lines'], [])
+        write(os.path.join(notes, 'n0001.md'), 'changed\n')
+        seen.clear()
+        with mock.patch.object(wd, 'push_files', counted):
+            wd.sync_plain(self.cfg, self.remote, notes)
+        self.assertEqual(seen, [['Copying notes: 0 of 1 files']])  # what the remote has rides along uncounted
+        self.assertEqual(read(os.path.join(self.mirror_of(notes), 'n0001.md')), b'changed\n')
+
+    def test_a_large_copy_notifies_once_per_move(self):
+        a, b = self.make_repo('a'), self.make_repo('b')
+
+        def move(fill, mb):
+            for r in (a, b):
+                write(os.path.join(r, '.env'), fill * 600_000)  # under max_ignored_file_mb (1) each
+            self.cfg['large_copy_mb'] = mb
+            with mock.patch.object(wd, 'notify') as n:
+                wd.shows_progress(lambda: [wd.sync_repo(self.cfg, self.remote, self.hc, r) for r in (a, b)])()
+            return [c.args[1] for c in n.call_args_list]
+        self.assertEqual(move(b'x', 2), [])  # 1.2 MB is under 2 MB
+        self.assertEqual(move(b'y', 1), ['Copying at least 1 MB of ignored files to spark'])  # both repos, one notice
+        self.assertEqual(move(b'y', 1), [])  # the remote has them: nothing to copy
+
+    def test_large_copy_mb_must_be_a_number(self):
+        cfgp = wd.config_path()
+        good = json.loads(read(cfgp))
+        self.assertEqual(wd.load_config()['large_copy_mb'], 100)
+        write(cfgp, json.dumps(dict(good, large_copy_mb=0.5)))
+        self.assertEqual(wd.load_config()['large_copy_mb'], 0.5)
+        for bad in ('100', True, -1, None):
+            write(cfgp, json.dumps(dict(good, large_copy_mb=bad)))
+            with self.assertRaisesRegex(wd.WdError, 'large_copy_mb'):
+                wd.load_config()
+
+
 # ---------------------------------------------------------------- sessions, go and back end to end
 
 

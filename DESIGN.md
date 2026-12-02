@@ -111,7 +111,8 @@ string-mapping the local slug (cwd under a symlinked directory resolves elsewher
   "notify": true,
   "remote_space": "{space}",
   "stay_if_used_remotely": true,
-  "hold_shows_status": false
+  "hold_shows_status": false,
+  "large_copy_mb": 100
 }
 ```
 
@@ -129,6 +130,12 @@ the menu or with `warpdrive back`.
 `hold_shows_status` (default false): the local hold pane drops the agent's status reports (OSC 7501) from
 what `hc attach` shows, so Herdr does not list the pane as a second agent beside the remote one. Set it
 to true to keep them. It must be true or false.
+
+`large_copy_mb` (default 100): when the ignored files a move must copy (go 4f and 5, what the remote
+lacks) add up to more than this many megabytes, go sends one notification saying at least how much and to
+which remote, so someone on phone data knows. The figure counts only the repos and folders whose copy
+has started, so the move may copy more. It does not wait or ask: a closed lid has nobody to answer. It
+must be a number, 0 or more.
 
 `remotes` lists the machines in priority order. Each takes the keys above (`name`, `ssh`,
 `hc_machine`, `home_links`) and may have its own `path_map`; a remote without one uses the
@@ -203,6 +210,14 @@ the lid trigger is paused.
 agreed on at the last transfer, and owner (remote while any remote-owned session uses it).
 It has no remote field: the remote holding a repo is the remote of its remote-owned sessions, and
 a second record of the same fact would need migrating.
+
+`~/.local/state/warpdrive/progress.json` exists only while go or back runs: `{pid, lines}`, where
+lines say what it is doing for the menu bar app, the step first ("Resolving sessions", "Choosing a
+remote", "Interrupting", "Planning", "Syncing to <remote>", "Starting on <remote>", "Stopping here";
+back: "Checking <remote>", "Stopping <tab> on <remote>", "Bringing back <repo>", "Resuming <tab> here"),
+then one line per repo or folder being synced ("Syncing cvml", then "Copying cvml: 40 of 144 files, 60
+of 165 MB"). Threads share one in-memory list behind a lock and rewrite the whole file on each change; the
+command lock means one go or back at a time. go and back remove it when they end, on errors too.
 
 Writes are atomic (write temp file, fsync, rename).
 
@@ -298,7 +313,14 @@ that remote, its sessions stay there, and it exits 1.
       .venv, venv, __pycache__, .pytest_cache, .mypy_cache, .ruff_cache, target, dist, build,
       out, .next, .nuxt, .turbo, .cache, .parcel-cache, coverage, .gradle, .terraform, vendor,
       .bundle, tmp, log, logs, .DS_Store and the rest of REGENERABLE; .dvc/cache too unless .dvc/config sets cache.type symlink) and files over `max_ignored_file_mb` (default 10),
-      log what was dropped, then rsync the rest (-r, --files-from) to the remote repo. Record
+      log what was dropped. Ask the remote for its manifest of the same files (`warpdrive remote
+      ignored`); a file with the same size and sha1 there is not counted. rsync the rest
+      (--files-from) to the remote repo in batches of at most max(500, n/20) files or max(8 MB, total/20),
+      so about 40 at most (20 by count, 20 by bytes), and write the count to the progress file after each (openrsync has no
+      `--info=progress2`, and its other output differs from rsync 3). The files the remote already has
+      go with the first batch, so rsync still sets their times and modes. When the bytes this move
+      copies pass `large_copy_mb`, notify once with the total so far, worded as "at least", since repos
+      and folders that start later are not counted yet. Record
       a manifest (relpath -> size, mtime_ns) in repos.json so back can return edits to them.
    g. Dependencies: after checkout, start `warpdrive remote install-deps RPATH` in its own
       remote terminal (`hc run --on M --bg --name wd-deps-<repo8> --outlive-parent --no-parent --cwd RPATH`),
@@ -311,8 +333,8 @@ that remote, its sessions stay there, and it exits 1.
       lockfile hash matches the one recorded in .git/warpdrive/deps-<name> and the output dir
       exists, and when the tool is missing it logs that and carries on. Config
       `install_deps` (default true) turns it off.
-5. Plain dir: rsync it to the mapped path (same regenerable and size filters); record a
-   manifest (relpath -> size, mtime_ns).
+5. Plain dir: rsync it to the mapped path (same regenerable and size filters, same batches and
+   notice as 4f); record a manifest (relpath -> size, mtime_ns).
 6. Place the session on the remote.
    - claude: remote cwd = map(cwd); `warpdrive remote realpath` (mkdir -p first);
      slug = slug(realpath). Copy the session file to `<remote_dir>/projects/<slug>/<id>.jsonl`,
@@ -515,7 +537,7 @@ while an action runs, because the app would lose track of it.
 ### Menu
 
 The status item shows an SF Symbol (`bolt.horizontal.circle`; `arrow.triangle.2.circlepath.circle`
-while an action runs) and, beside it, the number of sessions away when it is above 0. The app
+while an action or lid command runs) and, beside it, the number of sessions away when it is above 0. The app
 runs `warpdrive list --json` when the menu opens and every 15 s, and `warpdrive history --json
 --limit 15` with it, never two at once. If `list` fails, the header shows its last stderr line; the
 menu does not alert. If only `hc` fails, a second header line says so and the away list still
@@ -546,7 +568,10 @@ waterfall.
 "Open log" opens the file the app's stdout goes to (install.sh: `~/Library/Logs/warpdrive.log`; brew services: Homebrew's `var/log/warpdrive.log`), or `~/Library/Logs/warpdrive.log` when stdout is not a file.
 
 Actions run asynchronously, one at a time; while one runs the menu header says so and every
-action that would start another is disabled. A non-zero exit shows the last 8 lines of output
+action that would start another is disabled. While an action or lid command runs, the app reads
+`~/.local/state/warpdrive/progress.json` every 0.3 s and shows its lines as headers at the end of the
+header block, changing them in place so an open menu stays open. It ignores the file when its `pid`
+is no longer running. A non-zero exit shows the last 8 lines of output
 in an alert, stdout then stderr: warpdrive gives most failure reasons on stdout. "Show in herdr" opens Herdr.app; it does not pick the terminal (`hc` has no focus command).
 
 Commands the app runs: `back ID`, `back --all`, `go [--to=NAME] TERMINAL...`, `go [--to=NAME] --space=NAME`, `sync-config`, `doctor`,
@@ -573,7 +598,7 @@ update", clears the update item and keeps running. The running process is still 
 ### Testing
 
 `WarpDrive --dump-menu [--json-file PATH] [--now TIME]` prints the menu as indented text and exits. With
-`--json-file` it reads `{"list": ..., "history": ..., "update": ...}` (`update` is optional, shaped like `update --check --json`) (see `app/fixtures/`); without, it runs
+`--json-file` it reads `{"list": ..., "history": ..., "update": ..., "busy": ..., "progress": ...}` (`update` is optional, shaped like `update --check --json`; `busy`, optional, is the label of a running action and `progress` is shaped like the progress file) (see `app/fixtures/`); without, it runs
 `warpdrive`. `--now` fixes the clock (for example `2026-11-30T13:30:00+0000`) so the time away is the same on every run. In the dump, `>` marks a submenu, `[x]` a checkmark, `---` a separator, `#` a
 non-clickable line, and `->` the command a click runs. Clicking in the real menu bar is not tested.
 
