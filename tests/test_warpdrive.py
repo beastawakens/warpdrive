@@ -109,6 +109,7 @@ class FakeHc:
         self.terms, self.calls, self.n = {}, [], 100
         self.lock = threading.Lock()  # go starts agents from several threads
         self.start_state = 'live'
+        self.start_status = 'idle'  # status.state a launched agent shows
         self.on_attach = None
         self.machine_state = {}  # hc machine ls; a machine not in it is unknown, so go asks ssh
 
@@ -145,7 +146,7 @@ class FakeHc:
         agent = name and name.startswith('wd-') and not name.startswith('wd-deps')
         app = 'codex' if '--agent codex' in args[-1] else 'claude-code'
         self.add(full, name=name, state=self.start_state, argv=args[-1], keep='--keep' in args, labels=labels,
-                 status={'app': app, 'state': 'idle'} if agent else None)
+                 status={'app': app, 'state': self.start_status} if agent else None)
         return {'address': addr}
 
     def interrupt(self, t):
@@ -166,6 +167,10 @@ class FakeHc:
     def rm(self, t):
         self.calls.append(('rm', t))
         self.terms.pop(t, None)
+
+    def read(self, t):
+        self.calls.append(('read', t))
+        return self.terms[t].get('screen') or f'screen of {t}\n\n'
 
     def label(self, t, labels):
         self.calls.append(('label', t, labels))
@@ -1009,6 +1014,19 @@ class EndToEndTests(Base):
         self.assertEqual(sorted(c[1] for c in self.hc.calls if c[0] == 'rm'), ['spark/t101', 'spark/t102'])
         self.assertFalse([c for c in self.hc.calls if c[0] in ('keep', 'kill')])
         self.assertEqual(g(proj, 'for-each-ref', 'refs/warpdrive/base'), '', 'no pin left for a failed handover')
+
+    def test_blocked_start_logs_the_screen_and_rolls_back(self):
+        proj = self.make_repo('proj')
+        agent, _ = self.claude_session(proj, working=False)
+        self.hc.start_status = 'blocked'
+        self.assertEqual(wd.go(self.cfg, ['t1'], hc=self.hc), 1)
+        self.assertIsNone(agent.poll(), 'the local agent keeps running')
+        self.assertEqual(wd.load_session(SID)['owner'], 'local')
+        logged = read(os.path.join(wd.state_dir(), 'warpdrive.log')).decode()
+        self.assertIn('spark/t102 was waiting for an answer at start (a trust, login or other dialog); its screen:\n'
+                      'screen of spark/t102\n', logged)
+        self.assertNotIn('hc attach', logged, 'the rollback removes the terminal, so nothing is left to attach to')
+        self.assertIn(('rm', 'spark/t102'), self.hc.calls)
 
     def test_account_detection_and_stale_pid(self):
         proj = self.make_repo('proj')
@@ -2261,7 +2279,8 @@ class TrustTests(Base):
     def test_regenerable(self):
         names = wd.REGENERABLE
         for rel, want in (('pkg.egg-info/PKG-INFO', True), ('.yarn/cache/x.zip', True), ('.yarn/releases/y.js', False),
-                          ('_build/dev/lib.beam', True), ('src/.env', False), ('deps/x', False)):
+                          ('_build/dev/lib.beam', True), ('src/.env', False), ('deps/x', False),
+                          ('.dvc/cache/files/md5/7a/0806', True), ('.dvc/config.local', False)):
             with self.subTest(rel):
                 self.assertEqual(wd.is_regenerable(rel, names), want)
         repo = self.make_repo()

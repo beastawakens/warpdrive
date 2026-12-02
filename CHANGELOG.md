@@ -4,6 +4,11 @@ All notable changes to warpdrive are in this file. The format follows [Keep a Ch
 
 ## [Unreleased]
 
+### Changed
+
+- Moving a repo that uses DVC no longer copies `.dvc/cache`. The cache keeps a second copy of every file DVC tracks, so it doubled the data sent; the tracked files themselves are still copied, and `dvc pull` refills the cache on the remote.
+- When an agent fails to start on the remote, the log now holds the last 30 lines of its screen. warpdrive removes the terminal when it rolls back, so the screen was lost, and the message wrongly said to attach to it.
+
 ## [0.4.1] - 2026-12-01
 
 ### Fixed

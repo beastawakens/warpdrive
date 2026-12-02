@@ -39,7 +39,8 @@ REGENERABLE = ['node_modules', '.venv', 'venv', '__pycache__', '.pytest_cache', 
                '.ruff_cache', 'target', 'dist', 'build', 'out', '.next', '.nuxt', '.turbo', '.cache',
                '.parcel-cache', 'coverage', '.gradle', '.terraform', 'vendor', '.bundle', 'tmp', 'log',
                'logs', '.DS_Store', '_build', '.codegraph', '.tox', '.nox', '.direnv', '.svelte-kit',
-               '.angular', 'Pods', 'DerivedData', '.dart_tool', '*.egg-info', '.yarn/cache', '.pnpm-store']
+               '.angular', 'Pods', 'DerivedData', '.dart_tool', '*.egg-info', '.yarn/cache', '.pnpm-store',
+               '.dvc/cache']  # DVC: the workspace copies of tracked files are copied; dvc pull refills its cache
 EXIT_RETRY = 3  # lid open: the remote was not reachable; the menu bar app runs it again later
 NET_TIMEOUT = 900  # backstop for one ssh, rsync or git transfer; ServerAlive catches a dead link sooner
 DEFAULTS = {'agents': ['claude-code', 'codex'], 'return_on_open': True,
@@ -553,6 +554,9 @@ class Hc:
 
     def rm(self, t):
         return self.call('rm', t)
+
+    def read(self, t):
+        return self.call('read', t).get('text', '')
 
     def label(self, t, labels):
         return self.call('label', t, *[f'{k}={v}' for k, v in labels.items()])
@@ -1571,17 +1575,29 @@ def launch(cfg, hc, s, deps):
     while True:
         info = hc.get(t)
         if not info or info.get('state') != 'live':
-            raise WdError(f'{t} ended at start ({(info or {}).get("reason") or "gone"}); see hc read {t}')
+            start_failed(hc, t, f'ended at start ({(info or {}).get("reason") or "gone"})')
         st = info.get('status') or {}
         if st.get('state') == 'error':
-            raise WdError(f'{t} reports an error at start; see hc read {t}')
+            start_failed(hc, t, 'reported an error at start')
         if st.get('state') == 'blocked':
-            raise WdError(f'{t} is blocked (a trust or login dialog?); answer it with hc attach {t}')
+            start_failed(hc, t, 'was waiting for an answer at start (a trust, login or other dialog)')
         if st.get('app') in cfg['agents'] and st.get('state') in ('idle', 'working', 'done'):
             return
         if time.time() > deadline:
-            raise WdError(f'{t} showed no running agent within 15 s; see hc read {t}')
+            start_failed(hc, t, 'showed no running agent within 15 s')
         time.sleep(0.5)
+
+
+def start_failed(hc, t, why):
+    """Log the screen of a remote agent that did not start: the rollback removes its terminal."""
+    try:
+        lines = [l.rstrip() for l in hc.read(t).splitlines() if l.strip()]
+        log(f'{t} {why}; its screen:\n' + '\n'.join(lines[-30:]))
+        where = 'its screen is in the warpdrive log'
+    except WdError as e:
+        log(f'{t} {why}; could not read its screen: {e}')
+        where = 'see the warpdrive log'
+    raise WdError(f'{t} {why}; {where}')
 
 
 def finish_local(hc, s):
