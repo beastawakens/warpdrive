@@ -4,6 +4,8 @@ All notable changes to warpdrive are in this file. The format follows [Keep a Ch
 
 ## [Unreleased]
 
+## [0.4.2] - 2026-12-02
+
 ### Changed
 
 - Moving a repo that uses DVC no longer copies `.dvc/cache`. The cache keeps a second copy of every file DVC tracks, so it doubled the data sent; the tracked files themselves are still copied, and `dvc pull` refills the cache on the remote. A repo whose `.dvc/config` sets `cache.type` to symlink still gets its cache, because its tracked files are links into it.
