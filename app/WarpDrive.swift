@@ -12,6 +12,8 @@ var printOnly = false
 var dumpMenu = false
 var jsonFile: String?
 var nowArg: String?
+/// The CLI reads this afresh on every run, so an edit applies from the next move.
+let configPath = NSString(string: "~/.config/warpdrive/config.json").expandingTildeInPath
 /// The file our stdout goes to: install.sh's agent uses ~/Library/Logs/warpdrive.log, brew services its own var/log.
 let logPath: String = {
     var buf = [CChar](repeating: 0, count: Int(MAXPATHLEN))
@@ -136,7 +138,7 @@ func fromFile(_ path: String) -> Snapshot {
 enum Action {
     case run(label: String, args: [String])
     case showHerdr(terminal: String)
-    case doctor, openLog, quit
+    case doctor, openConfig, openLog, quit
     case checkUpdate, update, updateHelp(how: String)
 }
 struct Item {
@@ -226,6 +228,7 @@ func buildMenu(_ s: Snapshot, busy: String?) -> [Item] {
     }
     m.append(Item(title: "Check for updates", enabled: idle, action: .checkUpdate))
     m.append(Item(title: "Run doctor", enabled: idle, action: .doctor))
+    m.append(Item(title: "Open config", action: .openConfig))
     m.append(Item(title: "Open log", action: .openLog))
     m.append(.sep)
     m.append(Item(title: "Quit WarpDrive", enabled: idle, action: .quit))   // quitting would orphan the running action
@@ -248,6 +251,7 @@ func dump(_ items: [Item], _ depth: Int = 0) {
             case .checkUpdate: line += "  -> warpdrive update --check --json"
             case .update: line += "  -> warpdrive update --yes, then exit 75"
             case .updateHelp(let how): line += "  -> alert: \(updateCommand(how))"
+            case .openConfig: line += "  -> open -t \(configPath)"
             case .openLog: line += "  -> open \(logPath)"
             case .showHerdr(let t): line += "  -> herdr-app do agent.focus --terminal \(t)"
             case .quit, nil: break
@@ -516,6 +520,13 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
         case .update: update()
         case .updateHelp(let how):
             show(how == "brew" ? "Update with Homebrew" : "Update with git", "Run this in Terminal:\n\n\(updateCommand(how))")
+        case .openConfig:
+            // -t: the default text editor, not whatever app claims .json (often Xcode).
+            if FileManager.default.fileExists(atPath: configPath) {
+                Process.launchedProcess(launchPath: "/usr/bin/open", arguments: ["-t", configPath])
+            } else {
+                show("No config yet", "There is no \(configPath). Run this in Terminal to write one, with your remote's ssh name for HOST:\n\nwarpdrive init --remote HOST")
+            }
         case .openLog: NSWorkspace.shared.open(URL(fileURLWithPath: logPath))
         case .showHerdr(let t):
             // Focus the remote agent's pane, then bring Herdr to the front.

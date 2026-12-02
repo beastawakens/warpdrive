@@ -15,7 +15,9 @@ jobs:
           # 3.9 comes from macOS system Python (the macos job): runner images no longer ship 3.9.
           - {os: ubuntu-latest, python: "3.10"}
           - {os: ubuntu-latest, python: "3.12"}
-    runs-on: ${{ matrix.os }}
+    # macOS runs on the owner's Mac (self-hosted runner labelled warpdrive-mac), except for pull requests from
+    # forks: those never run on it, so code from outside cannot run there. GitHub's macOS queue can be long.
+    runs-on: ${{ matrix.os == 'macos-latest' && !github.event.pull_request.head.repo.fork && fromJSON('["self-hosted", "warpdrive-mac"]') || matrix.os }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
@@ -24,14 +26,7 @@ jobs:
           python-version: ${{ matrix.python }}
       - name: Test
         run: make test PYTHON=${{ matrix.python == 'system' && '/usr/bin/python3' || 'python3' }}
-      - name: Build the app and dump the menu
-        if: runner.os == 'macOS'
-        run: |
-          app/build.sh
-          for f in app/fixtures/*.json; do
-            build/WarpDrive.app/Contents/MacOS/WarpDrive --dump-menu --json-file "$f" > /dev/null
-          done
-      - name: Install the release tarball in the Homebrew formula's order
+      - name: Install the release tarball in the Homebrew formula's order, and dump the menu
         if: runner.os == 'macOS'
         # packaging/homebrew/warpdrive.rb builds the app, then bin.install moves the script away.
         run: |
@@ -42,4 +37,7 @@ jobs:
           app/build.sh
           mkdir "$d/bin" && mv warpdrive "$d/bin/"
           test -x build/WarpDrive.app/Contents/MacOS/WarpDrive
+          for f in "$GITHUB_WORKSPACE"/app/fixtures/*.json; do
+            build/WarpDrive.app/Contents/MacOS/WarpDrive --dump-menu --json-file "$f" > /dev/null
+          done
           [ "$(/usr/libexec/PlistBuddy -c 'Print CFBundleVersion' build/WarpDrive.app/Contents/Info.plist)" = "$("$d/bin/warpdrive" --version)" ]

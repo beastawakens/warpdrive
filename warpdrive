@@ -35,7 +35,7 @@ import tty
 import urllib.request
 from concurrent.futures import ThreadPoolExecutor, wait as wait_all
 
-VERSION = '0.5.0'
+VERSION = '0.6.0'
 SCRIPT = os.path.realpath(__file__)
 # Path components (fnmatch patterns; a pattern with "/" matches consecutive components) the remote rebuilds.
 REGENERABLE = ['node_modules', '.venv', 'venv', '__pycache__', '.pytest_cache', '.mypy_cache',
@@ -43,6 +43,7 @@ REGENERABLE = ['node_modules', '.venv', 'venv', '__pycache__', '.pytest_cache', 
                '.parcel-cache', 'coverage', '.gradle', '.terraform', 'vendor', '.bundle', 'tmp', 'log',
                'logs', '.DS_Store', '_build', '.codegraph', '.tox', '.nox', '.direnv', '.svelte-kit',
                '.angular', 'Pods', 'DerivedData', '.dart_tool', '*.egg-info', '.yarn/cache', '.pnpm-store']
+HOLD_START_WAIT = 5  # back: seconds to let the shell start the "warpdrive hold" that go typed
 EXIT_RETRY = 3  # lid open: the remote was not reachable; the menu bar app runs it again later
 NET_TIMEOUT = 900  # backstop for one ssh, rsync or git transfer; ServerAlive catches a dead link sooner
 DEFAULTS = {'agents': ['claude-code', 'codex'], 'return_on_open': True,
@@ -2252,7 +2253,7 @@ def resume_here(cfg, hc, s):
                     f'warpdrive hold {sid} in it, or {" ".join(argv)}')
         return
     if linfo and linfo.get('state') == 'live':
-        deadline = time.time() + 5  # go typed "warpdrive hold" moments ago: give the shell time to start it
+        deadline = time.time() + HOLD_START_WAIT
         while not hold_running(sid) and time.time() < deadline:
             time.sleep(0.2)
         if hold_running(sid):

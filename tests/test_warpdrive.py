@@ -205,6 +205,9 @@ class Base(unittest.TestCase):
         p = mock.patch.dict(os.environ, env)
         p.start()
         self.addCleanup(p.stop)
+        p = mock.patch.object(wd, 'HOLD_START_WAIT', 0)  # no hold ever starts here: waiting for one only costs time
+        p.start()
+        self.addCleanup(p.stop)
         cfg = {'remote': {'name': 'spark', 'ssh': 'local', 'hc_machine': 'spark', 'local_home': self.rhome},
                'path_map': [[self.work, self.mirror]],
                'accounts': [{'name': 'default', 'local_dir': '~/.claude', 'local_json': '~/.claude.json'},
@@ -1112,6 +1115,18 @@ class EndToEndTests(Base):
         self.assertEqual(wd.load_repos()[proj]['owner'], 'local')
         # Bringing back a local session is refused.
         self.assertEqual(wd.back(self.cfg, [SID], hc=self.hc), 1)
+
+    def test_back_waits_for_a_hold_that_starts_late(self):
+        self.hc.add('t1', pid=999999)
+        s = {'id': SID, 'local_terminal': 't1'}
+
+        def start_hold():
+            time.sleep(0.3)
+            write(wd.hold_file(SID), f'{os.getpid()}\n{wd.pid_started(os.getpid())}\n')
+        threading.Thread(target=start_hold).start()
+        with mock.patch.object(wd, 'HOLD_START_WAIT', 3):
+            wd.resume_here(wd.load_config(), self.hc, s)
+        self.assertFalse([c for c in self.hc.calls if c[0] == 'run'], 'the hold resumes it: no second agent')
 
     def test_launch_failure_rolls_back(self):
         proj = self.make_repo('proj')

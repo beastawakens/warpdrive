@@ -4,6 +4,16 @@ All notable changes to warpdrive are in this file. The format follows [Keep a Ch
 
 ## [Unreleased]
 
+## [0.6.0] - 2026-12-02
+
+### Added
+
+- The menu bar app has an Open config item. It opens `~/.config/warpdrive/config.json` in your default text editor, or tells you to run `warpdrive init --remote HOST` if there is no config yet.
+
+### Changed
+
+- `make test` runs each test in its own process, several at once, so the suite takes about 80 seconds on a 10-core Mac and about 110 seconds with 4 at once, instead of about 8 minutes. `make test-serial` runs them one by one. Tests no longer sit out a 5-second wait for a `warpdrive hold` that never starts.
+
 ## [0.5.0] - 2026-12-02
 
 ### Fixed
