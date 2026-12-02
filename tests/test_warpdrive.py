@@ -1116,6 +1116,18 @@ class EndToEndTests(Base):
         # Bringing back a local session is refused.
         self.assertEqual(wd.back(self.cfg, [SID], hc=self.hc), 1)
 
+    def test_back_waits_for_a_hold_that_starts_late(self):
+        self.hc.add('t1', pid=999999)
+        s = {'id': SID, 'local_terminal': 't1'}
+
+        def start_hold():
+            time.sleep(0.3)
+            write(wd.hold_file(SID), f'{os.getpid()}\n{wd.pid_started(os.getpid())}\n')
+        threading.Thread(target=start_hold).start()
+        with mock.patch.object(wd, 'HOLD_START_WAIT', 3):
+            wd.resume_here(wd.load_config(), self.hc, s)
+        self.assertFalse([c for c in self.hc.calls if c[0] == 'run'], 'the hold resumes it: no second agent')
+
     def test_launch_failure_rolls_back(self):
         proj = self.make_repo('proj')
         agent, _ = self.claude_session(proj, working=False)

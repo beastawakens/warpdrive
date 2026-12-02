@@ -542,7 +542,7 @@ to <remote>" per remote, and each terminal is a submenu of "Move to <remote>" it
 There is no "move to whichever is ready" item: a click picks a machine, and the lid does the
 waterfall.
 
-"Open config" opens `~/.config/warpdrive/config.json` in the default text editor (`open -t`), or says to run `warpdrive init` when there is none; warpdrive reads the file on every run, so an edit applies from the next move.
+"Open config" opens `~/.config/warpdrive/config.json` in the default text editor (`open -t`), or says to run `warpdrive init --remote HOST` when there is none; warpdrive reads the file on every run, so an edit applies from the next move.
 "Open log" opens the file the app's stdout goes to (install.sh: `~/Library/Logs/warpdrive.log`; brew services: Homebrew's `var/log/warpdrive.log`), or `~/Library/Logs/warpdrive.log` when stdout is not a file.
 
 Actions run asynchronously, one at a time; while one runs the menu header says so and every

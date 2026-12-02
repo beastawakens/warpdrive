@@ -525,7 +525,7 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
             if FileManager.default.fileExists(atPath: configPath) {
                 Process.launchedProcess(launchPath: "/usr/bin/open", arguments: ["-t", configPath])
             } else {
-                show("No config yet", "There is no \(configPath). Run this in Terminal to write one:\n\nwarpdrive init")
+                show("No config yet", "There is no \(configPath). Run this in Terminal to write one, with your remote's ssh name for HOST:\n\nwarpdrive init --remote HOST")
             }
         case .openLog: NSWorkspace.shared.open(URL(fileURLWithPath: logPath))
         case .showHerdr(let t):
