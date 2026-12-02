@@ -4,6 +4,10 @@ All notable changes to warpdrive are in this file. The format follows [Keep a Ch
 
 ## [Unreleased]
 
+### Changed
+
+- The site's demo shows three machines in priority order: a DGX Spark, a Mac mini and a VPS. Mark one asleep or move it up the list, and the next lid close sends the work to the first one that is ready. If none is ready, the work stays on the Mac. The rest of the site no longer says you have only one other machine.
+
 ## [0.6.0] - 2026-12-02
 
 ### Added

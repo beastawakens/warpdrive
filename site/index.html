@@ -119,6 +119,20 @@ input[type=range]::-moz-range-thumb{width:18px;height:18px;border-radius:50%;bac
 .scale{position:relative;display:flex;justify-content:space-between;font-size:.8rem;color:var(--muted);margin-top:.1rem}
 .scale span:nth-child(2){position:absolute;left:34.6%;transform:translateX(-50%);color:var(--warm);font-weight:600}
 .dial .demo{margin-top:auto;padding-top:1rem}
+.prio{margin-top:1.4rem}
+.prio p{font-size:.85rem;color:var(--muted);margin:0 0 .5rem}
+.rems{list-style:none;margin:0;padding:0;counter-reset:r;display:grid;gap:.4rem}
+.rems li{counter-increment:r;display:flex;align-items:center;gap:.3rem;padding:.35rem .3rem .35rem .4rem;border:1px solid var(--line);border-radius:8px;background:var(--raise)}
+.rems li::before{content:counter(r);flex:none;width:20px;height:20px;border-radius:50%;background:var(--text);color:var(--bg);font:600 .72rem/20px var(--mono);text-align:center}
+.rems li.to{border-color:var(--accent)}
+.rems li.to::before{background:var(--accent);color:var(--accent-ink)}
+.rname{flex:1;min-width:0;font:500 .86rem/1.2 var(--sans)}
+.rname small{display:block;font-size:.74rem;font-weight:400;color:var(--muted)}
+.rems li.to small{color:var(--accent)}
+.rems li.nap .rname{color:var(--muted)}
+.rems .btn{padding:.4rem .45rem;font-size:.8rem;border-radius:6px}
+.rems .btn[aria-pressed=true]{border-color:var(--warm);color:var(--warm)}
+.rems .btn:disabled{opacity:.35;cursor:default;border-color:var(--line-2)}
 .scene{grid-area:scene;position:relative;display:flex;flex-direction:column;min-width:0}
 .sky{position:relative;flex:1;min-height:410px}
 .sky canvas{position:absolute;inset:0;width:100%;height:100%;display:block}
@@ -347,16 +361,22 @@ footer p{margin:0 0 .4rem}
       <input type="range" id="lidRange" min="0" max="130" step="1" value="110" aria-valuetext="110 degrees, open">
       <div class="scale" aria-hidden="true"><span>shut</span><span>45°</span><span>open</span></div>
     </div>
+    <div class="prio">
+      <h3 id="prio-h">Your machines, in order</h3>
+      <p>The work goes to the first one that is ready.</p>
+      <ol class="rems" id="rems" aria-labelledby="prio-h"></ol>
+      <p class="vh" id="remSay" aria-live="polite"></p>
+    </div>
     <div class="demo"><button class="btn ghost" id="demoBtn" type="button" aria-pressed="false">Pause the demo</button></div>
   </div>
 
   <div class="scene">
     <div class="sky">
-      <canvas id="sky" role="img" aria-label="Four crates, for Claude Code, Codex, the git working tree and .env, travel through a warp gate from your MacBook to your other machine. GitHub sends the repository and dependencies straight to the other machine."></canvas>
+      <canvas id="sky" role="img" aria-label="Four crates, for Claude Code, Codex, the git working tree and .env, travel through a warp gate from your MacBook to the first machine in your list that is ready: a DGX Spark, a Mac mini or a VPS. GitHub sends the repository and dependencies straight to that machine."></canvas>
     </div>
     <div class="arrive">
       <div class="tbar"><span><b id="host">remote</b> ~/src/lid-sensor</span><span>Example output</span></div>
-      <ol class="term" id="term" aria-label="Example terminal on the other machine"></ol>
+      <ol class="term" id="term" aria-label="Example terminal on the remote machine"></ol>
       <p class="delivered" id="stamp" aria-hidden="true">Arrived in about 5 seconds</p>
     </div>
   </div>
@@ -400,7 +420,7 @@ footer p{margin:0 0 .4rem}
     <li><div class="ico" aria-hidden="true"><svg viewBox="0 0 26 26"><path d="M9.5 6v14M16.5 6v14"/></svg></div>
       <h3>The agent pauses mid-turn</h3><p>warpdrive interrupts the agent's turn and packs it with your git working tree.</p></li>
     <li><div class="ico" aria-hidden="true"><svg viewBox="0 0 26 26"><ellipse cx="13" cy="13" rx="10" ry="6"/><ellipse cx="13" cy="13" rx="4.5" ry="2.5"/></svg></div>
-      <h3>It carries on elsewhere</h3><p>Your other machine clones the repo, installs dependencies, and the agent carries on where it left off.</p></li>
+      <h3>It carries on elsewhere</h3><p>The first machine in your list that is ready clones the repo, installs dependencies, and the agent carries on where it left off.</p></li>
     <li><div class="ico" aria-hidden="true"><svg viewBox="0 0 26 26"><path d="M3 21h20M6 21 4.5 5"/><path d="M11 13l4-4 4 4M15 9v9"/></svg></div>
       <h3>You open the lid</h3><p>The work comes back to your MacBook, conversation and all.</p></li>
   </ol>
@@ -408,7 +428,7 @@ footer p{margin:0 0 .4rem}
 
 <section class="band" id="moves" aria-labelledby="moves-h">
   <h2 id="moves-h">What moves and what stays</h2>
-  <p class="intro">The other machine fetches what it can for itself. warpdrive only carries what it cannot get, which keeps a move to seconds.</p>
+  <p class="intro">The remote machine fetches what it can for itself. warpdrive only carries what it cannot get, which keeps a move to seconds.</p>
   <div class="manifest">
     <div class="man-top">
       <p class="man-title">Cargo manifest</p>
@@ -420,12 +440,12 @@ footer p{margin:0 0 .4rem}
       <tbody>
         <tr><th scope="row">Running agents: Claude Code and Codex</th><td><span class="how exact">Moved</span>Interrupted mid-turn. They carry on where they left off.</td></tr>
         <tr><th scope="row">Uncommitted, staged and untracked files, and your branch</th><td><span class="how exact">Moved exactly</span>The git working tree arrives as you left it.</td></tr>
-        <tr><th scope="row">The repository</th><td><span class="how self">Fetched there</span>The other machine clones it from GitHub itself.</td></tr>
-        <tr><th scope="row">Dependencies</th><td><span class="how self">Fetched there</span>The other machine installs them itself.</td></tr>
+        <tr><th scope="row">The repository</th><td><span class="how self">Fetched there</span>The remote machine clones it from GitHub itself.</td></tr>
+        <tr><th scope="row">Dependencies</th><td><span class="how self">Fetched there</span>The remote machine installs them itself.</td></tr>
         <tr><th scope="row"><code>.env</code> and other ignored files that cannot be rebuilt</th><td><span class="how copy">Copied</span>There is no other way to get them.</td></tr>
-        <tr><th scope="row">Your Claude settings, hooks, skills and memory</th><td><span class="how copy">Copied</span>When you run <code>sync-config</code>, so the other machine behaves the same.</td></tr>
-        <tr><th scope="row">Plugins</th><td><span class="how self">Fetched there</span>The other machine installs them from their marketplaces.</td></tr>
-        <tr><th scope="row">Your Claude accounts, as many as you use</th><td><span class="how apart">Kept apart</span>Each session moves to the same account on the other machine.</td></tr>
+        <tr><th scope="row">Your Claude settings, hooks, skills and memory</th><td><span class="how copy">Copied</span>When you run <code>sync-config</code>, so the remote machine behaves the same.</td></tr>
+        <tr><th scope="row">Plugins</th><td><span class="how self">Fetched there</span>The remote machine installs them from their marketplaces.</td></tr>
+        <tr><th scope="row">Your Claude accounts, as many as you use</th><td><span class="how apart">Kept apart</span>Each session moves to the same account on the remote machine.</td></tr>
       </tbody>
     </table>
     <div class="sign"><span>Carrier: Space Movers</span><span>Terminals run by Herdr</span></div>
@@ -453,8 +473,8 @@ footer p{margin:0 0 .4rem}
     <div class="label">
       <svg class="glyph" viewBox="0 0 36 36" aria-hidden="true"><rect x="3" y="9" width="8" height="18" rx="2"/><rect x="14" y="9" width="8" height="18" rx="2"/><rect x="25" y="9" width="8" height="18" rx="2"/></svg>
       <h3>Every account stays separate</h3>
-      <p>warpdrive supports multiple Claude accounts. Each session moves to the same account on the other machine, so nothing crosses over.</p>
-      <p>Run <code>sync-config</code> and it copies your Claude settings, hooks, skills and memory, and the other machine installs the same plugins.</p>
+      <p>warpdrive supports multiple Claude accounts. Each session moves to the same account on the remote machine, so nothing crosses over.</p>
+      <p>Run <code>sync-config</code> and it copies your Claude settings, hooks, skills and memory, and the remote machine installs the same plugins.</p>
     </div>
   </div>
 </section>
@@ -509,7 +529,7 @@ footer p{margin:0 0 .4rem}
     <p class="cmdcap" aria-live="polite" id="copied"></p>
   </div>
   <p class="intro">warpdrive updates itself: choose Check for updates in the menu bar. A Homebrew install updates with <code>brew upgrade warpdrive</code>.</p>
-  <p class="intro">Then follow the <a href="https://github.com/beastawakens/warpdrive">setup guide on GitHub</a> to connect your other machine.</p>
+  <p class="intro">Then follow the <a href="https://github.com/beastawakens/warpdrive">setup guide on GitHub</a> to connect your other machines.</p>
 </section>
 
 <section class="band" id="faq" aria-labelledby="faq-h">
@@ -531,12 +551,12 @@ footer p{margin:0 0 .4rem}
       <div class="ans"><p>Only for as long as the handover takes. warpdrive starts when the lid passes 45 degrees and holds off sleep until the work has moved, which took about 5 seconds for an agent in the middle of a task, measured on one Mac to a DGX Spark over Tailscale. Then your Mac sleeps.</p></div>
     </details>
     <details>
-      <summary>What can the other machine be?</summary>
-      <div class="ans"><p>Another machine you own, such as a DGX Spark, a Mac mini or a VPS. It clones your repository from GitHub and installs dependencies itself. Run <code>warpdrive sync-config</code> and it copies your Claude setup across, so it behaves the same. Each session runs under the same Claude account there.</p></div>
+      <summary>What can the other machines be?</summary>
+      <div class="ans"><p>Any machines you own, such as a DGX Spark, a Mac mini or a VPS. List them in order of preference. When you close the lid, warpdrive sends the work to the first one that is ready, and skips any that are asleep or cannot be reached. If none is ready, nothing moves.</p><p>Each machine clones your repository from GitHub and installs dependencies itself. Run <code>warpdrive sync-config</code> and it copies your Claude setup across, so it behaves the same. Each session runs under the same Claude account there.</p></div>
     </details>
     <details>
       <summary>Which agents does it move?</summary>
-      <div class="ans"><p>Claude Code and Codex. warpdrive interrupts the agent's turn, and the agent carries on where it left off on the other machine.</p></div>
+      <div class="ans"><p>Claude Code and Codex. warpdrive interrupts the agent's turn, and the agent carries on where it left off on the remote machine.</p></div>
     </details>
   </div>
 </section>
@@ -605,9 +625,9 @@ const OUT = [
   [0.02, 'Holding off sleep until the move is done.'],
   [0.1, "Interrupting the agent's turn. It will pick up where it left off."],
   [0.28, 'Packing the git tree: uncommitted, staged and untracked files, plus the branch.'],
-  [0.45, 'Your other machine is cloning from GitHub and installing dependencies itself.'],
+  [0.45, 'Your {m} is cloning from GitHub and installing dependencies itself.'],
   [0.62, 'Copying .env and the ignored files that cannot be rebuilt.'],
-  [1, 'The agent carries on, now on your other machine. Sleep released.']
+  [1, 'The agent carries on, now on your {m}. Sleep released.']
 ];
 const BACK = [
   [1, 'Lid open. Bringing everything home.'],
@@ -623,6 +643,18 @@ const TERM = [
   [1, '<span class="c">✓</span> 42 tests passed']
 ];
 
+/* remotes in priority order: a lid close sends the work to the first that is ready */
+const REM = [['DGX Spark', 'spark'], ['Mac mini', 'mini'], ['VPS', 'vps']].map(([name, host]) => ({ name, host, asleep: false }));
+let dest = REM[0], stuck = false; // dest stays fixed from lid close until the work is home
+const pick = () => REM.find(m => !m.asleep);
+const shown = () => mode === 'home' ? pick() : dest;
+function route(d) { // the log line for the waterfall
+  if (!d) return 'No machine in your list is ready, so nothing moves. The work stays on your MacBook.';
+  const skipped = REM.slice(0, REM.indexOf(d)).map(m => m.name);
+  return skipped.length ? 'Your ' + skipped.join(' and ') + (skipped.length > 1 ? ' are' : ' is') + ' asleep, so the work goes to your ' + d.name + ', next in your list.'
+    : 'Your ' + d.name + ' is first in your list and ready.';
+}
+
 const log = $('log');
 function say(text, secs) { // secs from progress, so the log reads the same with or without motion
   const li = document.createElement('li');
@@ -635,9 +667,14 @@ function say(text, secs) { // secs from progress, so the log reads the same with
 
 function setAngle(a) {
   angle = a;
-  if (a <= T && (mode === 'home' || mode === 'back')) {
-    if (mode === 'home') { log.textContent = ''; bigJump = !demo || autoJumps < 2; if (demo) autoJumps++; }
-    mode = 'out'; if (prog === 0) say(OUT[0][1]);
+  if (a > T) stuck = false;
+  if (a <= T && mode === 'home' && !stuck) {
+    const d = pick();
+    log.textContent = ''; say(OUT[0][1]); say(route(d));
+    if (d) { dest = d; $('host').textContent = d.host; bigJump = !demo || autoJumps < 2; if (demo) autoJumps++; mode = 'out'; }
+    else stuck = true; // as in warpdrive: with no machine ready, nothing is handed over
+  } else if (a <= T && mode === 'back') {
+    mode = 'out';
   } else if (a > T && (mode === 'away' || mode === 'out')) {
     mode = 'back'; say(BACK[0][1], (1 - prog) * DUR / 1000);
   }
@@ -668,7 +705,7 @@ function crossings(list, from, to) {
     if (txt === '@') say($('edited').checked
       ? 'You changed the Mac copy, so the remote work comes back on its own git branch. Your edits win.'
       : 'No changes on the Mac while you were away. Work lands on your branch.', secs);
-    else say(txt, secs);
+    else say(txt.replace('{m}', dest.name), secs);
   }
 }
 
@@ -685,7 +722,7 @@ let lastStatus = '', lastTerm = '';
 const RING = 163.4;
 function paintTelemetry() {
   const moving = mode === 'out' || mode === 'back';
-  const st = mode === 'home' ? 'All work is on your MacBook' : mode === 'out' ? 'Handover under way' : mode === 'away' ? 'Working on your other machine' : 'Coming home';
+  const st = mode === 'home' ? 'All work is on your MacBook' : mode === 'out' ? 'Handover under way' : mode === 'away' ? 'Working on your ' + dest.name : 'Coming home';
   if (st !== lastStatus) { $('status').textContent = st; lastStatus = st; }
   $('rAgent').textContent = mode === 'home' ? 'Working on MacBook' : mode === 'away' ? 'Working elsewhere' : mode === 'out' ? 'Paused, packing' : 'Paused, travelling';
   $('barFill').style.width = (prog * 100).toFixed(1) + '%';
@@ -700,12 +737,12 @@ function paintTelemetry() {
   $('ringCap').textContent = mode === 'out' ? 'Sleep on hold' : angle <= 3 ? 'Mac asleep' : 'Sleep allowed';
   $('hold').classList.toggle('on', mode === 'out');
   $('stamp').classList.toggle('on', mode === 'away');
-  paintTerm();
+  paintTerm(); paintRems();
 }
 
 function paintTerm() {
   let lines;
-  if (mode === 'home') lines = [movedOnce ? '<span class="dim">Session went home to your MacBook. Close the lid to send it again.</span>' : '<span class="dim">Waiting for a session. Close the lid to send one.</span>'];
+  if (mode === 'home') lines = [stuck ? '<span class="dim">No machine in your list is ready, so the session stays on your MacBook.</span>' : movedOnce ? '<span class="dim">Session went home to your MacBook. Close the lid to send it again.</span>' : '<span class="dim">Waiting for a session. Close the lid to send one.</span>'];
   else if (mode === 'out' || mode === 'away') { lines = TERM.filter(([p]) => prog >= p).map(l => l[1]); if (!lines.length) lines = ['<span class="dim">Incoming from your MacBook…</span>']; }
   else {
     lines = TERM.map(l => l[1]).concat('<span class="m">warpdrive</span> lid opened on your MacBook, sending this session home');
@@ -735,14 +772,14 @@ const rgba = (c, a) => 'rgba(' + c + ',' + a + ')';
 
 function geo() {
   const s = Math.max(.6, Math.min(W / 720, H / 440));
-  const r = Math.min(H * .15, W * .12);
+  const r = Math.min(H * .15, W * .12), rr = r * .62;
   const cy = H * .72;
-  const L = Math.max(r + 40, W * .18), Rx = Math.min(W - r - 40, W * .82);
-  return { s, r, cy, L, Rx, cx: W * .5, wy: H * .4 };
+  const L = Math.max(r + 40, W * .18), Rx = Math.min(W - rr - 14, W * .88), x0 = W * .48;
+  return { s, r, rr, cy, L, Rx, cx: W * .5, wy: H * .4, rx: k => x0 + (Rx - x0) * k / 2 };
 }
 function slot(g, i, right) { // crates sit stacked two by two on top of each machine
-  const sc = crateScale(g), x = right ? g.Rx : g.L;
-  return [x + (i % 2 ? 23 : -23) * sc, g.cy - g.r - (i < 2 ? 36 : 12) * sc];
+  const sc = crateScale(g), x = right ? g.rx(REM.indexOf(dest)) : g.L, top = right ? g.rr : g.r;
+  return [x + (i % 2 ? 23 : -23) * sc, g.cy - top - (i < 2 ? 36 : 12) * sc];
 }
 const crateScale = g => Math.max(.8, g.s * (W > 640 ? 1.25 : 1.05));
 function crateP(i) { const st = i * .12; return Math.max(0, Math.min(1, (prog - st) / .64)); }
@@ -761,15 +798,24 @@ function machine(x, y, r, name, asleep, laptop, sub) { // a machine: a body insi
   ctx.beginPath(); ctx.arc(x, y, r, 0, 6.283); ctx.stroke(); ctx.setLineDash([]);
   ctx.fillStyle = P.fill; ctx.lineWidth = 1.5;
   ctx.beginPath(); ctx.arc(x, y, r * .55, 0, 6.283); ctx.fill(); ctx.stroke();
-  const u = r * .2; // line glyph: a laptop, or a two-unit box for the other machine
+  const u = r * .2; // line glyph: a laptop, or a two-unit box for a remote
   ctx.strokeStyle = P.muted; ctx.lineCap = 'round'; ctx.lineJoin = 'round'; ctx.beginPath();
   if (laptop) { ctx.roundRect(x - u * 1.1, y - u * .9, u * 2.2, u * 1.4, u * .15); ctx.moveTo(x - u * 1.5, y + u * .8); ctx.lineTo(x + u * 1.5, y + u * .8); }
   else { ctx.roundRect(x - u * 1.3, y - u * .95, u * 2.6, u * .85, u * .15); ctx.roundRect(x - u * 1.3, y + u * .1, u * 2.6, u * .85, u * .15); ctx.moveTo(x + u * .7, y - u * .52); ctx.lineTo(x + u * .9, y - u * .52); ctx.moveTo(x + u * .7, y + u * .52); ctx.lineTo(x + u * .9, y + u * .52); }
   ctx.stroke();
   ctx.restore();
   const ly = Math.min(H - (sub ? 26 : 10), y + r + 20);
-  label(asleep ? name + ', asleep' : name, x, ly, 13 + r * .03, asleep ? P.muted : P.text, 'center', 600);
+  label(name, x, ly, 11 + r * .06, asleep ? P.muted : P.text, 'center', 600);
   if (sub) label(sub, x, ly + 17, 11 + r * .02, P.muted, 'center', 400);
+}
+
+function badge(x, y, r, n, hot, asleep) { // the priority number on a remote's orbit; the one that gets the work is lit
+  ctx.save(); ctx.globalAlpha = asleep ? .45 : 1;
+  if (hot) { ctx.strokeStyle = rgba(P.acc, 1); ctx.lineWidth = 1.6; ctx.setLineDash([2, 5]); ctx.beginPath(); ctx.arc(x, y, r, 0, 6.283); ctx.stroke(); ctx.setLineDash([]); }
+  const bx = x - r * .72, by = y - r * .72, br = Math.max(8, r * .22);
+  ctx.fillStyle = hot ? rgba(P.acc, 1) : P.text; ctx.beginPath(); ctx.arc(bx, by, br, 0, 6.283); ctx.fill();
+  ctx.fillStyle = P.bg; ctx.font = '600 ' + Math.round(br * 1.2) + 'px ' + MONO; ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
+  ctx.fillText(n, bx, by + .5); ctx.restore();
 }
 
 function gate(x, y, s, t, w) { // the warp gate: thin rings that spin up during a move
@@ -791,8 +837,8 @@ function gate(x, y, s, t, w) { // the warp gate: thin rings that spin up during 
 function github(g, t) {
   const s = Math.max(.75, g.s);
   const x = Math.min(W - 40 * s, g.Rx + g.r * .9), y = Math.max(52, H * .15);
-  const to = [g.Rx, g.cy - g.r - 6];
-  // dotted beam: GitHub sends the repo and dependencies straight to the other machine
+  const to = [g.rx(REM.indexOf(dest)), g.cy - g.rr - 6];
+  // dotted beam: GitHub sends the repo and dependencies straight to the remote
   const beam = mode === 'out' ? seg(prog, .4, .5) : mode === 'away' ? 1 : mode === 'back' ? seg(prog, .6, .9) * .5 : 0;
   if (beam > 0) {
     ctx.save(); ctx.globalAlpha = beam; ctx.strokeStyle = rgba(P.acc, 1); ctx.lineWidth = 2; ctx.lineCap = 'round';
@@ -847,8 +893,12 @@ function draw(t) {
   }
   gate(g.cx, g.wy, g.s, t, warp);
   github(g, t);
-  machine(g.L, g.cy, g.r, 'Your MacBook', angle <= 3, true);
-  machine(g.Rx, g.cy, g.r, 'Your other machine', false, false, 'DGX Spark, Mac mini or VPS');
+  machine(g.L, g.cy, g.r, 'Your MacBook', angle <= 3, true, angle <= 3 ? 'asleep' : '');
+  const on = shown();
+  REM.forEach((m, k) => {
+    machine(g.rx(k), g.cy, g.rr, m.name, m.asleep, false, m.asleep ? 'asleep' : m === on ? 'first ready' : '');
+    badge(g.rx(k), g.cy, g.rr, k + 1, m === on, m.asleep);
+  });
   const sc = crateScale(g);
   for (let i = 0; i < N; i++) {
     const p = crateP(i), A = slot(g, i, false), B = slot(g, i, true), Wm = [g.cx, g.wy];
@@ -944,7 +994,7 @@ function frame(now) {
   if (!reduced) requestAnimationFrame(frame); else looping = false;
 }
 function runDemo(dt) {
-  if (demoStep === 'closing') { setAngle(Math.max(0, angle - dt * .04)); if (angle === 0 && mode === 'away') { demoStep = 'wait'; demoWait = 3200; } }
+  if (demoStep === 'closing') { setAngle(Math.max(0, angle - dt * .04)); if (angle === 0 && (mode === 'away' || stuck)) { demoStep = 'wait'; demoWait = 3200; } }
   else if (demoStep === 'wait') { demoWait -= dt; if (demoWait <= 0) demoStep = 'opening'; }
   else if (demoStep === 'opening') { setAngle(Math.min(110, angle + dt * .06)); if (angle === 110 && mode === 'home') { demoStep = 'rest'; demoWait = 3000; } }
   else if (demoStep === 'rest') { demoWait -= dt; if (demoWait <= 0) demoStep = 'closing'; }
@@ -961,6 +1011,45 @@ function setDemo(on) {
 }
 $('demoBtn').addEventListener('click', () => setDemo(!demo));
 $('lidRange').addEventListener('input', e => { if (demo) setDemo(false); setAngle(+e.target.value); });
+// the priority list: buttons to move a machine up and to mark it asleep
+const remList = $('rems');
+for (const m of REM) {
+  const li = m.li = document.createElement('li');
+  li.innerHTML = '<span class="rname">' + m.name + '<small></small></span>' +
+    '<button type="button" class="btn ghost" title="Move up" aria-label="Move ' + m.name + ' up">↑</button>' +
+    '<button type="button" class="btn ghost" aria-pressed="false" aria-label="Asleep: ' + m.name + '">Asleep</button>';
+  const [up, nap] = li.querySelectorAll('button');
+  up.addEventListener('click', () => {
+    const k = REM.indexOf(m);
+    REM.splice(k - 1, 0, REM.splice(k, 1)[0]);
+    REM.forEach(n => remList.appendChild(n.li));
+    (k === 1 ? nap : up).focus(); // moving the node drops focus, and at the top this button is disabled
+    remsChanged(m.name + ' is now number ' + k + '. ');
+  });
+  nap.addEventListener('click', () => {
+    m.asleep = !m.asleep; nap.setAttribute('aria-pressed', String(m.asleep));
+    remsChanged(m.name + (m.asleep ? ' is asleep. ' : ' is awake. '));
+  });
+  remList.appendChild(li);
+}
+let lastRems = '';
+function paintRems() {
+  const on = shown(), key = mode + REM.map(m => m.name + m.asleep + (m === on)).join();
+  if (key === lastRems) return;
+  lastRems = key;
+  REM.forEach((m, k) => {
+    m.li.classList.toggle('to', m === on); m.li.classList.toggle('nap', m.asleep);
+    m.li.querySelector('small').textContent = m === on ? (mode === 'home' ? 'Gets the work' : 'Has the work') : m.asleep ? 'Asleep' : 'Ready';
+    m.li.querySelector('button').disabled = k === 0;
+  });
+}
+function remsChanged(what) {
+  const d = pick();
+  $('remSay').textContent = what + (d ? 'The next move goes to your ' + d.name + '.' : 'No machine is ready, so nothing will move.');
+  if (reduced && angle <= T) { mode = 'home'; prog = 0; stuck = false; setAngle(angle); } // the calm version shows a finished handover, so redo it
+  paintRems(); draw(performance.now());
+}
+
 $('edited').addEventListener('change', e => { $('miniBranch').hidden = !e.target.checked; paintTerm(); });
 document.querySelectorAll('.copy').forEach(b => b.addEventListener('click', async () => {
   const code = $(b.dataset.for), txt = code.textContent;
