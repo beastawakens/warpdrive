@@ -10,7 +10,7 @@ All notable changes to warpdrive are in this file. The format follows [Keep a Ch
 
 ### Changed
 
-- The pane that `warpdrive hold` runs in no longer counts as a second working agent in Herdr. It now removes the agent's status reports from what it shows. Set `hold_shows_status` to `true` in the config to keep the old behaviour.
+- The pane that `warpdrive hold` runs in no longer counts as a second working agent in Herdr. It now removes the agent's status reports from what it shows. Set `hold_shows_status` to `true` in the config to keep the old behaviour. If `hc` cannot start in that pane, warpdrive now says so instead of closing it without a word.
 
 ## [0.4.2] - 2026-12-02
 

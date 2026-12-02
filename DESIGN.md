@@ -371,11 +371,12 @@ Loop:
    exactly one of them starts the agent; exec releases the lock.
 2. Print one line naming the session's remote ("Running on spark as spark/t9. Ctrl+ to detach.") and run
    `hc attach <remote terminal>`. The user sees and can drive the remote agent in the same pane.
-   Unless `hold_shows_status` is true (and when stdin or stdout is not a terminal), attach runs on a
+   Unless `hold_shows_status` is true (or when stdin or stdout is not a terminal), attach runs on a
    pty of its own that copies bytes both ways, passes the window size on, and removes OSC 7501
    reports (`ESC ] 7501 ; state=working` ended by BEL or `ESC \`). Nothing else is changed, so
-   Ctrl+\ still detaches. A report cut by a read waits up to 50 ms for its end, and a start with no
-   end within 1024 bytes passes through.
+   Ctrl+\ still detaches. A lone ESC, or a start cut before `ESC ] 7501 ;`, waits up to 50 ms from when it
+   arrived. Once `ESC ] 7501 ;` has arrived the proxy waits for the end however long it takes, and a
+   start with no end within 1024 bytes passes through.
 3. When attach returns: reload state. If owner is local, go to 1. If the remote terminal is
    finished, run back for this id, then go to 1. If the attach ended because the user
    detached, ask "b = bring back here, a = attach again, q = leave it on <remote>" (default a

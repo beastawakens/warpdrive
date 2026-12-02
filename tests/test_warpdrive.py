@@ -11,6 +11,7 @@ import io
 import importlib.util
 import json
 import os
+import select
 import shutil
 import stat
 import subprocess
@@ -324,6 +325,52 @@ class StatusFilterTests(unittest.TestCase):
 
 
 class RunWithoutStatusTests(unittest.TestCase):
+    def proxy(self, argv, during=None):
+        """Output of run_without_status(argv) as seen on the outer terminal, and its exit code."""
+        import pty
+        pid, master = pty.fork()
+        if pid == 0:
+            code = 99
+            try:
+                code = wd.run_without_status(argv)
+            finally:
+                os._exit(code)
+        out = b''
+        if during:
+            out += during(master)
+        while True:
+            try:
+                data = os.read(master, 4096)
+            except OSError:
+                break
+            if not data:
+                break
+            out += data
+        _, status = os.waitpid(pid, 0)
+        return out, os.waitstatus_to_exitcode(status)
+
+    def test_a_report_ended_late_still_goes(self):
+        out, code = self.proxy(['sh', '-c', r"printf '\033]7501;state=working'; sleep 0.4; printf '\007ok'"])
+        self.assertEqual((out, code), (b'ok', 0))
+
+    def test_keys_do_not_hold_back_a_lone_escape(self):
+        def type_keys(master):
+            time.sleep(0.1)  # let the proxy go raw
+            seen, end = b'', time.monotonic() + 0.5
+            while time.monotonic() < end and b'\x1b' not in seen:
+                os.write(master, b'k')
+                if select.select([master], [], [], 0.02)[0]:
+                    seen += os.read(master, 4096)
+            self.seen = seen
+            return seen
+        self.proxy(['sh', '-c', r"stty -echo; sleep 0.2; printf '\033'; sleep 1"], during=type_keys)
+        self.assertIn(b'\x1b', self.seen)  # before the keys stopped
+
+    def test_a_missing_program_says_so(self):
+        out, code = self.proxy(['warpdrive-no-such-program'])
+        self.assertEqual(code, 127)
+        self.assertIn(b'warpdrive: cannot run warpdrive-no-such-program', out)
+
     def test_a_key_after_the_child_closes_its_end_ends_cleanly(self):
         import pty
         pid, master = pty.fork()
@@ -2140,8 +2187,12 @@ class MultiRemoteTests(Base):
         self.assertEqual(wd.go(self.cfg, ['t1'], hc=self.hc), 0)
         self.addCleanup(os.chdir, os.getcwd())
         self.hc.on_attach = lambda t: self.hc.terms[t].update(state='finished')
-        with mock.patch.object(wd.os, 'execvpe', side_effect=KeyError):
-            with self.assertRaises(KeyError):
+
+        class Exec(Exception):
+            pass
+
+        with mock.patch.object(wd.os, 'execvpe', side_effect=Exec):
+            with self.assertRaises(Exec):
                 wd.hold(self.cfg, SID, hc=self.hc)
         return self.hc.attach_keep_status
 

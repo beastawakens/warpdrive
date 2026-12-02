@@ -576,10 +576,23 @@ class Hc:
 
 
 HC = Hc()
+
+
+SHELLS = {'zsh', 'bash', 'fish', 'sh', 'dash', 'ksh', 'tcsh', 'nu'}
+HERDR_APP = 'herdr-app'  # the Herdr desktop app's CLI; tests point it elsewhere
+
+
+def qualify(machine, addr):
+    return addr if '/' in addr else f'{machine}/{addr}'
+
+
+# ---------------------------------------------------------------- hc status filter (hold pane)
 # OSC 7501 is how an agent tells herdr-core its state: ESC ] 7501 ; state=working BEL (or ESC \ ends it).
 OSC_7501 = re.compile(rb'\x1b\]7501;[^\x07\x1b]*(?:\x07|\x1b\\)')
 OSC_7501_CUT = re.compile(rb'\x1b(?:\]7501;[^\x07\x1b]*\x1b?|\](?:7(?:5(?:0(?:1)?)?)?)?)?$')
 CARRY_MAX = 1024
+CARRY_WAIT = 0.05  # seconds a lone ESC waits for the rest of a report
+OSC_7501_START = b'\x1b]7501;'
 
 
 def strip_status(buf):
@@ -597,6 +610,8 @@ def run_without_status(argv):
     if pid == 0:
         try:
             os.execvp(argv[0], argv)
+        except OSError as e:
+            os.write(2, f'warpdrive: cannot run {argv[0]}: {e}\n'.encode())
         finally:
             os._exit(127)
 
@@ -608,14 +623,21 @@ def run_without_status(argv):
         while data:
             data = data[os.write(to, data):]
 
-    saved, old_winch, carry, watch = termios.tcgetattr(0), signal.signal(signal.SIGWINCH, size), b'', [0, fd]
-    size()
-    tty.setraw(0)
+    old_winch = signal.getsignal(signal.SIGWINCH)
+    saved = None
+    carry, watch, deadline = b'', [0, fd], 0
     try:
+        saved = termios.tcgetattr(0)
+        signal.signal(signal.SIGWINCH, size)
+        size()
+        tty.setraw(0)
         while True:
             # A lone ESC may start a report: wait briefly for the rest, then let it through.
-            ready = select.select(watch, [], [], 0.05 if carry else None)[0]
-            if not ready:
+            # Once the whole start has arrived it is a report: wait for the end however long it takes.
+            maybe = carry and not carry.startswith(OSC_7501_START)
+            wait = max(0, deadline - time.monotonic()) if maybe else None
+            ready = select.select(watch, [], [], wait)[0]
+            if maybe and fd not in ready and time.monotonic() >= deadline:
                 put(1, carry)
                 carry = b''
             if 0 in ready:
@@ -633,21 +655,19 @@ def run_without_status(argv):
                     data = b''
                 if not data:
                     break
+                if not carry:
+                    deadline = time.monotonic() + CARRY_WAIT
                 out, carry = strip_status(carry + data)
                 put(1, out)
         put(1, carry)
     finally:
-        termios.tcsetattr(0, termios.TCSADRAIN, saved)
-        signal.signal(signal.SIGWINCH, old_winch)
+        if saved:
+            termios.tcsetattr(0, termios.TCSADRAIN, saved)
+        if old_winch is not None:
+            signal.signal(signal.SIGWINCH, old_winch)
         os.close(fd)
         status = os.waitpid(pid, 0)[1]
     return os.waitstatus_to_exitcode(status)
-SHELLS = {'zsh', 'bash', 'fish', 'sh', 'dash', 'ksh', 'tcsh', 'nu'}
-HERDR_APP = 'herdr-app'  # the Herdr desktop app's CLI; tests point it elsewhere
-
-
-def qualify(machine, addr):
-    return addr if '/' in addr else f'{machine}/{addr}'
 
 
 # ---------------------------------------------------------------- processes
