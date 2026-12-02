@@ -192,6 +192,8 @@ make test
 make test PYTHON=/usr/bin/python3
 ```
 
+`make test` runs each test in its own process, as many at once as the machine has cores (`JOBS=4 make test` to change that). `make test-serial` runs them one by one in a single process, which is easier to follow when a test fails.
+
 The tests need git 2.28 or later and no network. They run the remote side in a temp folder (`remote.ssh = "local"`) and stand in for Herdr with a fake.
 
 ## Licence

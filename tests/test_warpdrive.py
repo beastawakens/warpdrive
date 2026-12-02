@@ -205,6 +205,9 @@ class Base(unittest.TestCase):
         p = mock.patch.dict(os.environ, env)
         p.start()
         self.addCleanup(p.stop)
+        p = mock.patch.object(wd, 'HOLD_START_WAIT', 0)  # no hold ever starts here: waiting for one only costs time
+        p.start()
+        self.addCleanup(p.stop)
         cfg = {'remote': {'name': 'spark', 'ssh': 'local', 'hc_machine': 'spark', 'local_home': self.rhome},
                'path_map': [[self.work, self.mirror]],
                'accounts': [{'name': 'default', 'local_dir': '~/.claude', 'local_json': '~/.claude.json'},
