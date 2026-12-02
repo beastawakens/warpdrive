@@ -82,6 +82,8 @@ struct Snapshot {
     var away: [Away] = [], spaces: [Space] = [], history: [Event] = []
     var error: String?     // list failed: nothing to show
     var hcError: String?   // only hc failed: away rows come from state files, "here" is empty
+    var progress: [String] = []   // what a running go or back is doing (the app keeps it between refreshes)
+    var busy: String?      // --dump-menu only: the fixture's running action
 }
 
 // warpdrive writes times as 2026-11-30T13:02:00+0000
@@ -130,7 +132,20 @@ func fetch() -> Snapshot {
 func fromFile(_ path: String) -> Snapshot {
     guard let d = FileManager.default.contents(atPath: path), let j = (try? JSONSerialization.jsonObject(with: d)) as? [String: Any]
     else { fail("cannot read JSON from \(path)") }
-    return parse(list: j["list"], history: j["history"], update: j["update"])
+    var s = parse(list: j["list"], history: j["history"], update: j["update"])
+    s.progress = progressLines(j["progress"]); s.busy = j["busy"] as? String
+    return s
+}
+
+/// go and back write {"pid", "lines"} here while they run and remove it when they end.
+let progressPath = NSString(string: "~/.local/state/warpdrive/progress.json").expandingTildeInPath
+func progressLines(_ j: Any?) -> [String] { ((j as? [String: Any])?["lines"] as? [Any] ?? []).compactMap { $0 as? String } }
+func readProgress() -> [String] {
+    guard let d = FileManager.default.contents(atPath: progressPath),
+          let j = (try? JSONSerialization.jsonObject(with: d)) as? [String: Any], let pid = (j["pid"] as? NSNumber)?.int32Value,
+          kill(pid, 0) == 0 || errno == EPERM   // a move killed outside its control leaves the file behind
+    else { return [] }
+    return progressLines(j)
 }
 
 // ---- Menu model: plain data, so --dump-menu can print what the real menu will show
@@ -149,6 +164,7 @@ struct Item {
     var checked = false
     var action: Action?
     var children: [Item] = []
+    var tag = 0
     static let sep = Item(kind: .separator)
     static func header(_ t: String) -> Item { Item(kind: .header, title: t, enabled: false) }
 }
@@ -169,10 +185,12 @@ func buildMenu(_ s: Snapshot, busy: String?) -> [Item] {
     if let e = s.error { m.append(.header("warpdrive: \(e)")) }
     else { m.append(.header("\(s.remotes.joined(separator: ", ")): \(s.away.count) away · lid trigger \(s.lidTrigger ? "on" : "off")")) }
     if let e = s.hcError { m.append(.header("herdr: \(e)")) }
-    if let b = busy { m.append(.header("Working: \(b)...")) }
-    let idle = busy == nil
     let up = s.update.flatMap { $0.available ? $0 : nil }
     if let u = up { m.append(.header("Update available: v\(u.latest)")) }
+    if let b = busy { m.append(.header("Working: \(b)...")) }
+    let idle = busy == nil
+    // Last in the header block: the app swaps these in place, just before the first separator.
+    for l in s.progress { var i = Item.header(l); i.tag = progressTag; m.append(i) }
 
     // One section per machine with sessions on it, in priority order, then any no longer in config.
     m.append(.sep)
@@ -234,6 +252,8 @@ func buildMenu(_ s: Snapshot, busy: String?) -> [Item] {
     m.append(Item(title: "Quit WarpDrive", enabled: idle, action: .quit))   // quitting would orphan the running action
     return m
 }
+
+let progressTag = 1
 
 func updateCommand(_ how: String) -> String { how == "brew" ? "brew upgrade warpdrive" : "git pull" }
 
@@ -324,7 +344,7 @@ func startLid(_ action: String, sleeping: Bool = false) {
             } else { openRetries = 0 }
         }
     }
-    do { try p.run(); lidChild = p } catch { log("cannot run warpdrive: \(error)") }
+    do { try p.run(); lidChild = p; (NSApp.delegate as? App)?.redraw() } catch { log("cannot run warpdrive: \(error)") }   // redraw: spin and show its progress
 }
 // Never start a lid command as the Mac goes to sleep: it would hang mid-way until the next wake.
 // The 30 s bound covers a sleep that was called off, which sends no "powered on".
@@ -452,7 +472,9 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
     var actions: [NSMenuItem: Action] = [:]
     var menuOpen = false, stale = false, fetching = false
     var updateInfo: Update?
-    var spin: Timer?, frame = 0      // steps the busy mark while an action runs
+    var spin: Timer?, frame = 0      // steps the busy mark while an action or lid command runs
+    var progress: [String] = []      // read from progressPath on each step of spin
+    var moving: Bool { busy != nil || (lidChild?.isRunning ?? false) }
 
     func applicationDidFinishLaunching(_ n: Notification) {
         menu.delegate = self
@@ -474,13 +496,20 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     func redraw() {
-        if busy == nil { spin?.invalidate(); spin = nil }
-        else if spin == nil {
-            let t = Timer(timeInterval: 0.3, repeats: true) { _ in self.frame += 1; self.item.button?.image = markImage(busy: true, frame: self.frame) }
+        if !moving {
+            spin?.invalidate(); spin = nil
+            if !progress.isEmpty { progress = []; showProgress() }
+        } else if spin == nil {
+            let t = Timer(timeInterval: 0.3, repeats: true) { _ in
+                self.frame += 1; self.item.button?.image = markImage(busy: true, frame: self.frame)
+                if !self.moving { self.redraw(); return }   // a lid command ended
+                let p = readProgress()
+                if p != self.progress { self.progress = p; self.showProgress() }
+            }
             RunLoop.main.add(t, forMode: .common); spin = t
         }
         if let b = item.button {
-            b.image = markImage(busy: busy != nil, frame: frame)
+            b.image = markImage(busy: moving, frame: frame)
             b.title = snap.away.isEmpty ? "" : " \(snap.away.count)"
             b.imagePosition = snap.away.isEmpty ? .imageOnly : .imageLeft
         }
@@ -489,8 +518,18 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
         stale = false
         actions.removeAll()
         menu.removeAllItems()
-        var s = snap; s.update = updateInfo
+        var s = snap; s.update = updateInfo; s.progress = progress
         add(buildMenu(s, busy: busy), to: menu)
+    }
+
+    // In place, open or not: rebuilding an open menu closes the submenu under the pointer.
+    func showProgress() {
+        for mi in menu.items where mi.tag == progressTag { menu.removeItem(mi) }
+        let at = menu.items.firstIndex(where: { $0.isSeparatorItem }) ?? 0
+        for (n, l) in progress.enumerated() {
+            let mi = NSMenuItem(title: l, action: nil, keyEquivalent: ""); mi.isEnabled = false; mi.tag = progressTag
+            menu.insertItem(mi, at: at + n)
+        }
     }
 
     func add(_ items: [Item], to m: NSMenu) {
@@ -500,6 +539,7 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
             let mi = NSMenuItem(title: i.title, action: nil, keyEquivalent: "")
             mi.isEnabled = i.enabled && i.kind == .item
             mi.state = i.checked ? .on : .off
+            mi.tag = i.tag
             if let a = i.action { actions[mi] = a; mi.target = self; mi.action = #selector(fire(_:)) }
             if !i.children.isEmpty { let sub = NSMenu(); add(i.children, to: sub); mi.submenu = sub; mi.isEnabled = true }
             m.addItem(mi)
@@ -622,7 +662,7 @@ if let n = nowArg {
 }
 if dumpMenu {
     let s = jsonFile.map(fromFile) ?? fetch()
-    dump(buildMenu(s, busy: nil))
+    dump(buildMenu(s, busy: s.busy))
     exit(0)
 }
 
