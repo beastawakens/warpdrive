@@ -2304,6 +2304,57 @@ class TrustTests(Base):
         self.assertEqual(wd.place_back(root, ['link/evil'], staged, {}, 'abcd1234'), ([], []))
         self.assertFalse(os.path.exists(os.path.join(self.tmp, 'evil')))
 
+    def test_ignored_repos_and_worktrees_are_not_copied(self):
+        repo = self.make_repo('proj')
+        write(os.path.join(repo, '.gitignore'), '.claude/worktrees/\nlocal/\n')
+        write(os.path.join(repo, '.claude/worktrees/wt1/.git'), 'gitdir: ../../../.git/worktrees/wt1\n')
+        write(os.path.join(repo, '.claude/worktrees/wt1/app.rb'), 'x')
+        write(os.path.join(repo, 'local/notes.txt'), 'keep me')
+        write(os.path.join(repo, 'local/clone/.git/HEAD'), 'ref: refs/heads/main\n')
+        write(os.path.join(repo, 'local/clone/src.py'), 'x')
+        files, dropped = wd.ignored_manifest(repo, wd.REGENERABLE, 10)
+        self.assertEqual(sorted(files), ['local/notes.txt'])
+        self.assertIn('.claude/worktrees/wt1/ (a repo or worktree of its own)', dropped)
+        self.assertIn('local/clone/ (a repo or worktree of its own)', dropped)
+        files, dropped = wd.dir_manifest(os.path.join(repo, 'local'), wd.REGENERABLE, 10)
+        self.assertEqual((sorted(files), dropped), (['notes.txt'], ['clone/ (a repo or worktree of its own)']))
+
+    def test_ignored_repo_named_in_gitignore_and_symlink_to_repo(self):
+        repo = self.make_repo('proj')
+        write(os.path.join(repo, '.gitignore'), 'clone/\nlocal/\n')
+        write(os.path.join(repo, 'clone/.git/HEAD'), 'ref: refs/heads/main\n')
+        write(os.path.join(repo, 'clone/src.py'), 'x')
+        write(os.path.join(repo, 'local/notes.txt'), 'keep me')
+        os.symlink(os.path.join(repo, 'clone'), os.path.join(repo, 'local/link'))
+        files, dropped = wd.ignored_manifest(repo, wd.REGENERABLE, 10)
+        self.assertEqual(sorted(files), ['local/link', 'local/notes.txt'])
+        self.assertEqual(dropped, ['clone/ (a repo or worktree of its own)'])
+
+    def test_config_files_still_sync_cloned_skills_and_skills_repos(self):
+        root = os.path.join(self.tmp, 'claude')
+        write(os.path.join(root, 'skills/a.md'), 'x')
+        write(os.path.join(root, 'skills/.git/HEAD'), 'ref: refs/heads/main\n')
+        write(os.path.join(root, 'skills/foo/SKILL.md'), 'x')
+        write(os.path.join(root, 'skills/foo/.git/HEAD'), 'ref: refs/heads/main\n')
+        self.assertEqual(sorted(wd.config_files(root, wd.REGENERABLE, [], {'skills'})),
+                         ['skills/a.md', 'skills/foo/SKILL.md'])
+
+    def test_plan_gives_a_worktree_inside_a_counted_repo_its_own_entry(self):
+        repo = self.make_repo('proj')
+        write(os.path.join(repo, '.gitignore'), '.claude/worktrees/\n')
+        wt = os.path.join(repo, '.claude/worktrees/wt1')
+        write(os.path.join(wt, '.git'), 'gitdir: x\n')
+        write(os.path.join(wt, 'app.rb'), 'x')
+        with mock.patch.object(wd, 'toplevel', lambda p: wt if p.startswith(wt) else repo):
+            f = os.path.join(self.tmp, 's.jsonl')
+            lines = [{'type': 'assistant', 'message': {'content': [
+                {'type': 'tool_use', 'input': {'file_path': os.path.join(repo, 'a.txt')}},
+                {'type': 'tool_use', 'input': {'file_path': os.path.join(wt, 'app.rb')}}]}}]
+            write(f, '\n'.join(json.dumps(x) for x in lines) + '\n')
+            s = {'id': 'abcdef012', 'local_cwd': self.tmp, 'local_session_file': f}
+            wd.plan(self.cfg, s)
+        self.assertEqual(sorted(s['repos']), sorted([repo, wt]))
+
     def test_regenerable(self):
         names = wd.REGENERABLE
         for rel, want in (('pkg.egg-info/PKG-INFO', True), ('.yarn/cache/x.zip', True), ('.yarn/releases/y.js', False),
