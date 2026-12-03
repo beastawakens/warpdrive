@@ -29,6 +29,7 @@ class InstallShTests(unittest.TestCase):
         os.makedirs(self.src)
         shutil.copy2(os.path.join(ROOT, 'install.sh'), self.src)
         shutil.copytree(os.path.join(ROOT, 'launchd'), os.path.join(self.src, 'launchd'))
+        shutil.copytree(os.path.join(ROOT, 'herdr'), os.path.join(self.src, 'herdr'))
         write(os.path.join(self.src, 'warpdrive'), 'new cli\n', 0o755)
         write(os.path.join(self.src, 'app/build.sh'),
               '#!/bin/sh\n[ -z "$FAIL_BUILD" ] || exit 1\ncd "$(dirname "$0")/.."\n'
@@ -55,6 +56,11 @@ class InstallShTests(unittest.TestCase):
         self.assertEqual(self.launchctl(), '')
         self.assertEqual((read(self.cli), read(self.app)), ('new cli\n', 'new app\n'))
         self.assertEqual(sorted(os.listdir(os.path.join(self.home, 'Applications'))), ['WarpDrive.app'])
+        mod = os.path.join(self.home, '.local/share/warpdrive/herdr/warpdrive/main.js')
+        self.assertEqual(read(mod), read(os.path.join(ROOT, 'herdr/warpdrive/main.js')))
+        p = self.install('--uninstall')
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertFalse(os.path.exists(os.path.join(self.home, '.local/share/warpdrive/herdr')))
 
     def test_install_reloads_the_agent(self):
         p = self.install()

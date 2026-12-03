@@ -1,0 +1,19 @@
+{
+  "place": "none",
+  "title": "WarpDrive",
+  "overlay": {
+    "kind": "dialog",
+    "width": 440,
+    "height": 380
+  },
+  "palette": [
+    {
+      "title": "WarpDrive: move this space or tab, or bring it back",
+      "command": "mod.open",
+      "args": {
+        "name": "warpdrive"
+      },
+      "words": "warpdrive remote hand over move bring back away"
+    }
+  ]
+}

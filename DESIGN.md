@@ -176,6 +176,7 @@ warpdrive pause | resume                             turn the lid trigger off or
 warpdrive hold ID                                    runs in a local pane while the remote owns ID
 warpdrive lid closed|open [--external-display]       called by the WarpDrive app; applies config rules
 warpdrive update [--check] [--json] [--yes]          update to the latest release (below)
+warpdrive herdr-mod install|uninstall                copy the Herdr app mod into place, or remove it
 warpdrive remote <subcommand> ...                    runs ON the remote (same script installed there)
 ```
 
@@ -603,6 +604,43 @@ update", clears the update item and keeps running. The running process is still 
 `warpdrive`. `--now` fixes the clock (for example `2026-11-30T13:30:00+0000`) so the time away is the same on every run. In the dump, `>` marks a submenu, `[x]` a checkmark, `---` a separator, `#` a
 non-clickable line, and `->` the command a click runs. Clicking in the real menu bar is not tested.
 
+## Herdr mod
+
+`herdr/warpdrive/` (`main.js`, `mod.json`) is a mod for the Herdr app (herdr-app 0.1.18): a dialog that
+moves the agents in one Herdr space or tab, or brings them back. Its `mod.json` adds a command palette
+entry that runs `mod.open {name: "warpdrive"}`, and asks for a 440 by 380 dialog.
+
+- What it acts on: props `{space, tab}` (Herdr ids, as a right-click menu passes them), else
+  `focused()`'s space and tab. With `space` and no `tab` it acts on the space only.
+- It runs warpdrive by absolute path, the first executable of `~/.local/bin/warpdrive`,
+  `/opt/homebrew/bin/warpdrive` and `/usr/local/bin/warpdrive`, because the app's PATH may not have it.
+- `warpdrive list --json` once when it opens and after each action. It matches terminals, not names:
+  Herdr's `panes()` say which terminals are in the space or tab; `here` entries among them can move,
+  and `away` entries whose `local_terminal` or `remote_terminal` is among them can come back (a
+  remote space holds the remote terminals). Herdr and hc name an unnamed tab differently ("2" and
+  "tab 2"), so names would not match.
+- Actions, for each remote: "Move whole space to R" runs `go --to=R` with the space's agent terminals,
+  not `go --space`, which matches hc's space name, and two Herdr spaces can share a name (an unnamed
+  space takes its first terminal's folder name); "Move this tab to R" runs `go --to=R` with the tab's
+  terminals, shown only when the tab has fewer agents than the space.
+  "Bring back this tab" and "Bring back whole space" run `back` with those session ids.
+- While a command runs it reads `~/.local/state/warpdrive/progress.json` every 500 ms and shows its
+  lines, as the menu bar app does. A failed command shows its stdout and stderr; the timeout is
+  10 minutes, Herdr's most.
+
+`warpdrive herdr-mod install` copies `main.js` and `mod.json` to `mods/warpdrive/` under
+`$HERDR_APP_HOME` or `~/.config/herdr-app`, each through a hidden temp file and a rename (Herdr
+reloads on every save and skips hidden files), then runs `herdr-app check` on it when `herdr-app` is
+on PATH; a failed check exits 1. It refuses when the app folder does not exist, and refuses to replace
+or remove a `mods/warpdrive/` whose `main.js` does not start with `// warpdrive's Herdr mod`. It
+never changes layouts or other mods. `uninstall` removes the folder. It finds the files beside the
+script (`herdr/warpdrive/`: a checkout or an unpacked tarball), else in `../share/warpdrive/herdr/warpdrive/`
+from the script's real path (install.sh puts them in `~/.local/share/warpdrive/herdr/`, the formula in
+the keg's `share/warpdrive/herdr/`). doctor warns when an installed mod differs from those files.
+
+Herdr has no menu extension point: a mod cannot add items to another mod's menu. [docs/herdr-right-click.md](docs/herdr-right-click.md)
+explains how to add them through your own clones of Herdr's mods, and gives a prompt for a coding agent.
+
 ## setup-remote (idempotent)
 
 Runs for every remote, or the one `--remote NAME` names. With several, a failure on one is
@@ -696,7 +734,7 @@ Checks and prints a fix for each failure: config valid; hc present, machine conn
 works non-interactively; remote warpdrive version equals local; mapped home writable;
 remote claude/codex versions vs local (warn on skew); each remote account logged in
 (`claude auth status` with CLAUDE_CONFIG_DIR) and which email; lid sensor readable;
-launchd agent loaded; missing remote programs.
+launchd agent loaded; missing remote programs; an installed Herdr mod that differs from this script's (a warning).
 
 ## Safety rules
 
@@ -723,11 +761,11 @@ against a temp HOME with a fake `launchctl` and a fake app build. `make test` ru
 
 The version is `VERSION` in the `warpdrive` script, and `app/build.sh` reads it. Semver: major for incompatible changes to config, state files or the command line; minor for features; patch for fixes. Tags are `vX.Y.Z`. [RELEASING.md](RELEASING.md) has the steps.
 
-Each release has `warpdrive-X.Y.Z.tar.gz` (one top folder, `warpdrive-X.Y.Z/`, holding `warpdrive`, `app/`, `launchd/`, `install.sh`, `LICENSE.md`, `README.md` and `CHANGELOG.md`) and `SHA256SUMS`. `scripts/build-tarball.sh` makes both.
+Each release has `warpdrive-X.Y.Z.tar.gz` (one top folder, `warpdrive-X.Y.Z/`, holding `warpdrive`, `app/`, `herdr/warpdrive/` (the mod's `main.js` and `mod.json` only), `launchd/`, `install.sh`, `LICENSE.md`, `README.md` and `CHANGELOG.md`) and `SHA256SUMS`. `scripts/build-tarball.sh` makes both.
 
 Three ways in, one way out of date:
 
-- Homebrew: `packaging/homebrew/warpdrive.rb` is the formula for `beastawakens/homebrew-tap`. It builds the app from the tarball before `bin.install` moves the script away (`app/build.sh` reads the version from it), installs it in the keg and defines the `brew services` job, which restarts only after a non-zero exit, so Quit stays quit. Its service sets `PATH` to Homebrew's bin folder first, because the app runs `warpdrive` through `PATH` and launchd gives agents only the system folders. `scripts/bump-tap.sh X.Y.Z` downloads the release's tarball and `SHA256SUMS`, refuses a mismatch, and copies the formula to the tap with the release's `url` and `sha256`.
+- Homebrew: `packaging/homebrew/warpdrive.rb` is the formula for `beastawakens/homebrew-tap`. It builds the app from the tarball before `bin.install` moves the script away (`app/build.sh` reads the version from it), installs it and the Herdr mod in the keg and defines the `brew services` job, which restarts only after a non-zero exit, so Quit stays quit. Its service sets `PATH` to Homebrew's bin folder first, because the app runs `warpdrive` through `PATH` and launchd gives agents only the system folders. `scripts/bump-tap.sh X.Y.Z` downloads the release's tarball and `SHA256SUMS`, refuses a mismatch, and copies the formula to the tap with the release's `url` and `sha256`.
 - `scripts/get.sh`, served as `https://beastawakens.github.io/warpdrive/install.sh`: finds the latest release from the `/releases/latest` redirect (no API token), downloads the tarball and `SHA256SUMS`, refuses on a hash mismatch, unpacks to `~/.local/share/warpdrive/X.Y.Z` and runs `install.sh`. `WARPDRIVE_VERSION` pins a version. `WARPDRIVE_RELEASES_URL` replaces the releases URL, for tests only.
 - From source: `./install.sh`.
 

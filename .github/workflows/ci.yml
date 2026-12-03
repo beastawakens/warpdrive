@@ -37,6 +37,7 @@ jobs:
           app/build.sh
           mkdir "$d/bin" && mv warpdrive "$d/bin/"
           test -x build/WarpDrive.app/Contents/MacOS/WarpDrive
+          test -f herdr/warpdrive/main.js && test -f herdr/warpdrive/mod.json
           for f in "$GITHUB_WORKSPACE"/app/fixtures/*.json; do
             build/WarpDrive.app/Contents/MacOS/WarpDrive --dump-menu --json-file "$f" > /dev/null
           done

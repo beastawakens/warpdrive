@@ -8,6 +8,7 @@
 set -e
 here="$(cd "$(dirname "$0")" && pwd)"
 bin="$HOME/.local/bin"
+mod="$HOME/.local/share/warpdrive/herdr/warpdrive"   # where warpdrive herdr-mod install copies from
 appdir="$HOME/Applications"
 plist="$HOME/Library/LaunchAgents/dev.warpdrive.app.plist"
 old="$HOME/Library/LaunchAgents/dev.warpdrive.lidwatch.plist"
@@ -25,6 +26,7 @@ if [ "${1:-}" = "--uninstall" ]; then
   remove_old
   rm -rf "$appdir/WarpDrive.app"
   rm -f "$plist" "$bin/warpdrive"
+  rm -rf "$HOME/.local/share/warpdrive/herdr"
   echo "removed warpdrive, WarpDrive.app and the launchd agents (config and state in ~/.config/warpdrive and ~/.local/state/warpdrive kept)"
   exit 0
 fi
@@ -38,6 +40,8 @@ elif ! "$here/app/build.sh"; then
 fi
 mkdir -p "$bin" "$appdir" "$HOME/Library/LaunchAgents" "$HOME/Library/Logs"
 install -m 755 "$here/warpdrive" "$bin/warpdrive"
+mkdir -p "$mod"
+install -m 644 "$here/herdr/warpdrive/main.js" "$here/herdr/warpdrive/mod.json" "$mod/"
 # Swap the bundle in with two renames, so there is never a moment with no app at that path.
 rm -rf "$appdir/WarpDrive.app.new" "$appdir/WarpDrive.app.old"
 cp -R "$here/build/WarpDrive.app" "$appdir/WarpDrive.app.new"

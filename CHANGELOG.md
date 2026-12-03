@@ -4,6 +4,16 @@ All notable changes to warpdrive are in this file. The format follows [Keep a Ch
 
 ## [Unreleased]
 
+### Added
+
+- A mod for the Herdr app. `warpdrive herdr-mod install` copies it to `~/.config/herdr-app/mods/warpdrive/` and checks it with `herdr-app check`; `warpdrive herdr-mod uninstall` removes it. Open it from Herdr's command palette to move the space or tab you are in to a remote, or bring its sessions back, and watch the move's progress. It never changes your layouts or other mods.
+- `warpdrive doctor` warns when the installed Herdr mod differs from the one that came with your warpdrive.
+- [docs/herdr-right-click.md](docs/herdr-right-click.md) explains how to add "Move to …" and "Bring back…" to Herdr's right-click menus until Herdr lets mods add menu items, with a prompt to give a coding agent.
+
+### Changed
+
+- The release tarball, `install.sh` and the Homebrew formula now include the Herdr mod. `install.sh` puts it in `~/.local/share/warpdrive/herdr/`, and `install.sh --uninstall` removes that folder.
+
 ## [0.7.1] - 2026-12-03
 
 ### Changed

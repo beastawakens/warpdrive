@@ -142,6 +142,20 @@ A repo or folder in use on one machine cannot go to another until its session co
 
 Do not rename or remove a machine while sessions are on it. warpdrive finds them by name, and cannot bring them back until you put the machine back in the config.
 
+### Move from inside Herdr
+
+warpdrive comes with a mod for the Herdr app. Install it once, and again after each update:
+
+```sh
+warpdrive herdr-mod install
+```
+
+It copies the mod to `~/.config/herdr-app/mods/warpdrive/` and checks it with `herdr-app check`. It does not change your layouts or other mods. Herdr picks it up at once, with no restart.
+
+Open the command palette and choose "WarpDrive: move this space or tab, or bring it back". The popup shows the space and tab you are in, the sessions from that space that are away, and a button for each move: the whole space or this tab to each remote, or bring sessions back. While a move runs it shows what warpdrive is doing, and any error. `warpdrive doctor` warns when the installed mod is older than your warpdrive. `warpdrive herdr-mod uninstall` removes it.
+
+Herdr has no way yet for a mod to add items to its right-click menus. To get "Move to spark…" and "Bring back…" on a space or tab, follow [docs/herdr-right-click.md](docs/herdr-right-click.md), which has a prompt you can give to a coding agent.
+
 ### Accounts and secrets
 
 List each Claude account in `accounts`. If you keep a setup token in the Keychain, set `keychain_token` to its service name and `setup-remote` copies it to `~/.config/warpdrive/tokens/<account>` on the remote, readable only by you. `env_vars` lists variables to copy from your login shell into `~/.config/warpdrive/env.sh` on the remote, also readable only by you.
@@ -156,6 +170,7 @@ List each Claude account in `accounts`. If you keep a setup token in the Keychai
 | `warpdrive sync-config [--account NAME] [--remote NAME]` | Copies agent settings, hooks, skills, commands, memory and one-off consents to each remote, and has it install the same plugins from their marketplaces |
 | `warpdrive go [--all \| --space NAME \| TERMINAL...] [--to NAME]` | Hands sessions over to the first remote that is ready, or the one `--to` names. `--space` takes every agent terminal in that Herdr space |
 | `warpdrive back [--all \| ID...]` | Brings sessions back |
+| `warpdrive herdr-mod install\|uninstall` | Copies the Herdr app mod to `~/.config/herdr-app/mods/warpdrive/` and checks it, or removes it |
 | `warpdrive update [--check] [--json] [--yes]` | Checks for a newer release and installs it. `--check` only reports |
 | `warpdrive status [--json]` | Shows which machine owns each session, and its remote |
 | `warpdrive list --json` | Prints the remotes, the sessions on them and the agent terminals that could go, as JSON |
