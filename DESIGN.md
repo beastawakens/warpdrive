@@ -552,7 +552,8 @@ Away on <remote>                              one section per remote with sessio
   Bring all back                              (disabled when none)
 On this Mac
   <space> >  Move whole space | <tab> (<status>) ...   one item per agent terminal
-Recent >      last 15 history lines, e.g. "13:02 moved daily / infosec"
+Recent >      last 15 history lines under day headings (Today, Yesterday, 1st Dec, 28th Nov 2025),
+              e.g. "13:02 handed over api / auth"
 Lid trigger   checkmark; click to pause or resume
 Sync config to <remote>, <remote>... | Run doctor (output in an alert) | Open config | Open log | Quit WarpDrive
 ```

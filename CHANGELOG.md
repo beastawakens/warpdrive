@@ -4,6 +4,10 @@ All notable changes to warpdrive are in this file. The format follows [Keep a Ch
 
 ## [Unreleased]
 
+### Changed
+
+- The menu bar app's Recent submenu groups events by day, under Today, Yesterday or a date such as 1st Dec.
+
 ## [0.7.0] - 2026-12-02
 
 ### Added
