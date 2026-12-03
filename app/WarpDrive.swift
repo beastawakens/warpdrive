@@ -165,6 +165,7 @@ struct Item {
     var action: Action?
     var children: [Item] = []
     var tag = 0
+    var tip: String?   // the full text, shown on hover, when the title is shortened
     static let sep = Item(kind: .separator)
     static func header(_ t: String) -> Item { Item(kind: .header, title: t, enabled: false) }
 }
@@ -178,6 +179,31 @@ func minutes(_ since: Date?) -> String {
 func clock(_ t: Date?) -> String {
     guard let t = t else { return "--:--" }
     let f = DateFormatter(); f.dateFormat = "HH:mm"; return f.string(from: t)
+}
+func day(_ t: Date?) -> String {
+    guard let t = t else { return "Unknown day" }
+    let cal = Calendar.current, now = fixedNow ?? Date()
+    if cal.isDate(t, inSameDayAs: now) { return "Today" }
+    if let y = cal.date(byAdding: .day, value: -1, to: now), cal.isDate(t, inSameDayAs: y) { return "Yesterday" }
+    let n = NumberFormatter(); n.numberStyle = .ordinal; n.locale = Locale(identifier: "en_GB")
+    let f = DateFormatter(); f.locale = Locale(identifier: "en_GB")
+    f.dateFormat = cal.component(.year, from: t) == cal.component(.year, from: now) ? "MMM" : "MMM yyyy"
+    return "\(n.string(from: NSNumber(value: cal.component(.day, from: t))) ?? "") \(f.string(from: t))"
+}
+func recentItems(_ history: [Event]) -> [Item] {
+    if history.isEmpty { return [Item(title: "Nothing yet", enabled: false)] }
+    var out: [Item] = [], last: String?
+    for e in history {   // newest first, so each day's lines are already together
+        let d = day(e.at)
+        if d != last { if last != nil { out.append(.sep) }; out.append(.header(d)); last = d }
+        let place = e.space.isEmpty ? [] : [e.tab.isEmpty ? e.space : "\(e.space) / \(e.tab)"]
+        // An error can run to hundreds of characters; shorten the event, never the time or the tab.
+        let event = e.event.count > 60 ? String(e.event.prefix(59)) + "…" : e.event
+        var i = Item(title: ([clock(e.at), event] + place).joined(separator: " "), enabled: false)
+        if event != e.event { i.tip = ([clock(e.at), e.event] + place).joined(separator: " ") }
+        out.append(i)
+    }
+    return out
 }
 
 func buildMenu(_ s: Snapshot, busy: String?) -> [Item] {
@@ -231,9 +257,7 @@ func buildMenu(_ s: Snapshot, busy: String?) -> [Item] {
     if s.spaces.isEmpty { m.append(Item(title: "No herdr spaces", enabled: false)) }
 
     m.append(.sep)
-    m.append(Item(title: "Recent", children: s.history.isEmpty ? [Item(title: "Nothing yet", enabled: false)] : s.history.map {
-        Item(title: ([clock($0.at), $0.event] + ($0.space.isEmpty ? [] : [$0.tab.isEmpty ? $0.space : "\($0.space) / \($0.tab)"])).joined(separator: " "), enabled: false)
-    }))
+    m.append(Item(title: "Recent", children: recentItems(s.history)))
 
     m.append(.sep)
     m.append(Item(title: "Lid trigger", enabled: idle && s.error == nil, checked: s.error == nil && s.lidTrigger,
@@ -540,6 +564,7 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
             mi.isEnabled = i.enabled && i.kind == .item
             mi.state = i.checked ? .on : .off
             mi.tag = i.tag
+            mi.toolTip = i.tip
             if let a = i.action { actions[mi] = a; mi.target = self; mi.action = #selector(fire(_:)) }
             if !i.children.isEmpty { let sub = NSMenu(); add(i.children, to: sub); mi.submenu = sub; mi.isEnabled = true }
             m.addItem(mi)

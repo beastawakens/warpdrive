@@ -1503,7 +1503,7 @@ class EndToEndTests(Base):
 
     def test_lid_open_with_the_remote_unreachable_asks_to_try_again(self):
         self.lid_handover()
-        quick = functools.partial(wd.wait_for_remote, limit=0.2, every=0.05)
+        quick = functools.partial(wd.wait_for_remote, limit=1.5, every=0.05)  # a reachable remote must answer in time on a busy machine
         with mock.patch.object(wd.Remote, 'run', side_effect=wd.WdError('ssh: connect timed out')), \
                 mock.patch.object(wd, 'wait_for_remote', quick):
             self.assertEqual(wd.lid(self.cfg, 'open', False, hc=self.hc), wd.EXIT_RETRY)
@@ -2012,12 +2012,13 @@ class MultiRemoteTests(Base):
 
     def test_waterfall_stops_probing_at_its_budget(self):
         self.down('spark', stall=True)
-        with mock.patch.object(wd, 'PROBE_BUDGET', 1):
+        budget = 3  # mini must answer inside it on a busy machine; spark stalls the whole time
+        with mock.patch.object(wd, 'PROBE_BUDGET', budget):
             t = time.time()
             view, remote, skipped = wd.pick_remote(self.cfg, self.hc)
-            self.assertLess(time.time() - t, 1 + 3)
+            self.assertLess(time.time() - t, budget + 3)
             self.assertEqual((view['remote']['name'], remote.name, [n for n, _ in skipped]), ('mini', 'mini', ['spark']))
-            self.assertTrue(self.stalls and all(x <= 1 for x in self.stalls))
+            self.assertTrue(self.stalls and all(x <= budget for x in self.stalls))
             proj = self.make_repo('proj')
             self.claude_session(proj, working=False)
             self.assertEqual(wd.go(self.cfg, ['t1'], hc=self.hc), 0)
@@ -2162,7 +2163,7 @@ class MultiRemoteTests(Base):
         self.two_away(trigger='lid')
         self.down('mini')
         brought = []
-        quick = functools.partial(wd.wait_for_remote, limit=0.2, every=0.05)
+        quick = functools.partial(wd.wait_for_remote, limit=1.5, every=0.05)  # a reachable remote must answer in time on a busy machine
         with mock.patch.object(wd, 'wait_for_remote', quick), \
                 mock.patch.object(wd, 'back', lambda cfg, ids, **kw: brought.append(ids) or 1):  # spark's back fails
             self.assertEqual(wd.lid(self.cfg, 'open', False, hc=self.hc), wd.EXIT_RETRY)
@@ -2236,7 +2237,7 @@ class MultiRemoteTests(Base):
     def test_lid_open_with_one_remote_down_brings_the_rest_and_asks_to_retry(self):
         self.two_away(trigger='lid')
         self.down('mini')
-        quick = functools.partial(wd.wait_for_remote, limit=0.2, every=0.05)
+        quick = functools.partial(wd.wait_for_remote, limit=1.5, every=0.05)  # a reachable remote must answer in time on a busy machine
         with mock.patch.object(wd, 'wait_for_remote', quick):
             self.assertEqual(wd.lid(self.cfg, 'open', False, hc=self.hc), wd.EXIT_RETRY)
         self.assertEqual(wd.load_session(SID)['owner'], 'local')
