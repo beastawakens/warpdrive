@@ -46,6 +46,17 @@ REGENERABLE = ['node_modules', '.venv', 'venv', '__pycache__', '.pytest_cache', 
 HOLD_START_WAIT = 5  # back: seconds to let the shell start the "warpdrive hold" that go typed
 EXIT_RETRY = 3  # lid open: the remote was not reachable; the menu bar app runs it again later
 NET_TIMEOUT = 900  # backstop for one ssh, rsync or git transfer; ServerAlive catches a dead link sooner
+LID_HOLD = 28  # seconds the app holds sleep for a lid command: keep equal to onPower in app/WarpDrive.swift
+# Lid gate: seconds for settle, plan and remote start; per session (finish_local runs one after another, 2.5-7 s);
+# per repo or folder the batch runs in. shortcut: fixed guesses from one relay move on 2 Dec, not measured per
+# remote; time plan and repo syncs per remote if the gate lets through moves that do not fit, or stops ones that do.
+GATE_START, GATE_SESSION, GATE_PLACE = 5, 5, 3
+# shortcut: a DERP relay's rate (0.57 MB/s measured) until a move or back to that remote is measured; a fast
+# remote's first lid move may stay here for it, so measure at install time if that bites.
+DEFAULT_RATE = 0.5 * (1 << 20)
+RATE_MIN = 8 << 20  # bytes a move must copy before its rate is recorded: rsync start-up swamps smaller copies
+COMPRESS_BELOW = 20 << 20  # bytes/s: rsync -z runs at about 25 MB/s here, so a faster link is quicker without it
+COMPRESS_LEVEL = 3  # about 85% of level 6's saving at twice its speed (zlib on a 179 MB transcript)
 DEFAULTS = {'agents': ['claude-code', 'codex'], 'return_on_open': True,
             'handover_with_external_display': False, 'max_repos_per_session': 8,
             'max_plain_dir_mb': 200, 'max_ignored_file_mb': 10, 'install_deps': True,
@@ -133,7 +144,7 @@ def lap(what, t0):
     return t
 
 
-_progress, _copying = {}, {'bytes': 0, 'warned': False}
+_progress, _copying = {}, {'bytes': 0, 'warned': False, 'sent': 0, 'secs': 0.0}
 _progress_lock = threading.Lock()  # go syncs repos and starts sessions on several threads at once
 
 
@@ -169,7 +180,7 @@ def shows_progress(fn):
         finally:
             with _progress_lock:
                 _progress.clear()
-                _copying.update(bytes=0, warned=False)
+                _copying.update(bytes=0, warned=False, sent=0, secs=0.0)
                 with contextlib.suppress(OSError):
                     os.unlink(progress_path())
     return wrapper
@@ -425,6 +436,7 @@ class Remote:
         self.local_home = r.get('local_home')  # test-only: the "remote" HOME in local mode
         self.name = r['name']
         self._info = None
+        self.compress = not self.local and rate(self.name) < COMPRESS_BELOW
 
     def _env(self):
         return {'HOME': self.local_home} if self.local and self.local_home else None
@@ -475,7 +487,16 @@ class Remote:
 
     def rsync(self, args):
         e = [] if self.local else ['-e', 'ssh ' + ' '.join(SSH_OPTS)]
-        run(['rsync', *e, *args], timeout=NET_TIMEOUT)
+        z = ['-z', f'--compress-level={COMPRESS_LEVEL}'] if self.compress else []
+        # Errors name what was copied: the command cut at 120 characters never got past the ssh options.
+        what = f'copying {no_creds(args[-2])} to {no_creds(args[-1])}'
+        try:
+            p = run(['rsync', *e, *z, *args], check=False, timeout=NET_TIMEOUT)
+        except WdError:
+            raise WdError(f'{what}: no answer after {NET_TIMEOUT} s')
+        if p.returncode != 0:
+            lines = (p.stderr or p.stdout or '').strip().splitlines()
+            raise WdError(f'{what} failed: {no_creds(lines[-1]) if lines else "exit %d" % p.returncode}')
 
 
 _rsync_splits = None
@@ -524,21 +545,66 @@ def push_counted(cfg, remote, key, root, files, theirs, dst):
     same = {r for r, v in files.items() if (theirs.get(r) or [None] * 3)[::2] == v[::2]}
     todo = [(r, files[r][0]) for r in sorted(files) if r not in same]
     total, mb = sum(n for _, n in todo), 1 << 20
+    count_copy(cfg, total)
+    name, done, sent = os.path.basename(root), 0, 0
+    for i, batch in enumerate(copy_batches(todo)):
+        if todo:
+            progress(key, f'Copying {name}: {done} of {len(todo)} files'
+                          + (f', {sent / mb:.0f} of {total / mb:.0f} MB' if total >= mb else ''))
+        t, n = time.time(), sum(files[r][0] for r in batch)
+        push_files(remote, root, (sorted(same) if i == 0 else []) + batch, dst)
+        copied(n, t)
+        done, sent = done + len(batch), sent + n
+
+
+def count_copy(cfg, total):
+    """Add total bytes to what this move copies; past large_copy_mb, notify once."""
+    mb = 1 << 20
     with _progress_lock:
         _copying['bytes'] += total
         warn = not _copying['warned'] and _copying['bytes'] > cfg['large_copy_mb'] * mb
         _copying['warned'] |= warn
         moving = _copying['bytes']
     if warn:  # one per move, and never a question: a closed lid has nobody to answer
-        # shortcut: a floor, as repos and folders still to start are not counted yet; sum all manifests first if it must be exact
-        notify(cfg, f'Copying at least {moving / mb:.0f} MB of ignored files to {cfg["remote"]["name"]}')
-    name, done, sent = os.path.basename(root), 0, 0
-    for i, batch in enumerate(copy_batches(todo)):
-        if todo:
-            progress(key, f'Copying {name}: {done} of {len(todo)} files'
-                          + (f', {sent / mb:.0f} of {total / mb:.0f} MB' if total >= mb else ''))
-        push_files(remote, root, (sorted(same) if i == 0 else []) + batch, dst)
-        done, sent = done + len(batch), sent + sum(files[r][0] for r in batch)
+        # shortcut: a floor, as repos, folders and sessions still to start are not counted yet; sum them all first if it must be exact
+        notify(cfg, f'Copying at least {moving / mb:.0f} MB to {cfg["remote"]["name"]}')
+
+
+def copied(n, t0):
+    """A copy of about n bytes that started at t0 finished: it counts towards the rate recorded for the remote.
+    Copies that run at once each count their own time, so the rate reads low: the lid gate errs towards staying."""
+    with _progress_lock:
+        _copying['sent'] += n
+        _copying['secs'] += time.time() - t0
+
+
+def rates_path():
+    return os.path.join(state_dir(), 'rates.json')
+
+
+def rate(name):
+    """Bytes a second the last measured move or back to remote name copied at; DEFAULT_RATE before any."""
+    with contextlib.suppress(OSError, ValueError, KeyError, TypeError, AttributeError, ZeroDivisionError):
+        r = (read_json(rates_path()) or {})[name]
+        if r['bytes'] > 0 and r['seconds'] > 0:
+            return r['bytes'] / r['seconds']
+    return DEFAULT_RATE
+
+
+def record_rate(name):
+    """After go or back: keep the rate this run copied at, if it copied enough to tell."""
+    with _progress_lock:
+        sent, secs = _copying['sent'], _copying['secs']
+    if sent < RATE_MIN or secs <= 0:
+        return
+    try:
+        rates = read_json(rates_path()) or {}
+        rates = rates if isinstance(rates, dict) else {}
+    except (OSError, ValueError):
+        rates = {}
+    rates[name] = {'bytes': sent, 'seconds': secs, 'at': now_iso()}
+    with contextlib.suppress(OSError):  # a full disk must not fail a move that worked
+        write_json(rates_path(), rates)
 
 
 def pull_files(remote, src_root, rels, dst_root):
@@ -1664,6 +1730,63 @@ def sync_plain(cfg, remote, d):
     return with_stale(files, theirs)
 
 
+def session_paths(cfg, remote, s, rreal):
+    """(local, remote) paths that make up a session: its file, then for Claude its folder (subagent transcripts
+    and tool results), file-history and memory. rreal is the realpath of its folder on the remote."""
+    sid, lf = s['id'], s['local_session_file']
+    if s['agent'] != 'claude-code':
+        rel = os.path.relpath(lf, os.path.join(codex_home(), 'sessions'))
+        return [(lf, f'{remote.expand("~/.codex/sessions")}/{rel}')]
+    acc = account(cfg, s['account'])
+    ldir, rdir = expand(acc['local_dir']), remote.expand(acc['remote_dir'])
+    lslug, rproj = os.path.basename(os.path.dirname(lf)), f'{rdir}/projects/{slug(rreal)}'
+    return [(lf, f'{rproj}/{sid}.jsonl'), (f'{ldir}/projects/{lslug}/{sid}', f'{rproj}/{sid}'),
+            (f'{ldir}/file-history/{sid}', f'{rdir}/file-history/{sid}'),
+            (f'{ldir}/projects/{lslug}/memory', f'{rproj}/memory')]
+
+
+def file_sizes(paths):
+    """{path: {relpath: size}} of the regular files at or under each path ('' for a path that is a file), no size
+    cap: the lid gate must count a 30 MB subagent transcript too. A missing path has none."""
+    out = {}
+    for p in paths:
+        q, out[p] = expand(p), {}
+        if os.path.isfile(q):
+            out[p][''] = os.path.getsize(q)
+        for d, _, names in os.walk(q):
+            for n in names:
+                with contextlib.suppress(OSError):
+                    st = os.lstat(os.path.join(d, n))
+                    if stat.S_ISREG(st.st_mode):
+                        out[p][os.path.relpath(os.path.join(d, n), q)] = st.st_size
+    return out
+
+
+def due(src, dst):
+    """Bytes rsync sends to bring dst ({relpath: size}) up to src: what a file there lacks when it is shorter
+    (session files only grow, and rsync sends only the new part), else the whole file."""
+    return sum(n - dst[r] if dst.get(r) is not None and dst[r] <= n else n for r, n in src.items())
+
+
+def lid_fits(cfg, remote, sessions, places, started):
+    """go --trigger lid: (fits, bytes, seconds needed, seconds left) for moving these sessions, which run in places
+    repos or folders, before the sleep the app holds ends."""
+    pm = cfg['path_map']
+    # The remote folder's realpath is not asked for: a cwd under a link there reads as new, so more, not less.
+    pairs = list(dict.fromkeys(p for s in sessions
+                               for p in session_paths(cfg, remote, s, map_path(s['local_cwd'], pm) or '')))
+    try:
+        theirs = remote.json(['sizes'], [b for _, b in pairs], timeout=time_left(started + LID_HOLD))
+    except WdError as e:
+        log(f'go: could not ask {remote.name} what it has ({e}); counting every file')
+        theirs = {}
+    mine = file_sizes([a for a, _ in pairs])
+    n = sum(due(mine[a], theirs.get(b) or {}) for a, b in pairs)
+    need = GATE_START + GATE_SESSION * len(sessions) + GATE_PLACE * places + n / rate(remote.name)
+    left = LID_HOLD - (time.time() - started)
+    return need <= left, n, need, left
+
+
 def place_session(cfg, remote, s):
     pm = cfg['path_map']
     rcwd = map_path(s['local_cwd'], pm)
@@ -1671,30 +1794,36 @@ def place_session(cfg, remote, s):
         raise WdError(f'{s["local_cwd"]} is not under any path_map prefix')
     rreal = remote.run(['realpath', rcwd]).strip()
     s.update(remote_cwd=rcwd, remote_realpath=rreal)
-    sid = s['id']
-    if s['agent'] == 'claude-code':
-        acc = account(cfg, s['account'])
-        ldir, rdir = expand(acc['local_dir']), remote.expand(acc['remote_dir'])
-        lslug = os.path.basename(os.path.dirname(s['local_session_file']))
-        rproj = f'{rdir}/projects/{slug(rreal)}'
-        remote.run(['mkdir', rproj, f'{rdir}/file-history'])
-        remote.rsync(['-t', s['local_session_file'], remote.rsync_url(f'{rproj}/{sid}.jsonl')])
-        for src, dst in ((f'{ldir}/projects/{lslug}/{sid}', f'{rproj}/{sid}'),
-                         (f'{ldir}/file-history/{sid}', f'{rdir}/file-history/{sid}'),
-                         (f'{ldir}/projects/{lslug}/memory', f'{rproj}/memory')):
-            if os.path.isdir(src):
+    lf, claude = s['local_session_file'], s['agent'] == 'claude-code'
+    pairs = session_paths(cfg, remote, s, rreal)
+    remote.run(['mkdir', *dict.fromkeys(os.path.dirname(b) for _, b in pairs)])
+    mine, theirs = file_sizes([a for a, _ in pairs]), remote.json(['sizes'], [b for _, b in pairs])
+    todo = [(a, b, due(mine[a], theirs.get(b) or {})) for a, b in pairs if a == lf or os.path.isdir(a)]
+    total, done, mb = sum(n for *_, n in todo), 0, 1 << 20
+    count_copy(cfg, total)
+    try:
+        for a, b, n in todo:
+            if total >= mb:
+                progress(s['id'], f'Copying {s.get("tab") or s["id"][:8]}: {done / mb:.0f} of {total / mb:.0f} MB')
+            t = time.time()
+            if a != lf:
                 # Sessions in one folder share its memory dir; two rsyncs into it at once collide on temp files.
-                with dest_lock(dst):
-                    remote.rsync(['-rltu', src + '/', remote.rsync_url(dst + '/')])
-        remote.run(['trust', acc['remote_json'], rreal])
-        s['remote_session_file'] = f'{rproj}/{sid}.jsonl'
-    else:
-        rel = os.path.relpath(s['local_session_file'], os.path.join(codex_home(), 'sessions'))
-        rroot = remote.expand('~/.codex/sessions')
-        remote.run(['mkdir', os.path.dirname(f'{rroot}/{rel}')])
-        push_mapped(remote, os.path.join(codex_home(), 'sessions'), [(rel, rel)], rroot,
-                    transform=None if is_identity(pm) else (lambda _: True), pairs=pm)
-        s['remote_session_file'] = f'{rroot}/{rel}'
+                with dest_lock(b):
+                    remote.rsync(['-rltu', a + '/', remote.rsync_url(b + '/')])
+            elif claude:
+                remote.rsync(['-t', a, remote.rsync_url(b)])
+            else:
+                croot = os.path.join(codex_home(), 'sessions')
+                rel = os.path.relpath(a, croot)
+                push_mapped(remote, croot, [(rel, rel)], remote.expand('~/.codex/sessions'),
+                            transform=None if is_identity(pm) else (lambda _: True), pairs=pm)
+            copied(n, t)
+            done += n
+    finally:
+        progress(s['id'], None)
+    if claude:
+        remote.run(['trust', account(cfg, s['account'])['remote_json'], rreal])
+    s['remote_session_file'] = pairs[0][1]
 
 
 _dest_locks, _dest_locks_guard = {}, threading.Lock()
@@ -1838,6 +1967,19 @@ def finish_local(hc, s):
     hc.send(t, f'warpdrive hold {s["id"]}')
 
 
+def carry_on(cfg, hc, s):
+    """After a failed move that interrupted the local agent: tell it to carry on, as nothing else would. Only an
+    agent still running and idle: one someone has prompted since is left alone."""
+    t = s['local_terminal']
+    try:
+        info = hc.get(t) or {}
+        if pid_alive(s['pid']) and (info.get('status') or {}).get('state') in ('idle', 'done'):
+            hc.send(t, f'warpdrive could not move this session to {cfg["remote"]["name"]}, so it stays on '
+                       f'{local_name()}. Files and git state are as you left them. Carry on where you left off.')
+    except WdError as e:
+        log(f'{s["id"][:8]}: could not tell the agent here to carry on: {e}')
+
+
 def kill_remote(hc, t, wait=10):
     info = hc.get(t)
     if info and info.get('state') == 'live':
@@ -1879,9 +2021,11 @@ def in_parallel(fn, items):
 
 
 @shows_progress
-def go(cfg, terminals=None, all_=False, trigger='manual', hc=None, states=None, space=None, to=None):
+def go(cfg, terminals=None, all_=False, trigger='manual', hc=None, states=None, space=None, to=None, started=None):
+    """started: when the lid command began (time.time()), for the lid gate's budget."""
     hc = hc or HC
     t0 = time.time()
+    started = started or t0
     progress('step', 'Resolving sessions')
     if sum(map(bool, (terminals, all_, space))) != 1:
         raise WdError('name the terminals to hand over, or use --all or --space')
@@ -1975,7 +2119,6 @@ def go(cfg, terminals=None, all_=False, trigger='manual', hc=None, states=None, 
     if skipped_remotes:
         log('go: not ready: ' + '; '.join(f'{n}: {e}' for n, e in skipped_remotes))
     lap(f'go: chose {name}', t0)
-    progress('step', 'Interrupting')
 
     def refuse(other, p, sid):
         return WdError(f'{p} is on {other} with session {sid[:8]}; bring that session '
@@ -1986,12 +2129,25 @@ def go(cfg, terminals=None, all_=False, trigger='manual', hc=None, states=None, 
     # A refused agent still working here may edit other repos: guard them like any busy one, below.
     busy = [s for s in sessions if s['id'] in refused and s['was_working']]
     sessions = [s for s in sessions if s['id'] not in refused]
+    if trigger == 'lid' and sessions:
+        # All or none: a batch that fits only in part would still interrupt agents it cannot move in time.
+        fits, n, need, left = lid_fits(cfg, remote, sessions, len({p for s in sessions for p in sum(cwd_paths(s), [])}),
+                                       started)
+        log(f'go: lid gate: about {n / (1 << 20):.1f} MB, {need:.0f} s needed, {left:.0f} s left')
+        if not fits:
+            who = ', '.join(s.get('tab') or s['id'][:8] for s in sessions)
+            notify(cfg, f'{who} stay{"s" if len(sessions) == 1 else ""} here: about '
+                        f'{n / (1 << 20):.{0 if n >= 10 << 20 else 1}f} MB to copy to {name}, more than fits before sleep')
+            return 0
 
     # Resolve and interrupt everything first; the lid is closing.
+    progress('step', 'Interrupting')
+    interrupted = set()
     for s in sessions:
         if s['was_working']:
             try:
                 hc.interrupt(s['local_terminal'])
+                interrupted.add(s['id'])
             except WdError as e:
                 busy.append(s)
                 failed.append((s, WdError(f'could not interrupt it, so it keeps working here: {e}')))
@@ -2160,6 +2316,9 @@ def go(cfg, terminals=None, all_=False, trigger='manual', hc=None, states=None, 
         event(s, f'handover failed: {e}')
         save_session(s)
         notify(cfg, f'{s["id"][:8]} stays here: {e}')
+        if s['id'] in interrupted and not crash:
+            carry_on(cfg, hc, s)
+    record_rate(name)
     if crash:
         raise crash
     if ok:
@@ -2172,8 +2331,19 @@ def go(cfg, terminals=None, all_=False, trigger='manual', hc=None, states=None, 
 
 def copy_session_back(cfg, remote, s):
     sid, lf = s['id'], s['local_session_file']
+    pairs = [(s['remote_session_file'], lf)] + [
+        (b, a) for a, b in session_paths(cfg, remote, s, s.get('remote_realpath') or '')[1:]]
+    theirs, mine = remote.json(['sizes'], [a for a, _ in pairs]), file_sizes([b for _, b in pairs])
+    t0, n = time.time(), sum(due(theirs.get(a) or {}, mine[b]) for a, b in pairs)
     with tempfile.TemporaryDirectory() as td:
         tmp = os.path.join(td, 'session.jsonl')
+        if os.path.exists(lf):  # rsync then sends only what the remote added, not the whole file
+            with open(lf, 'rb') as f:
+                seed = f.read()
+            if s['agent'] == 'codex':  # the remote copy has remote paths in it
+                seed = map_text(seed.decode(errors='surrogateescape'), cfg['path_map']).encode(errors='surrogateescape')
+            with open(tmp, 'wb') as f:
+                f.write(seed)
         remote.rsync(['-t', remote.rsync_url(s['remote_session_file']), tmp])
         with open(tmp, 'rb') as f:
             data = f.read()
@@ -2185,20 +2355,11 @@ def copy_session_back(cfg, remote, s):
         os.makedirs(os.path.dirname(backup), exist_ok=True)
         shutil.copy2(lf, backup)
     write_atomic(lf, data, file_mode(lf, 0o600))
-    if s['agent'] != 'claude-code':
-        return
-    acc = account(cfg, s['account'])
-    ldir, rdir = expand(acc['local_dir']), remote.expand(acc['remote_dir'])
-    lslug = os.path.basename(os.path.dirname(lf))
-    rproj = f'{rdir}/projects/{slug(s["remote_realpath"])}'
-    pairs = [(f'{rproj}/{sid}', f'{ldir}/projects/{lslug}/{sid}'),
-             (f'{rdir}/file-history/{sid}', f'{ldir}/file-history/{sid}'),
-             (f'{rproj}/memory', f'{ldir}/projects/{lslug}/memory')]
-    have = set(remote.json(['exists'] + [a for a, _ in pairs]))
-    for src, dst in pairs:
-        if src in have:
+    for src, dst in pairs[1:]:
+        if theirs.get(src):
             os.makedirs(dst, exist_ok=True)
             remote.rsync(['-rltu', remote.rsync_url(src + '/'), dst + '/'])
+    copied(n, t0)
 
 
 def pull_changed(remote, local_root, remote_root, remote_files, old, id8, what):
@@ -2426,6 +2587,8 @@ def back_from(cfg, sessions, trigger, hc):
     name = cfg['remote']['name']
     problems = 0
     repos = load_repos()
+    with _progress_lock:  # each remote's rate is its own
+        _copying.update(sent=0, secs=0.0)
 
     def fail(s, e):
         nonlocal problems
@@ -2532,6 +2695,7 @@ def back_from(cfg, sessions, trigger, hc):
         others = [x for x in repos[r].get('sessions', []) if (load_session(x) or {}).get('owner') == 'remote']
         repos[r].update(owner='remote' if others else 'local', sessions=others)
     save_repos(repos)
+    record_rate(name)
     if ok:
         notify(cfg, f'Brought back {ok} session{"s" if ok != 1 else ""} from {name}')
     return problems
@@ -2644,7 +2808,8 @@ def pause(on):
     print(json.dumps({'paused': on}))
 
 
-def lid(cfg, state, external, hc=None):
+def lid(cfg, state, external, hc=None, started=None):
+    started = started or time.time()
     path = os.path.join(state_dir(), 'lid.json')
     try:
         prev = read_json(path) or {}
@@ -2660,7 +2825,7 @@ def lid(cfg, state, external, hc=None):
             say('lid closed with an external display attached; staying here')
             return 0
         # Only sessions mid-task by default: idle ones lose nothing by waiting, and each costs remote memory.
-        return go(cfg, all_=True, trigger='lid', hc=hc, states=cfg['lid_states'])
+        return go(cfg, all_=True, trigger='lid', hc=hc, states=cfg['lid_states'], started=started)
     if cfg['return_on_open']:
         lidded = [s for s in all_sessions(skip_bad=True) if s.get('owner') == 'remote' and s.get('trigger') == 'lid']
         if prev.get('state') == 'open' and prev.get('down'):
@@ -3541,6 +3706,11 @@ def r_used_since(a):
     return 0
 
 
+def r_sizes(a):
+    print(json.dumps(file_sizes(r_payload())))
+    return 0
+
+
 def r_exists(a):
     paths = a.paths or r_payload()  # a long list comes on stdin
     print(json.dumps([p for p in paths if os.path.lexists(expand(p))]))
@@ -3773,6 +3943,7 @@ def r_doctor(a):
 # ---------------------------------------------------------------- command line
 
 def main(argv=None):
+    started = time.time()  # the lid gate counts the time spent waiting for the lock too
     p = argparse.ArgumentParser(prog='warpdrive', description='Hand running coding agents to another machine and back.')
     p.add_argument('--version', action='version', version=VERSION)
     sub = p.add_subparsers(dest='cmd', metavar='COMMAND')
@@ -3824,7 +3995,8 @@ def main(argv=None):
     cmd('resume', lambda a: pause(False), 'turn the lid trigger back on')
     sp = cmd('hold', lambda a: hold(load_config(), a.id), 'run in the local pane while the remote owns ID')
     sp.add_argument('id')
-    sp = cmd('lid', lambda a: lid(load_config(), a.state, a.external_display), 'called by lidwatch', lock=True)
+    sp = cmd('lid', lambda a: lid(load_config(), a.state, a.external_display, started=started), 'called by lidwatch',
+             lock=True)
     sp.add_argument('state', choices=['closed', 'open'])
     sp.add_argument('--external-display', action='store_true')
 
@@ -3854,6 +4026,7 @@ def main(argv=None):
     rcmd('realpath', r_realpath, 'path')
     rcmd('mkdir', r_mkdir, ('paths', {'nargs': '+'}))
     rcmd('exists', r_exists, ('paths', {'nargs': '*'}))
+    rcmd('sizes', r_sizes)
     rcmd('used-since', r_used_since, 'path', 'since')
     rcmd('trust', r_trust, 'json', 'path')
     rcmd('merge-account-json', r_merge_account_json, 'json')

@@ -13,6 +13,15 @@ All notable changes to warpdrive are in this file. The format follows [Keep a Ch
 ### Changed
 
 - The release tarball, `install.sh` and the Homebrew formula now include the Herdr mod. `install.sh` puts it in `~/.local/share/warpdrive/herdr/`, and `install.sh --uninstall` removes that folder.
+- Before a lid close interrupts anyone, warpdrive checks that the move can finish before the Mac sleeps (the app holds sleep for 28 seconds). It counts the session files the remote does not have yet, and uses the speed of the last move or return to that remote. If the move will not fit, every session stays on the Mac and keeps working, and you get one notification, such as "reviews stays here: about 9.2 MB to copy to spark, more than fits before sleep". Moves from the menu or the command line are never stopped. On 2 Dec a lid close slept part way through copying 9 MB over a slow link and left the agent stopped on the Mac.
+- If a move fails after warpdrive interrupted an agent, warpdrive now tells the agent on the Mac to carry on. Before, it sat idle until someone noticed.
+- warpdrive records how fast each move and return copied, in `~/.local/state/warpdrive/rates.json`. When the last one was under 20 MB a second, it compresses what rsync copies, which is 2 to 3.5 times faster over a relay.
+
+### Changed
+
+- The menu bar app's progress lines now include a session's own files, such as "Copying reviews: 2 of 9 MB", and those files count towards `large_copy_mb`. The notification now reads "Copying at least 120 MB to spark".
+- Bringing a session back now copies only what the remote added to its transcript, not the whole file.
+- A failed copy now says which file or folder it was copying, instead of the first 120 characters of the rsync command.
 
 ## [0.7.1] - 2026-12-03
 

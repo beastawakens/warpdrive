@@ -1072,7 +1072,7 @@ class ProgressTests(Base):
                 wd.shows_progress(lambda: [wd.sync_repo(self.cfg, self.remote, self.hc, r) for r in (a, b)])()
             return [c.args[1] for c in n.call_args_list]
         self.assertEqual(move(b'x', 2), [])  # 1.2 MB is under 2 MB
-        self.assertEqual(move(b'y', 1), ['Copying at least 1 MB of ignored files to spark'])  # both repos, one notice
+        self.assertEqual(move(b'y', 1), ['Copying at least 1 MB to spark'])  # both repos, one notice
         self.assertEqual(move(b'y', 1), [])  # the remote has them: nothing to copy
 
     def test_large_copy_mb_must_be_a_number(self):
@@ -1085,6 +1085,175 @@ class ProgressTests(Base):
             write(cfgp, json.dumps(dict(good, large_copy_mb=bad)))
             with self.assertRaisesRegex(wd.WdError, 'large_copy_mb'):
                 wd.load_config()
+
+
+class PlacementTests(Base):
+    """The session's own files: counted, timed, gated on a lid close, seeded on the way back."""
+
+    def big_session(self, mb=2, working=True):
+        proj = self.make_repo('proj')
+        agent, sfile = self.claude_session(proj, working=working)
+        self.hc.terms['t1']['where'] = 'daily / reviews'
+        write(os.path.join(os.path.dirname(sfile), SID, 'subagents', 'agent-1.jsonl'), b'x' * (mb << 20))
+        return proj, agent, sfile
+
+    def lid_close(self, **kw):
+        with mock.patch.object(wd, 'notify') as n:
+            rc = wd.lid(self.cfg, 'closed', False, hc=self.hc, **kw)
+        return rc, [c.args[1] for c in n.call_args_list]
+
+    def test_lid_gate_keeps_everything_here_and_interrupts_nobody(self):
+        _, agent, _ = self.big_session()
+        with mock.patch.object(wd, 'DEFAULT_RATE', 50_000):  # 2 MB at 50 kB/s: 40 s
+            rc, notes = self.lid_close()
+        self.assertEqual(rc, 0)
+        self.assertEqual(notes, ['reviews stays here: about 2.0 MB to copy to spark, more than fits before sleep'])
+        self.assertFalse([c for c in self.hc.calls if c[0] in ('interrupt', 'run', 'send')])
+        self.assertIsNone(agent.poll())
+        self.assertIsNone(wd.load_session(SID))
+        self.assertIn('lid gate', read(os.path.join(wd.state_dir(), 'warpdrive.log')).decode())
+
+    def test_lid_gate_counts_only_what_the_remote_lacks(self):
+        proj, _, _ = self.big_session()
+        self.assertEqual(wd.go(self.cfg, ['t1'], hc=self.hc), 0)  # by hand: never gated
+        self.assertEqual(wd.back(self.cfg, [SID], hc=self.hc), 0)
+        self.claude_session(proj)  # running here again, mid-task
+        with mock.patch.object(wd, 'DEFAULT_RATE', 50_000):
+            rc, notes = self.lid_close()
+        self.assertEqual(rc, 0)
+        self.assertEqual(wd.load_session(SID)['trigger'], 'lid')  # the remote had the 2 MB: it fitted
+        self.assertIn(('interrupt', 't1'), self.hc.calls)
+
+    def test_lid_gate_counts_the_time_already_used(self):
+        self.big_session(mb=0)
+        rc, notes = self.lid_close(started=time.time() - (wd.LID_HOLD - 5))
+        self.assertEqual(len(notes), 1)
+        self.assertIn('more than fits before sleep', notes[0])
+        self.assertFalse([c for c in self.hc.calls if c[0] == 'interrupt'])
+        rc, notes = self.lid_close()
+        self.assertEqual(wd.load_session(SID)['owner'], 'remote')
+
+    def test_manual_moves_are_never_gated(self):
+        _, agent, _ = self.big_session()
+        with mock.patch.object(wd, 'DEFAULT_RATE', 1), mock.patch.object(wd, 'lid_fits') as gate:
+            self.assertEqual(wd.go(self.cfg, ['t1'], hc=self.hc), 0)
+            self.assertEqual(wd.go(self.cfg, all_=True, hc=self.hc), 0)  # nothing left, and no gate either
+        gate.assert_not_called()
+        self.assertEqual(wd.load_session(SID)['owner'], 'remote')
+
+    def test_rate_is_recorded_after_a_move_and_a_back(self):
+        _, _, sfile = self.big_session()
+        self.assertEqual(wd.rate('spark'), wd.DEFAULT_RATE)
+        self.assertFalse(wd.Remote(self.cfg).compress, 'never for a local folder')
+        with mock.patch.object(wd, 'RATE_MIN', 1 << 20):
+            self.assertEqual(wd.go(self.cfg, ['t1'], hc=self.hc), 0)
+            after_go = json.loads(read(wd.rates_path()))['spark']
+            self.assertGreaterEqual(after_go['bytes'], 2 << 20)
+            self.assertGreater(after_go['seconds'], 0)
+            self.assertEqual(wd.rate('spark'), after_go['bytes'] / after_go['seconds'])
+            rfile = wd.load_session(SID)['remote_session_file']
+            with open(os.path.join(os.path.dirname(rfile), SID, 'subagents', 'agent-1.jsonl'), 'ab') as f:
+                f.write(b'y' * (2 << 20))
+            self.assertEqual(wd.back(self.cfg, [SID], hc=self.hc), 0)
+            after_back = json.loads(read(wd.rates_path()))['spark']
+        self.assertEqual(after_back['bytes'], 2 << 20)  # only what the remote added
+        self.assertNotEqual(after_back, after_go)
+
+    def test_small_copies_keep_the_last_rate(self):
+        self.big_session(mb=0)
+        self.assertEqual(wd.go(self.cfg, ['t1'], hc=self.hc), 0)
+        self.assertFalse(os.path.exists(wd.rates_path()))
+        write(wd.rates_path(), 'not json')
+        self.assertEqual(wd.rate('spark'), wd.DEFAULT_RATE)
+
+    def test_compression_only_below_the_threshold_and_never_locally(self):
+        cfg = json.loads(json.dumps(self.cfg))
+        cfg['remote'].update(ssh='fakehost')
+        seen = []
+        with mock.patch.object(wd, 'run', side_effect=lambda cmd, **k: seen.append(cmd) or mock.Mock(returncode=0)):
+            wd.Remote(cfg).rsync(['-t', 'a', 'fakehost:b'])  # no record yet: assume a slow link
+            wd.write_json(wd.rates_path(), {'spark': {'bytes': 100 << 20, 'seconds': 1}})
+            wd.Remote(cfg).rsync(['-t', 'a', 'fakehost:b'])
+            wd.write_json(wd.rates_path(), {'spark': {'bytes': 5 << 20, 'seconds': 1}})
+            wd.Remote(cfg).rsync(['-t', 'a', 'fakehost:b'])
+            wd.Remote(self.cfg).rsync(['-t', 'a', 'b'])
+        self.assertEqual([('-z' in c, f'--compress-level={wd.COMPRESS_LEVEL}' in c) for c in seen],
+                         [(True, True), (False, False), (True, True), (False, False)])
+
+    def test_compressed_copies_work_over_ssh(self):
+        bin_dir = os.path.join(self.tmp, 'bin')  # as in test_rsync_paths_with_spaces_and_quotes
+        write(os.path.join(bin_dir, 'ssh'), '#!/bin/sh\nwhile [ "$1" = -o ]; do shift 2; done\nshift\nexec sh -c "$*"\n', 0o755)
+        cfg = json.loads(json.dumps(self.cfg))
+        cfg['remote'].update(ssh='fakehost')
+        remote = wd.Remote(cfg)
+        self.assertTrue(remote.compress)
+        src, dst = os.path.join(self.tmp, 'src'), os.path.join(self.tmp, 'dst')
+        write(os.path.join(src, 'f.txt'), 'hello\n' * 1000)
+        os.makedirs(dst)
+        with mock.patch.dict(os.environ, {'PATH': bin_dir + ':' + os.environ['PATH']}):
+            wd.push_files(remote, src, ['f.txt'], dst)
+        self.assertEqual(read(os.path.join(dst, 'f.txt')), b'hello\n' * 1000)
+
+    def test_placement_is_counted_in_progress_and_large_copy_mb(self):
+        self.big_session()
+        self.cfg['large_copy_mb'] = 1
+        seen, rsync = [], wd.Remote.rsync
+
+        def counted(remote, args):
+            seen.append([l for l in json.loads(read(wd.progress_path()))['lines'] if l.startswith('Copying')])
+            return rsync(remote, args)
+        with mock.patch.object(wd.Remote, 'rsync', counted), mock.patch.object(wd, 'notify') as n:
+            self.assertEqual(wd.go(self.cfg, ['t1'], hc=self.hc), 0)
+        # The transcript, its folder (2 MB), file-history, memory.
+        self.assertEqual(seen, [['Copying reviews: 0 of 2 MB']] * 2 + [['Copying reviews: 2 of 2 MB']] * 2)
+        self.assertIn('Copying at least 2 MB to spark', [c.args[1] for c in n.call_args_list])
+
+    def test_back_seeds_the_session_file_with_the_local_copy(self):
+        _, _, sfile = self.big_session(mb=0)
+        self.assertEqual(wd.go(self.cfg, ['t1'], hc=self.hc), 0)
+        before = read(sfile)
+        with open(wd.load_session(SID)['remote_session_file'], 'a') as f:
+            f.write('{"type": "user"}\n')
+        seeds, rsync = [], wd.Remote.rsync
+
+        def seen(remote, args):
+            if args[-1].endswith('session.jsonl'):
+                seeds.append(read(args[-1]))
+            return rsync(remote, args)
+        with mock.patch.object(wd.Remote, 'rsync', seen):
+            self.assertEqual(wd.back(self.cfg, [SID], hc=self.hc), 0)
+        self.assertEqual(seeds, [before])
+        self.assertEqual(read(sfile), before + b'{"type": "user"}\n')
+
+    def test_a_failed_copy_names_what_it_was_copying(self):
+        missing, dst = os.path.join(self.tmp, 'no-such-file'), os.path.join(self.tmp, 'dst')
+        with self.assertRaises(wd.WdError) as cm:
+            self.remote.rsync(['-t', missing, dst])
+        self.assertTrue(str(cm.exception).startswith(f'copying {missing} to {dst} failed: '), str(cm.exception))
+
+    def test_a_failed_move_tells_the_interrupted_agent_to_carry_on(self):
+        proj = self.make_repo('proj')
+        agent, _ = self.claude_session(proj, working=True)
+        self.hc.start_state = 'finished'
+        real = self.hc.interrupt
+
+        def interrupt(t):
+            real(t)
+            self.hc.terms[t]['status']['state'] = 'idle'  # as Esc leaves it
+        with mock.patch.object(self.hc, 'interrupt', interrupt):
+            self.assertEqual(wd.go(self.cfg, ['t1'], hc=self.hc), 1)
+        sent = [c for c in self.hc.calls if c[0] == 'send']
+        self.assertEqual(len(sent), 1)
+        self.assertEqual(sent[0][1], 't1')
+        self.assertIn('could not move this session to spark', sent[0][2])
+        self.assertIsNone(agent.poll())
+
+    def test_carry_on_leaves_an_agent_someone_prompted_since(self):
+        proj = self.make_repo('proj')
+        self.claude_session(proj, working=True)  # still working: someone else set it going
+        self.hc.start_state = 'finished'
+        self.assertEqual(wd.go(self.cfg, ['t1'], hc=self.hc), 1)
+        self.assertFalse([c for c in self.hc.calls if c[0] == 'send'])
 
 
 # ---------------------------------------------------------------- sessions, go and back end to end

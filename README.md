@@ -138,6 +138,8 @@ To convert a config, rename `remote` to `remotes` and put its object in a list, 
 
 When the lid closes, warpdrive hands all the sessions to the first machine that is ready. It skips one Herdr says needs a login or cannot be reached, asks the rest over ssh at the same time, and uses the first in your order that answers within 8 seconds and runs (or can be given) this version of warpdrive. To pick a machine yourself, use `warpdrive go --to NAME` or "Move to <machine>" in the menu. Opening the lid brings sessions back from every machine; one that cannot be reached does not hold up the others.
 
+The Mac holds off sleep for 28 seconds at most while sessions move. Before it interrupts anyone, a lid close works out how long the move will take: how much of each session's files the machine still lacks, at the speed the last move to it copied. If it will not finish in time, every session stays on the Mac, keeps its turn and carries on when the Mac wakes, and warpdrive sends one notification, such as "reviews stays here: about 9.2 MB to copy to spark, more than fits before sleep". Moves from the menu or the command line always go ahead. Over a slow link (under 20 MB a second at the last move), warpdrive compresses what it copies.
+
 A repo or folder in use on one machine cannot go to another until its session comes back. When the lid closes, the machine that already has a session's repo goes first. If it is not ready, warpdrive leaves that session working on the Mac and tells you which machine has the repo.
 
 Do not rename or remove a machine while sessions are on it. warpdrive finds them by name, and cannot bring them back until you put the machine back in the config.
@@ -190,7 +192,8 @@ Logs go to `~/.local/state/warpdrive/warpdrive.log`. Session state is in `~/.loc
 ## Limits
 
 - Only the agent moves. Dev servers, test runs and watchers stop with the local terminal.
-- A turn in progress is interrupted. warpdrive tells the agent it moved and asks it to carry on.
+- A turn in progress is interrupted. warpdrive tells the agent it moved and asks it to carry on. If the move then fails, warpdrive tells the agent on the Mac to carry on there.
+- The lid close's time check guesses the time that setting up repos takes, and does not count ignored files in repos. The first lid close to a machine assumes a slow link (0.5 MB a second) until a move or a return has measured it.
 - Submodules keep their recorded commit, but warpdrive does not copy their contents. Untracked repos nested inside a repo are not copied at all.
 - warpdrive refuses to hand over a repo during a merge, rebase, cherry-pick or revert, and never checks out over a repo on the remote that it did not create.
 - When the Mac copy cannot be moved forward safely (it changed meanwhile, it is a sparse checkout, or the remote stopped tracking files that exist here), the remote work comes back on a `warpdrive/<id>` branch instead.
