@@ -165,6 +165,7 @@ struct Item {
     var action: Action?
     var children: [Item] = []
     var tag = 0
+    var tip: String?   // the full text, shown on hover, when the title is shortened
     static let sep = Item(kind: .separator)
     static func header(_ t: String) -> Item { Item(kind: .header, title: t, enabled: false) }
 }
@@ -195,7 +196,12 @@ func recentItems(_ history: [Event]) -> [Item] {
     for e in history {   // newest first, so each day's lines are already together
         let d = day(e.at)
         if d != last { if last != nil { out.append(.sep) }; out.append(.header(d)); last = d }
-        out.append(Item(title: ([clock(e.at), e.event] + (e.space.isEmpty ? [] : [e.tab.isEmpty ? e.space : "\(e.space) / \(e.tab)"])).joined(separator: " "), enabled: false))
+        let place = e.space.isEmpty ? [] : [e.tab.isEmpty ? e.space : "\(e.space) / \(e.tab)"]
+        // An error can run to hundreds of characters; shorten the event, never the time or the tab.
+        let event = e.event.count > 60 ? String(e.event.prefix(59)) + "…" : e.event
+        var i = Item(title: ([clock(e.at), event] + place).joined(separator: " "), enabled: false)
+        if event != e.event { i.tip = ([clock(e.at), e.event] + place).joined(separator: " ") }
+        out.append(i)
     }
     return out
 }
@@ -558,6 +564,7 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
             mi.isEnabled = i.enabled && i.kind == .item
             mi.state = i.checked ? .on : .off
             mi.tag = i.tag
+            mi.toolTip = i.tip
             if let a = i.action { actions[mi] = a; mi.target = self; mi.action = #selector(fire(_:)) }
             if !i.children.isEmpty { let sub = NSMenu(); add(i.children, to: sub); mi.submenu = sub; mi.isEnabled = true }
             m.addItem(mi)

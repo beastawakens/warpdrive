@@ -6,7 +6,8 @@ All notable changes to warpdrive are in this file. The format follows [Keep a Ch
 
 ### Changed
 
-- The menu bar app's Recent submenu groups events by day, under Today, Yesterday or a date such as 1st Dec.
+- The menu bar app's Recent submenu groups events by day, under Today, Yesterday or a date such as 1st Dec. An event longer than 60 characters, such as an rsync error, is cut short with the full text on hover.
+- Four timing tests allow more time, so they pass on a busy machine.
 
 ## [0.7.0] - 2026-12-02
 
