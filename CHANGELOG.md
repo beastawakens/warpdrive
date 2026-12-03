@@ -14,7 +14,7 @@ All notable changes to warpdrive are in this file. The format follows [Keep a Ch
 
 - The release tarball, `install.sh` and the Homebrew formula now include the Herdr mod. `install.sh` puts it in `~/.local/share/warpdrive/herdr/`, and `install.sh --uninstall` removes that folder.
 - Before a lid close interrupts anyone, warpdrive checks that the move can finish before the Mac sleeps (the app holds sleep for 28 seconds). It counts the session files the remote does not have yet, and uses the speed of the last move or return to that remote. If the move will not fit, every session stays on the Mac and keeps working, and you get one notification, such as "reviews stays here: about 9.2 MB to copy to spark, more than fits before sleep". Moves from the menu or the command line are never stopped. On 2 Dec a lid close slept part way through copying 9 MB over a slow link and left the agent stopped on the Mac.
-- If a move fails after warpdrive interrupted an agent, warpdrive now tells the agent on the Mac to carry on. Before, it sat idle until someone noticed.
+- If a move fails after warpdrive interrupted an agent, warpdrive now tells the agent on the Mac to carry on. Before, it sat idle until someone noticed. It is left idle if warpdrive could not stop the copy it started on the remote, so that two agents do not work on the same session.
 - warpdrive records how fast each move and return copied, in `~/.local/state/warpdrive/rates.json`. When the last one was under 20 MB a second, it compresses what rsync copies, which is 2 to 3.5 times faster over a relay.
 
 ### Changed

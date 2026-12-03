@@ -1124,6 +1124,30 @@ class PlacementTests(Base):
         self.assertEqual(wd.load_session(SID)['trigger'], 'lid')  # the remote had the 2 MB: it fitted
         self.assertIn(('interrupt', 't1'), self.hc.calls)
 
+    def test_lid_gate_finds_the_files_under_a_link_on_the_remote(self):
+        self.big_session()
+        self.assertEqual(wd.go(self.cfg, ['t1'], hc=self.hc), 0)
+        self.assertEqual(wd.back(self.cfg, [SID], hc=self.hc), 0)
+        st = wd.load_session(SID)
+        # As on spark, where ~/.claude is a link: the transcripts sit under the realpath's slug, not the cwd's.
+        rproj = os.path.dirname(st['remote_session_file'])
+        os.rename(rproj, os.path.join(os.path.dirname(rproj), wd.slug('/linked/proj')))
+        wd.save_session(dict(st, remote_realpath='/linked/proj'))
+        self.claude_session(st['local_cwd'])
+        seen, real = [], wd.lid_fits
+        with mock.patch.object(wd, 'DEFAULT_RATE', 50_000), \
+                mock.patch.object(wd, 'lid_fits', lambda *a: seen.append(real(*a)) or seen[-1]):
+            self.lid_close()
+        self.assertLess(seen[0][1], 1 << 20)  # the 2 MB folder is there already
+        self.assertEqual(wd.load_session(SID)['trigger'], 'lid')
+
+    def test_lid_gate_counts_the_repos_and_folders_of_the_last_move(self):
+        self.big_session(mb=0)
+        wd.save_session(dict(id=SID, owner='local', history=[], repos=['/a', '/b'], plain_dirs=['/c']))
+        with mock.patch.object(wd, 'lid_fits', wraps=wd.lid_fits) as gate:
+            self.lid_close()
+        self.assertEqual(gate.call_args.args[4], 4)  # the cwd's repo, /a, /b and /c
+
     def test_lid_gate_counts_the_time_already_used(self):
         self.big_session(mb=0)
         rc, notes = self.lid_close(started=time.time() - (wd.LID_HOLD - 5))
@@ -1158,6 +1182,13 @@ class PlacementTests(Base):
             after_back = json.loads(read(wd.rates_path()))['spark']
         self.assertEqual(after_back['bytes'], 2 << 20)  # only what the remote added
         self.assertNotEqual(after_back, after_go)
+
+    def test_copies_at_once_count_their_time_once(self):
+        spans = [(0, 1), (0, 1), (0.5, 2), (5, 6)]  # three at once for 2 s, then one for 1 s
+        with mock.patch.object(wd, '_copying', dict(wd._copying, sent=90 << 20, spans=spans)):
+            wd.record_rate('spark')
+        self.assertEqual(json.loads(read(wd.rates_path()))['spark']['seconds'], 3)
+        self.assertEqual(wd.rate('spark'), 30 << 20)  # 30 MB/s: fast enough to copy without -z
 
     def test_small_copies_keep_the_last_rate(self):
         self.big_session(mb=0)
@@ -1247,6 +1278,21 @@ class PlacementTests(Base):
         self.assertEqual(sent[0][1], 't1')
         self.assertIn('could not move this session to spark', sent[0][2])
         self.assertIsNone(agent.poll())
+
+    def test_no_carry_on_while_the_remote_agent_may_still_run(self):
+        proj = self.make_repo('proj')
+        self.claude_session(proj, working=True)
+        self.hc.start_state = 'finished'
+        real = self.hc.interrupt
+
+        def interrupt(t):
+            real(t)
+            self.hc.terms[t]['status']['state'] = 'idle'
+        with mock.patch.object(self.hc, 'interrupt', interrupt), mock.patch.object(wd, 'notify') as n, \
+                mock.patch.object(wd, 'kill_remote', side_effect=wd.WdError('did not stop')):
+            self.assertEqual(wd.go(self.cfg, ['t1'], hc=self.hc), 1)
+        self.assertFalse([c for c in self.hc.calls if c[0] == 'send'])
+        self.assertTrue([c for c in n.call_args_list if 'so the agent here was left idle' in c.args[1]])
 
     def test_carry_on_leaves_an_agent_someone_prompted_since(self):
         proj = self.make_repo('proj')
@@ -2259,6 +2305,22 @@ class MultiRemoteTests(Base):
         proj = self.make_repo('proj')
         self.held_elsewhere(proj)
         self.assertEqual(wd.load_repos()[proj]['sessions'], [SID])
+
+    def test_a_gated_lid_close_still_says_why_refused_sessions_stay(self):
+        proj, proj3 = self.make_repo('proj'), self.make_repo('proj3')
+        self.claude_session(proj, working=False)
+        self.assertEqual(wd.go(self.cfg, ['t1'], hc=self.hc, to='mini'), 0)
+        self.claude_session(proj, working=True, sid=self.SID2, term='t2')
+        _, sfile = self.claude_session(proj3, working=True, sid=self.SID3, term='t3')
+        write(os.path.join(os.path.dirname(sfile), self.SID3, 'subagents', 'a.jsonl'), b'x' * (2 << 20))
+        self.down('mini')  # so the batch goes to spark, which cannot take t2
+        with mock.patch.object(wd, 'DEFAULT_RATE', 50_000), mock.patch.object(wd, 'notify') as n:
+            self.assertEqual(wd.go(self.cfg, ['t2', 't3'], trigger='lid', hc=self.hc), 1)
+        notes = [c.args[1] for c in n.call_args_list]
+        self.assertTrue([x for x in notes if 'more than fits before sleep' in x])
+        self.assertIn(f'{self.SID2[:8]} stays here: {proj} is on mini', '\n'.join(notes))
+        self.assertIn(f'{proj} is on mini', wd.load_session(self.SID2)['history'][-1]['event'])
+        self.assertFalse([c for c in self.hc.calls if c[0] == 'interrupt'])
 
     def test_go_sends_a_batch_to_the_remote_that_holds_its_repo(self):
         proj = self.make_repo('proj')

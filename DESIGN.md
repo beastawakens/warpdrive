@@ -208,8 +208,9 @@ the lid trigger is paused.
 
 `~/.local/state/warpdrive/rates.json`: per remote name, `{bytes, seconds, at}` of the last go or back to it that
 copied at least 8 MB (ignored files and session files; smaller copies are mostly rsync start-up, so they keep
-the old record). bytes/seconds is the remote's rate; without a record it is 0.5 MB/s, a DERP relay. Copies that
-run at once each count their own time, so the rate reads low. The lid gate and rsync compression use it.
+the old record). bytes/seconds is the remote's rate; without a record it is 0.5 MB/s, a DERP relay. seconds is
+the time in which at least one copy ran, so copies at once (sessions, repos) count their time once. The lid
+gate and rsync compression use it.
 
 `~/.local/state/warpdrive/repos.json`: per local repo root: remote path, baseline
 {head, branch (or null if detached), worktree_commit, index_tree} = the state both sides
@@ -260,17 +261,23 @@ Lid gate (`--trigger lid` only; a move from the menu or the command line is neve
 below and before anyone is interrupted, go checks that the batch can finish before the Mac sleeps. The app
 holds sleep for `LID_HOLD` (28 s, the same figure as in the app) from when the lid command starts at the
 latest, so the time left is 28 s minus the time since `warpdrive lid` started (the lock wait included). The
-time needed is 5 s (settle, plan, remote start) + 5 s per session (go 8 runs one after another, 2.5-7 s each)
-+ 3 s per repo or folder the sessions run in + the session files the remote lacks divided by the remote's rate
-(rates.json). What the remote lacks comes from one `warpdrive remote sizes` call with every remote path of
-step 6 (sizes of every file, with no cap: one subagent transcript was 34 MB); a file there that is shorter
+time needed is 5 s (settle, plan, remote start) + 7 s per session (go 8 runs one after another, 6.3-7.1 s each
+on 1-2 Dec) + 3 s per repo or folder the sessions run in or ran in on their last move (saved state) + the
+session files the remote lacks divided by the remote's rate (rates.json). What the remote lacks comes from one
+`warpdrive remote sizes` call with every remote path of step 6 (sizes of every file, with no cap: one subagent
+transcript was 34 MB). The remote folder is the realpath the session's last move to that remote saved, when
+its remote_cwd is the same: on spark ~/.claude is a link, so the transcripts sit under the link target's slug.
+A session not moved there before uses the mapped cwd, so under a link it counts as all new. A file there that is shorter
 counts only its missing tail, as session files only grow and rsync sends only the change. If the call fails,
 every file counts. If the batch does not fit, nobody is interrupted, nothing moves, go logs the estimate and
 sends one notice ("reviews stays here: about 9.2 MB to copy to spark, more than fits before sleep"), and the
-lid close ends as one with nothing to move (exit 0). The agents keep their turns and carry on when the Mac
+lid close ends as one with nothing to move (exit 0, or 1 when sessions refused before the gate get their own
+"stays here" notice). The agents keep their turns and carry on when the Mac
 wakes. It is all or none: a batch that fits only in part would still interrupt agents it then could not move
 in time, and the next lid close, with the remote holding more, may fit. Repos found by planning and their
 ignored files are not counted (planning comes after the interrupt); the fixed costs stand in for them.
+A session whose repos sync takes most of the budget: on 2 Dec one with 5 repos spent about 24 s of the 28 s
+on work other than copying, so the gate keeps such a session on the Mac whatever it has to copy.
 
 From then on every step uses the chosen remote and its path_map. With several remotes, one that
 answers ssh in more than 8 s counts as not ready, and the log says so.
@@ -409,7 +416,8 @@ A session that go interrupted and then could not move gets a prompt typed into i
 "warpdrive could not move this session to <remote>, so it stays on <local>. Files and git state are as you
 left them. Carry on where you left off." Nothing else would set it going again. It is sent only when the
 local agent still runs and its terminal shows idle or done, so an agent someone has prompted since is left
-alone, and not after Ctrl-C.
+alone, and not after Ctrl-C. Nor is it sent when the remote agent could not be stopped: two agents would work
+on the same session. The notice then ends "so the agent here was left idle".
 
 rsync to a remote adds `-z --compress-level=3` while the remote's rate (rates.json) is below 20 MB/s, and
 never for a local-folder remote. Over a relay (about 0.6 MB/s) it copies 2-3.5 times faster; over a direct
