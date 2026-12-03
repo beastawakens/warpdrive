@@ -1164,17 +1164,51 @@ class PlacementTests(Base):
         self.assertIn('more than fits before sleep', notes[0])
         self.assertFalse([c for c in self.hc.calls if c[0] == 'interrupt'])
         wd.write_json(wd.rates_path(), {'spark': {'bytes': 60 << 20, 'seconds': 1,  # a fast direct link
-                                                  'moves': [{'overhead': 9, 'session': 6.5, 'places': 5}]}})
+                                                  'moves': [{'overhead': 9, 'session': 6.5, 'repos': 5}]}})
         rc, notes = self.lid_close()
         self.assertEqual(wd.load_session(SID)['trigger'], 'lid')
 
     def test_lid_gate_refuses_a_large_copy_over_a_slow_measured_link(self):
         self.big_session(mb=2)
         wd.write_json(wd.rates_path(), {'spark': {'bytes': 1 << 20, 'seconds': 10,  # 0.1 MB/s: 20 s for 2 MB
-                                                  'moves': [{'overhead': 9, 'session': 6.5, 'places': 1}]}})
+                                                  'moves': [{'overhead': 9, 'session': 6.5, 'repos': 1}]}})
         rc, notes = self.lid_close()
         self.assertEqual(notes, ['reviews stays here: about 2.0 MB to copy to spark, more than fits before sleep'])
         self.assertFalse([c for c in self.hc.calls if c[0] == 'interrupt'])
+
+    def test_a_slow_measured_move_does_not_close_the_lid_gate(self):
+        self.big_session(mb=0)
+        wd.record_rate('spark', {'overhead': 25, 'session': 7, 'repos': 1})  # a first move: clone and a big push
+        rc, notes = self.lid_close()  # the fixed costs, 5 + 7 + 3 = 15 s, still apply
+        self.assertEqual(wd.load_session(SID)['trigger'], 'lid')
+
+    def test_lid_gate_allows_for_settling_an_agent_it_interrupts(self):
+        self.big_session(mb=1)
+        wd.save_session(dict(id=SID, owner='local', history=[], repos=['/a', '/b', '/c', '/d', '/e']))
+        wd.write_json(wd.rates_path(), {'spark': {'bytes': 1 << 20, 'seconds': 10,  # 0.1 MB/s: 10 s for 1 MB
+                                                  'moves': [{'overhead': 9, 'session': 6.5, 'repos': 1}]}})
+        rc, notes = self.lid_close()  # 9 + 6.5 + 5 to settle + 10 = 30.5 s; 25.5 s without settle would fit
+        self.assertEqual(notes, ['reviews stays here: about 1.0 MB to copy to spark, more than fits before sleep'])
+
+    def test_rsync_start_up_stays_in_the_measured_overhead(self):
+        self.big_session(mb=0)
+        calls, real = [], wd.Remote.rsync
+
+        def slow(remote, args):  # a relay's round trips, for a copy of almost nothing
+            calls.append(args)
+            time.sleep(1.5)
+            return real(remote, args)
+        with mock.patch.object(wd.Remote, 'rsync', slow):
+            self.assertEqual(wd.go(self.cfg, ['t1'], hc=self.hc), 0)
+        self.assertGreaterEqual(wd.overheads('spark')[0], 1.5 * len(calls) - 0.2)
+
+    def test_a_move_that_synced_no_repo_records_no_overheads(self):
+        plain = os.path.join(self.work, 'notes')
+        write(os.path.join(plain, 'a.md'), 'a\n')
+        self.claude_session(plain, working=False)
+        self.assertEqual(wd.go(self.cfg, ['t1'], hc=self.hc), 0)
+        self.assertEqual(wd.load_session(SID)['owner'], 'remote')
+        self.assertIsNone(wd.overheads('spark'))
 
     def test_a_move_records_its_overheads_and_keeps_the_last_3(self):
         self.big_session(mb=0)
@@ -1184,13 +1218,13 @@ class PlacementTests(Base):
         self.assertNotIn('bytes', r)  # too little copied to set a rate
         self.assertEqual(len(r['moves']), 1)
         m = r['moves'][0]
-        self.assertEqual(m['places'], 1)
+        self.assertEqual(m['repos'], 1)
         self.assertGreaterEqual(m['overhead'], 0)
         self.assertEqual(wd.overheads('spark'), (m['overhead'], m['session']))
-        wd.record_rate('spark', {'overhead': 30, 'session': 7, 'places': 1})  # a slow git push
+        wd.record_rate('spark', {'overhead': 30, 'session': 7, 'repos': 1})  # a slow git push
         self.assertEqual(wd.overheads('spark'), (30, max(7, m['session'])))  # of 2, the larger
         for o in (5, 6):
-            wd.record_rate('spark', {'overhead': o, 'session': 7, 'places': 1})
+            wd.record_rate('spark', {'overhead': o, 'session': 7, 'repos': 1})
         self.assertEqual([x['overhead'] for x in json.loads(read(wd.rates_path()))['spark']['moves']], [30, 5, 6])
         self.assertEqual(wd.overheads('spark'), (6, 7))
 
