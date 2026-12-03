@@ -103,9 +103,9 @@ export default class WarpDrive extends View {
 
     const actions = [];
     for (const r of l.remotes) {
-      // --space matches hc's name for the space, which list gives with each agent.
+      // Terminals, not --space: --space matches hc's space name, and two Herdr spaces can share one.
       if (hereSpace.length) actions.push([`Move whole space to ${r.name} (${n(hereSpace.length, "agent")})`,
-        ["go", `--space=${hereSpace[0].space}`, `--to=${r.name}`]]);
+        ["go", `--to=${r.name}`, ...hereSpace.map((h) => h.terminal)]]);
       if (hereTab.length && hereTab.length < hereSpace.length) actions.push([`Move this tab to ${r.name} (${n(hereTab.length, "agent")})`,
         ["go", `--to=${r.name}`, ...hereTab.map((h) => h.terminal)]]);
     }

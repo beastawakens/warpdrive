@@ -619,9 +619,10 @@ entry that runs `mod.open {name: "warpdrive"}`, and asks for a 440 by 380 dialog
   and `away` entries whose `local_terminal` or `remote_terminal` is among them can come back (a
   remote space holds the remote terminals). Herdr and hc name an unnamed tab differently ("2" and
   "tab 2"), so names would not match.
-- Actions, for each remote: "Move whole space to R" runs `go --space=NAME --to=R`, where NAME is the
-  space name `list` gives with those agents (hc's, which `--space` matches); "Move this tab to R"
-  runs `go --to=R` with the tab's terminals, shown only when the tab has fewer agents than the space.
+- Actions, for each remote: "Move whole space to R" runs `go --to=R` with the space's agent terminals,
+  not `go --space`, which matches hc's space name, and two Herdr spaces can share a name (an unnamed
+  space takes its first terminal's folder name); "Move this tab to R" runs `go --to=R` with the tab's
+  terminals, shown only when the tab has fewer agents than the space.
   "Bring back this tab" and "Bring back whole space" run `back` with those session ids.
 - While a command runs it reads `~/.local/state/warpdrive/progress.json` every 500 ms and shows its
   lines, as the menu bar app does. A failed command shows its stdout and stderr; the timeout is
