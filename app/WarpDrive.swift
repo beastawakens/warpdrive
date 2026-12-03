@@ -397,7 +397,7 @@ func onPower(_ ref: UnsafeMutableRawPointer?, _ svc: io_service_t, _ msg: natura
         // Hold sleep (up to 28 s; Apple allows about 30) while a handover runs, whether the angle or this
         // fallback started it: sleeping mid-handover leaves agents interrupted and the lock held. A handover
         // mid-task took about 5 s, measured on one Mac to a DGX Spark over Tailscale.
-        let deadline = Date().addingTimeInterval(28)
+        let deadline = Date().addingTimeInterval(28)   // LID_HOLD in warpdrive must match
         // A menu action holds warpdrive's lock too, so a lid command would only queue behind it.
         func waitChild() {
             while (lidChild?.isRunning ?? false) || busy != nil, Date() < deadline { RunLoop.current.run(until: Date().addingTimeInterval(0.1)) }

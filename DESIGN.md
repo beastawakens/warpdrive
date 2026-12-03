@@ -131,10 +131,10 @@ the menu or with `warpdrive back`.
 what `hc attach` shows, so Herdr does not list the pane as a second agent beside the remote one. Set it
 to true to keep them. It must be true or false.
 
-`large_copy_mb` (default 100): when the ignored files a move must copy (go 4f and 5, what the remote
-lacks) add up to more than this many megabytes, go sends one notification saying at least how much and to
-which remote, so someone on phone data knows. The figure counts only the repos and folders whose copy
-has started, so the move may copy more. It does not wait or ask: a closed lid has nobody to answer. It
+`large_copy_mb` (default 100): when the ignored files and session files a move must copy (go 4f, 5 and 6,
+what the remote lacks) add up to more than this many megabytes, go sends one notification saying at least
+how much and to which remote ("Copying at least 120 MB to spark"), so someone on phone data knows. The
+figure counts only the repos, folders and sessions whose copy has started, so the move may copy more. It does not wait or ask: a closed lid has nobody to answer. It
 must be a number, 0 or more.
 
 `remotes` lists the machines in priority order. Each takes the keys above (`name`, `ssh`,
@@ -206,6 +206,19 @@ and starts a new file, so `history` never reads more than 1 MB.
 unreachable, `down`: those remotes' names (see lid open); the file `paused` exists while
 the lid trigger is paused.
 
+`~/.local/state/warpdrive/rates.json`: per remote name, `{bytes, seconds, at}` of the last go or back to it that
+copied at least 8 MB (ignored files and session files; smaller copies are mostly rsync start-up, so they keep
+the old record). bytes/seconds is the remote's rate; without a record it is 0.5 MB/s, a DERP relay. seconds is
+the time in which at least one copy ran, so copies at once (sessions, repos) count their time once. The lid
+gate and rsync compression use it. `moves` holds the last 3 go runs to that remote in which every session moved
+and at least one repo synced: `overhead`, the seconds from the lid gate's place in go to the end of starting the
+sessions, less the wait for session files to settle and less the time the session files took to copy (interrupt,
+plan, repo syncs with their ignored files, folders, placing and launching, which run in parallel). The copy time
+taken out is the shorter of how long those copies ran and their bytes divided by the rate, so each rsync's
+start-up stays in the overhead, as the gate adds back only bytes divided by the rate. `session` is the mean
+seconds finish_local took per session (these run one after another), and `repos` the number of repos synced. The
+lid gate uses the median of each, so one quick move does not decide; of 2 it uses the larger.
+
 `~/.local/state/warpdrive/repos.json`: per local repo root: remote path, baseline
 {head, branch (or null if detached), worktree_commit, index_tree} = the state both sides
 agreed on at the last transfer, and owner (remote while any remote-owned session uses it).
@@ -217,7 +230,8 @@ lines say what it is doing for the menu bar app, the step first ("Resolving sess
 remote", "Interrupting", "Planning", "Syncing to <remote>", "Starting on <remote>", "Stopping here";
 back: "Checking <remote>", "Stopping <tab> on <remote>", "Bringing back <repo>", "Resuming <tab> here"),
 then one line per repo or folder being synced ("Syncing cvml", then "Copying cvml: 40 of 144 files, 60
-of 165 MB"). Threads share one in-memory list behind a lock and rewrite the whole file on each change; the
+of 165 MB") and per session being placed when it copies 1 MB or more ("Copying reviews: 2 of 9 MB", by its
+tab name, else the first 8 characters of its id; the line moves on after each of its four copies). Threads share one in-memory list behind a lock and rewrite the whole file on each change; the
 command lock means one go or back at a time. go and back remove it when they end, on errors too.
 
 Writes are atomic (write temp file, fsync, rename).
@@ -249,6 +263,37 @@ fall back to: as in 0.3.0, neither filter nor short budget applies. Otherwise:
   info call bounded by what is left; a remote reached after that is skipped. A remote whose
   `info` prints something that is not JSON (a shell banner) counts as a failing warpdrive.
 - If none is ready, nothing is handed over and nobody is interrupted.
+
+Lid gate (`--trigger lid` only; a move from the menu or the command line is never gated): after the refusals
+below and before anyone is interrupted, go checks that the batch can finish before the Mac sleeps. The app
+holds sleep for `LID_HOLD` (28 s, the same figure as in the app) from when the lid command starts at the
+latest, so the time left is 28 s minus the time since `warpdrive lid` started (the lock wait included). The
+time needed is the remote's measured overhead + its measured seconds per session for each session + 5 s for the
+session files to settle when an agent is working + the session files the remote lacks divided by the remote's
+rate (all from rates.json). The measured part is used only when it is less than the fixed costs below: the first
+move to a remote clones repos and pushes a lot, and a lid close the gate refuses records nothing that could
+bring the median down again. Repos sync in parallel (8 at
+once): on 2 Dec a move synced 6 repos in 5.2 s and another synced 1 in 6.9 s, so the overhead is not scaled by
+the number of repos.
+Before any move to that remote is measured, it uses fixed costs from relay moves on 1-2 Dec instead: 5 s
+(settle, plan, remote start) + 7 s per session (go 8 runs one after another, 6.3-7.1 s each) + 3 s per repo or
+folder the sessions run in or ran in on their last move (saved state). What the remote lacks comes from one
+`warpdrive remote sizes` call with every remote path of step 6 (sizes of every file, with no cap: one subagent
+transcript was 34 MB). The remote folder is the realpath the session's last move to that remote saved, when
+its remote_cwd is the same: on spark ~/.claude is a link, so the transcripts sit under the link target's slug.
+A session not moved there before uses the mapped cwd, so under a link it counts as all new. A file there that is shorter
+counts only its missing tail, as session files only grow and rsync sends only the change. If the call fails,
+every file counts. If the batch does not fit, nobody is interrupted, nothing moves, go logs the estimate and
+sends one notice ("reviews stays here: about 9.2 MB to copy to spark, more than fits before sleep"), and the
+lid close ends as one with nothing to move (exit 0, or 1 when sessions refused before the gate get their own
+"stays here" notice). The agents keep their turns and carry on when the Mac
+wakes. It is all or none: a batch that fits only in part would still interrupt agents it then could not move
+in time, and the next lid close, with the remote holding more, may fit. Repos found by planning and their
+ignored files are not counted (planning comes after the interrupt); the overheads stand in for them, as a
+measured overhead includes the measured move's repo syncs and their ignored files. With the
+fixed costs, a session with 5 repos needs 27 s of the 28 s before copying anything, and choosing the remote
+takes 1 to 3 s first, so the gate keeps it on the Mac until a move to that remote is measured. A move that copies a lot in a git push or in ignored
+files counts that as overhead, but as a measurement only lowers the fixed costs, such a move cannot close the gate.
 
 From then on every step uses the chosen remote and its path_map. With several remotes, one that
 answers ssh in more than 8 s counts as not ready, and the log says so.
@@ -349,6 +394,12 @@ that remote, its sessions stay there, and it exits 1.
      Claude's saves for good.
    - codex: copy the rollout to the same relative path under the remote ~/.codex/sessions,
      applying path_map to its contents when the map is not the identity.
+   - Before copying, ask the remote for the sizes of what it has (`remote sizes`, as the lid gate does),
+     add what it lacks to the move's total for `large_copy_mb` and the progress line, and time each copy
+     for rates.json.
+   - Never link `projects/<slug>` or a session folder to another: Claude Code refuses to write tool results
+     under a link below `projects/` (links above it, such as the home links, are fine; checked against
+     Claude Code 2.1.335 on 3 Dec).
 7. Start it on the remote:
    `hc run --on <hc_machine> --bg --name wd-<id8> --outlive-parent --no-parent --cwd <remote cwd> --label warpdrive=<id> [--label herdr.space=sp<hash> --label herdr.tab=tb<hash>] warpdrive remote launch --account A --agent X --id ID [--continue]`
    `remote launch` sources ~/.config/warpdrive/env.sh, sets CLAUDE_CONFIG_DIR for non-default
@@ -377,6 +428,18 @@ arrives in step 8: every handover not yet complete (state saved and local agent 
 undone and taken out of repos.json; completed ones stay. If the local agent stopped but the
 hold command could not be typed, the handover stands and the user is told to run
 `warpdrive hold <id>` there.
+A session that go interrupted and then could not move gets a prompt typed into its pane (`hc send`):
+"warpdrive could not move this session to <remote>, so it stays on <local>. Files and git state are as you
+left them. Carry on where you left off." Nothing else would set it going again. It is sent only when the
+local agent still runs and its terminal shows idle or done, so an agent someone has prompted since is left
+alone, and not after Ctrl-C. Nor is it sent when the remote agent could not be stopped: two agents would work
+on the same session. The notice then ends "so the agent here was left idle".
+
+rsync to a remote adds `-z --compress-level=3` while the remote's rate (rates.json) is below 20 MB/s, and
+never for a local-folder remote. Over a relay (about 0.6 MB/s) it copies 2-3.5 times faster; over a direct
+link (61 MB/s) rsync -z is CPU-bound at about 25 MB/s, so a fast remote copies without it once a move has
+measured it. Level 3 keeps about 85% of level 6's saving at twice its speed. A failed rsync names what it was
+copying ("copying <source> to <destination> failed: <rsync's last line>"), never the command cut short.
 
 Speed matters (the lid is closing): resolve and interrupt all sessions first, then sync repos
 in parallel (threads), then place and start sessions in parallel. Target under 10 s for a few
@@ -417,6 +480,8 @@ longer in config fails with a message saying to add it back.
    was started with --keep, so turn keep off first: `hc keep --off`).
 2. Copy the session file back to `<local_dir>/projects/<local slug>/<id>.jsonl` (and the
    subagent dir, file-history, memory with newer-wins). Codex: copy back, reverse path_map.
+   The temp file rsync copies into starts as the local session file (Codex: with path_map applied, as the
+   remote has it), so rsync sends only what the remote added, not a 55 MB transcript each time.
 3. Repos used by this session (each once): 
    a. `warpdrive remote snapshot RPATH` -> remote H2, B2, W2, I2 (same method as go 4a), stored
       under refs/warpdrive/back/{h,w,i}. Local `git fetch -q --no-tags <ssh>:<rpath> '+refs/warpdrive/back/*:refs/warpdrive/back/*'`.
@@ -524,7 +589,7 @@ while an action runs, because the app would lose track of it.
   CGDisplayIsBuiltin).
 - Sleep fallback: IORegisterForSystemPower. On kIOMessageCanSystemSleep (0xe0000270) allow.
   On kIOMessageSystemWillSleep (0xe0000280): if no "closed" handover ran since the last open,
-  run `warpdrive lid closed` and wait for it (max 28 s; Apple allows about 30 s, and a handover
+  run `warpdrive lid closed` and wait for it (max 28 s, `LID_HOLD` in warpdrive, which must match; Apple allows about 30 s, and a handover
   mid-task took about 5 s, measured on one Mac to a DGX Spark over Tailscale) before IOAllowPowerChange. A running menu action
   holds warpdrive's lock, so the wait covers it too, within the same 28 s. No alert opens
   during the wait: a modal alert would keep sleep waiting until someone clicked OK, so alerts
