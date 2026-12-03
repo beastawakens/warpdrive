@@ -2992,5 +2992,93 @@ class UpdateTests(Base):
         self.assertTrue(os.path.exists(self.rbin))
 
 
+# ---------------------------------------------------------------- herdr-mod
+
+class HerdrModTests(Base):
+    def setUp(self):
+        super().setUp()
+        os.environ.pop('HERDR_APP_HOME', None)  # Base's patch.dict puts it back
+        self.app_home = os.path.join(self.lhome, '.config/herdr-app')
+        self.dst = os.path.join(self.app_home, 'mods/warpdrive')
+        os.makedirs(self.app_home)
+
+    def shipped(self, f):
+        return read(os.path.join(ROOT, 'herdr/warpdrive', f))
+
+    def test_install_without_herdr_app_copies_and_says_it_did_not_check(self):
+        with mock.patch.object(wd, 'HERDR_APP', os.path.join(self.tmp, 'absent')):
+            self.assertEqual(wd.main(['herdr-mod', 'install']), 0)
+        for f in wd.HERDR_MOD_FILES:
+            self.assertEqual(read(os.path.join(self.dst, f)), self.shipped(f))
+        self.assertEqual(sorted(os.listdir(self.dst)), ['main.js', 'mod.json'])
+        self.assertIn('not checked', sys.stdout.getvalue())
+        self.assertFalse(os.path.exists(self.herdr_log))
+
+    def test_install_runs_herdr_app_check(self):
+        self.assertEqual(wd.main(['herdr-mod', 'install']), 0)
+        self.assertEqual(read(self.herdr_log).decode().split(), ['check', self.dst])
+        self.assertIn('check passed', sys.stdout.getvalue())
+
+    def test_a_failed_check_fails_the_install(self):
+        write(wd.HERDR_APP, '#!/bin/sh\necho "main.js:3: boom"\nexit 1\n', 0o755)
+        with mock.patch('sys.stderr', new_callable=io.StringIO) as err:
+            self.assertEqual(wd.main(['herdr-mod', 'install']), 1)
+        self.assertIn('boom', err.getvalue())
+
+    def test_uninstall_removes_it_and_install_again_is_fine(self):
+        self.assertEqual(wd.main(['herdr-mod', 'install']), 0)
+        self.assertEqual(wd.main(['herdr-mod', 'install']), 0)  # over its own copy
+        self.assertEqual(wd.main(['herdr-mod', 'uninstall']), 0)
+        self.assertFalse(os.path.exists(self.dst))
+        self.assertEqual(wd.main(['herdr-mod', 'uninstall']), 0)
+        self.assertTrue(os.path.isdir(self.app_home))
+
+    def test_leaves_someone_elses_folder_alone(self):
+        write(os.path.join(self.dst, 'main.js'), 'export default 1;\n')
+        with mock.patch('sys.stderr', new_callable=io.StringIO):
+            self.assertEqual(wd.main(['herdr-mod', 'install']), 1)
+            self.assertEqual(wd.main(['herdr-mod', 'uninstall']), 1)
+        self.assertEqual(read(os.path.join(self.dst, 'main.js')), b'export default 1;\n')
+
+    def test_no_herdr_app_folder(self):
+        shutil.rmtree(self.app_home)
+        with mock.patch('sys.stderr', new_callable=io.StringIO) as err:
+            self.assertEqual(wd.main(['herdr-mod', 'install']), 1)
+        self.assertIn('install the Herdr app', err.getvalue())
+
+    def test_finds_the_mod_in_share_after_install_sh_or_brew(self):
+        share = os.path.join(self.tmp, 'prefix/share/warpdrive/herdr/warpdrive')
+        for f in wd.HERDR_MOD_FILES:
+            write(os.path.join(share, f), self.shipped(f))
+        os.makedirs(os.path.join(self.tmp, 'prefix/bin'))
+        with mock.patch.object(wd, 'SCRIPT', os.path.join(self.tmp, 'prefix/bin/warpdrive')):
+            self.assertEqual(wd.herdr_mod_source(), share)
+        with mock.patch.object(wd, 'SCRIPT', os.path.join(self.tmp, 'elsewhere/warpdrive')):
+            self.assertRaises(wd.WdError, wd.herdr_mod_source)
+
+    def test_stale_says_when_the_installed_copy_differs(self):
+        self.assertIsNone(wd.herdr_mod_stale())
+        wd.main(['herdr-mod', 'install'])
+        self.assertFalse(wd.herdr_mod_stale())
+        write(os.path.join(self.dst, 'main.js'), self.shipped('main.js') + b'// old\n')
+        self.assertTrue(wd.herdr_mod_stale())
+
+    @unittest.skipUnless(shutil.which('shasum'), 'build-tarball.sh needs shasum')
+    def test_release_tarball_includes_the_mod(self):
+        src = os.path.join(self.tmp, 'checkout')
+        shutil.copytree(ROOT, src, ignore=shutil.ignore_patterns('.git', 'dist', 'build', 'gpui-kit.d.ts', 'jsconfig.json'))
+        # build-tarball.sh runs python3: the Python running the tests, first on PATH.
+        bindir = os.path.join(self.tmp, 'py')
+        os.makedirs(bindir)
+        os.symlink(sys.executable, os.path.join(bindir, 'python3'))
+        subprocess.run(['sh', 'scripts/build-tarball.sh'], cwd=src, check=True, capture_output=True,
+                       env=dict(os.environ, PATH=bindir + ':' + os.environ['PATH']))
+        top = f'warpdrive-{wd.VERSION}'
+        with tarfile.open(os.path.join(src, 'dist', top + '.tar.gz')) as t:
+            self.assertEqual(sorted(m.name for m in t.getmembers() if '/herdr/' in m.name and m.isfile()),
+                             [f'{top}/herdr/warpdrive/main.js', f'{top}/herdr/warpdrive/mod.json'])
+            self.assertEqual(t.extractfile(f'{top}/herdr/warpdrive/main.js').read(), self.shipped('main.js'))
+
+
 if __name__ == '__main__':
     unittest.main()

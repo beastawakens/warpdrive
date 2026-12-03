@@ -3,3 +3,6 @@ __pycache__/
 /build/
 /dist/
 .DS_Store
+# written by herdr-app check
+/herdr/warpdrive/gpui-kit.d.ts
+/herdr/warpdrive/jsconfig.json

@@ -12,6 +12,7 @@ class Warpdrive < Formula
     # Build before bin.install: it moves the script, and app/build.sh reads VERSION from it.
     system "app/build.sh" # needs swiftc from the Xcode Command Line Tools
     prefix.install "build/WarpDrive.app"
+    (share/"warpdrive/herdr").install "herdr/warpdrive" # warpdrive herdr-mod install finds it from bin/../share
     bin.install "warpdrive"
   end
 

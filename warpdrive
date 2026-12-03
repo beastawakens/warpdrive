@@ -2749,6 +2749,79 @@ def status(cfg, as_json):
     return 0
 
 
+# ---------------------------------------------------------------- herdr-mod
+
+HERDR_MOD_FILES = ('main.js', 'mod.json')
+
+
+def herdr_mod_dir():
+    """Where the Herdr app looks for the mod (HERDR_APP_HOME moves the app's folder)."""
+    return os.path.join(os.environ.get('HERDR_APP_HOME') or expand('~/.config/herdr-app'), 'mods', 'warpdrive')
+
+
+def herdr_mod_source():
+    """The mod shipped with this script: beside it in a checkout or tarball, else in share/ (install.sh, brew)."""
+    here = os.path.dirname(SCRIPT)
+    for d in (os.path.join(here, 'herdr', 'warpdrive'), os.path.join(here, '..', 'share', 'warpdrive', 'herdr', 'warpdrive')):
+        if all(os.path.isfile(os.path.join(d, f)) for f in HERDR_MOD_FILES):
+            return os.path.normpath(d)
+    raise WdError(f'the Herdr mod is not installed beside {SCRIPT}: reinstall warpdrive')
+
+
+def herdr_mod_stale():
+    """True when the installed mod differs from the one shipped with this script; None when either is missing."""
+    dst = herdr_mod_dir()
+    try:
+        src = herdr_mod_source()
+    except WdError:
+        return None
+    if not os.path.isdir(dst):
+        return None
+    return any(read_bytes(os.path.join(src, f)) != read_bytes(os.path.join(dst, f)) for f in HERDR_MOD_FILES)
+
+
+def read_bytes(path):
+    try:
+        with open(path, 'rb') as f:
+            return f.read()
+    except OSError:
+        return None
+
+
+def herdr_mod(action):
+    dst = herdr_mod_dir()
+    main_js = os.path.join(dst, 'main.js')
+    # Never replace or remove a folder someone else made under that name.
+    if os.path.exists(dst) and not (read_bytes(main_js) or b'').startswith(b"// warpdrive's Herdr mod"):
+        raise WdError(f'{dst} is not warpdrive\'s mod; move it away first')
+    if action == 'uninstall':
+        if not os.path.exists(dst):
+            say(f'the Herdr mod is not installed ({dst} does not exist)')
+            return 0
+        shutil.rmtree(dst)
+        say(f'removed {dst}; right-click items that open it stop working')
+        return 0
+    app_home = os.path.dirname(os.path.dirname(dst))
+    if not os.path.isdir(app_home):
+        raise WdError(f'{app_home} does not exist: install the Herdr app and start it once')
+    src = herdr_mod_source()
+    os.makedirs(dst, exist_ok=True)
+    for f in HERDR_MOD_FILES:
+        # A hidden temp file, then rename: Herdr reloads on every save and ignores hidden files.
+        shutil.copyfile(os.path.join(src, f), os.path.join(dst, '.' + f))
+        os.replace(os.path.join(dst, '.' + f), os.path.join(dst, f))
+    say(f'copied the Herdr mod from {src} to {dst}')
+    app = shutil.which(HERDR_APP)
+    if not app:
+        say(f'{HERDR_APP} is not on PATH, so the mod was not checked')
+        return 0
+    p = run([app, 'check', dst], check=False, timeout=60)
+    if p.returncode != 0:
+        raise WdError(f'{HERDR_APP} check {dst} failed: {(p.stdout + p.stderr).strip()}')
+    say(f'{HERDR_APP} check passed. Open it from the command palette: WarpDrive')
+    return 0
+
+
 # ---------------------------------------------------------------- setup-remote, sync-config, doctor, init
 
 def local_env(var):
@@ -3243,6 +3316,9 @@ def doctor(cfg, hc=None, only=None):
         check(bool(p and p.returncode == 0), 'lid angle sensor readable', 'run ./install.sh (see README)', warn=True)
         p = run(['launchctl', 'list', 'dev.warpdrive.app'], check=False)
         check(p.returncode == 0, 'WarpDrive launchd agent loaded', 'run ./install.sh', warn=True)
+    stale = herdr_mod_stale()
+    if stale is not None:  # only once someone installed it
+        check(not stale, 'Herdr mod matches this warpdrive', 'warpdrive herdr-mod install', warn=True)
     return 1 if bad else 0
 
 
@@ -3742,6 +3818,8 @@ def main(argv=None):
     sp.add_argument('--check', action='store_true', help='only say whether an update is available')
     sp.add_argument('--json', action='store_true', help='print the report as JSON')
     sp.add_argument('--yes', action='store_true', help='do not ask first')
+    sp = cmd('herdr-mod', lambda a: herdr_mod(a.action), 'install or remove the Herdr app mod')
+    sp.add_argument('action', choices=['install', 'uninstall'])
     cmd('pause', lambda a: pause(True), 'turn the lid trigger off')
     cmd('resume', lambda a: pause(False), 'turn the lid trigger back on')
     sp = cmd('hold', lambda a: hold(load_config(), a.id), 'run in the local pane while the remote owns ID')
