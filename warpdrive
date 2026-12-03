@@ -47,9 +47,9 @@ HOLD_START_WAIT = 5  # back: seconds to let the shell start the "warpdrive hold"
 EXIT_RETRY = 3  # lid open: the remote was not reachable; the menu bar app runs it again later
 NET_TIMEOUT = 900  # backstop for one ssh, rsync or git transfer; ServerAlive catches a dead link sooner
 LID_HOLD = 28  # seconds the app holds sleep for a lid command: keep equal to onPower in app/WarpDrive.swift
-# Lid gate: seconds for settle, plan and remote start (launch, 1-2.4 s, runs in parallel); per session (finish_local
-# runs one after another, 6.3-7.1 s); per repo or folder the batch runs in, or ran in on its last move. shortcut: fixed guesses from one relay move on 2 Dec, not measured per
-# remote; time plan and repo syncs per remote if the gate lets through moves that do not fit, or stops ones that do.
+# Lid gate, until a move to the remote is measured (rates.json "moves"): seconds for settle, plan and remote start
+# (launch, 1-2.4 s, runs in parallel); per session (finish_local runs one after another, 6.3-7.1 s); per repo or
+# folder the batch runs in, or ran in on its last move. Guesses from relay moves on 1 and 2 Dec.
 GATE_START, GATE_SESSION, GATE_PLACE = 5, 7, 3
 # shortcut: a DERP relay's rate (0.57 MB/s measured) until a move or back to that remote is measured; a fast
 # remote's first lid move may stay here for it, so measure at install time if that bites.
@@ -598,18 +598,36 @@ def rate(name):
     return DEFAULT_RATE
 
 
-def record_rate(name):
-    """After go or back: keep the rate this run copied at, if it copied enough to tell."""
+def overheads(name):
+    """(seconds a batch spends on work other than copying, seconds per session) that the last moves to remote name
+    measured, or None before any. The median of up to 3, so one slow git push or one quick move does not decide."""
+    with contextlib.suppress(OSError, ValueError, KeyError, TypeError, AttributeError, IndexError):
+        ms = read_json(rates_path())[name]['moves']
+        mid = lambda k: sorted(float(m[k]) for m in ms)[len(ms) // 2]  # of 2, the larger
+        return mid('overhead'), mid('session')
+    return None
+
+
+def record_rate(name, move=None):
+    """After go or back: keep the rate this run copied at, if it copied enough to tell; and move, a go's measured
+    overheads ({overhead, session, places}), with the 2 before it."""
     with _progress_lock:
         sent, secs = _copying['sent'], busy_secs(_copying['spans'])
-    if sent < RATE_MIN or secs <= 0:
+    fast = sent >= RATE_MIN and secs > 0
+    if not fast and not move:
         return
     try:
         rates = read_json(rates_path()) or {}
         rates = rates if isinstance(rates, dict) else {}
     except (OSError, ValueError):
         rates = {}
-    rates[name] = {'bytes': sent, 'seconds': secs, 'at': now_iso()}
+    r = rates.get(name) if isinstance(rates.get(name), dict) else {}
+    if fast:
+        r.update(bytes=sent, seconds=secs, at=now_iso())
+    if move:
+        old = r.get('moves') if isinstance(r.get('moves'), list) else []
+        r['moves'] = old[-2:] + [move]
+    rates[name] = r
     with contextlib.suppress(OSError):  # a full disk must not fail a move that worked
         write_json(rates_path(), rates)
 
@@ -1795,7 +1813,11 @@ def lid_fits(cfg, remote, sessions, last, places, started):
         theirs = {}
     mine = file_sizes([a for a, _ in pairs])
     n = sum(due(mine[a], theirs.get(b) or {}) for a, b in pairs)
-    need = GATE_START + GATE_SESSION * len(sessions) + GATE_PLACE * places + n / rate(remote.name)
+    o = overheads(remote.name)
+    # Repos sync in parallel, so a measured overhead stands for any number of them. shortcut: past 8 repos (the
+    # threads) they sync in rounds; scale by rounds against the recorded places if big batches overrun.
+    fixed = o[0] + o[1] * len(sessions) if o else GATE_START + GATE_SESSION * len(sessions) + GATE_PLACE * places
+    need = fixed + n / rate(remote.name)
     left = LID_HOLD - (time.time() - started)
     return need <= left, n, need, left
 
@@ -2164,6 +2186,7 @@ def go(cfg, terminals=None, all_=False, trigger='manual', hc=None, states=None, 
             return 1 if failed else 0
 
     # Resolve and interrupt everything first; the lid is closing.
+    gated = time.time()  # the lid gate's budget is counted from here, so overheads are too
     progress('step', 'Interrupting')
     interrupted = set()
     for s in sessions:
@@ -2250,6 +2273,8 @@ def go(cfg, terminals=None, all_=False, trigger='manual', hc=None, states=None, 
 
     progress('step', f'Starting on {name}')
     res, crash = in_parallel(place_and_start, sessions) if not crash else ([(s, None, crash) for s in sessions], crash)
+    with _progress_lock:
+        started_secs = time.time() - gated - busy_secs(_copying['spans'])
     ok = []
     for s, _, e in res:
         if e or crash:  # after a Ctrl-C even a started session is undone: nothing records it yet
@@ -2272,7 +2297,7 @@ def go(cfg, terminals=None, all_=False, trigger='manual', hc=None, states=None, 
         return out
 
     # repos.json goes to disk before any local agent stops: back needs it to bring the work home.
-    undone, n, repos_saved = [], 0, False
+    undone, n, repos_saved, stops = [], 0, False, []
     progress('step', 'Stopping here')
     try:
         save_repos(record(ok))
@@ -2285,7 +2310,7 @@ def go(cfg, terminals=None, all_=False, trigger='manual', hc=None, states=None, 
             try:
                 t0 = time.time()
                 finish_local(hc, s)
-                lap(f'go: {s["id"][:8]} stopped here', t0)
+                stops.append(lap(f'go: {s["id"][:8]} stopped here', t0) - t0)
             except NotStopped as e:
                 undone.append((s, e))
             except WdError as e:
@@ -2340,7 +2365,11 @@ def go(cfg, terminals=None, all_=False, trigger='manual', hc=None, states=None, 
         stays(s, e)
         if s['id'] in interrupted and not crash and not still:
             carry_on(cfg, hc, s)
-    record_rate(name)
+    # Only a move that worked throughout measures what a lid close will cost.
+    move = None if failed or crash or not stops else {
+        'overhead': round(started_secs, 1), 'session': round(sum(stops) / len(stops), 1),
+        'places': len({p for s in ok for p in s['repos'] + s['plain_dirs']})}
+    record_rate(name, move)
     if crash:
         raise crash
     if ok:

@@ -210,7 +210,12 @@ the lid trigger is paused.
 copied at least 8 MB (ignored files and session files; smaller copies are mostly rsync start-up, so they keep
 the old record). bytes/seconds is the remote's rate; without a record it is 0.5 MB/s, a DERP relay. seconds is
 the time in which at least one copy ran, so copies at once (sessions, repos) count their time once. The lid
-gate and rsync compression use it.
+gate and rsync compression use it. `moves` holds the last 3 go runs to that remote in which every session moved,
+whatever they copied: `overhead`, the seconds from the lid gate's place in go to the end of starting the
+sessions, less the time in which a copy ran (interrupt, settle, plan, repo syncs, placing and launching, which
+run in parallel); `session`, the mean seconds finish_local took per session (these run one after another); and
+`places`, the repos and folders the move covered. The lid gate uses the median of each, so one slow git push or
+one quick move does not decide; of 2 it uses the larger.
 
 `~/.local/state/warpdrive/repos.json`: per local repo root: remote path, baseline
 {head, branch (or null if detached), worktree_commit, index_tree} = the state both sides
@@ -261,9 +266,13 @@ Lid gate (`--trigger lid` only; a move from the menu or the command line is neve
 below and before anyone is interrupted, go checks that the batch can finish before the Mac sleeps. The app
 holds sleep for `LID_HOLD` (28 s, the same figure as in the app) from when the lid command starts at the
 latest, so the time left is 28 s minus the time since `warpdrive lid` started (the lock wait included). The
-time needed is 5 s (settle, plan, remote start) + 7 s per session (go 8 runs one after another, 6.3-7.1 s each
-on 1-2 Dec) + 3 s per repo or folder the sessions run in or ran in on their last move (saved state) + the
-session files the remote lacks divided by the remote's rate (rates.json). What the remote lacks comes from one
+time needed is the remote's measured overhead + its measured seconds per session for each session + the
+session files the remote lacks divided by the remote's rate (all from rates.json). Repos sync in parallel (8 at
+once): on 2 Dec a move synced 6 repos in 5.2 s and another synced 1 in 6.9 s, so the overhead is not scaled by
+the number of repos.
+Before any move to that remote is measured, it uses fixed costs from relay moves on 1-2 Dec instead: 5 s
+(settle, plan, remote start) + 7 s per session (go 8 runs one after another, 6.3-7.1 s each) + 3 s per repo or
+folder the sessions run in or ran in on their last move (saved state). What the remote lacks comes from one
 `warpdrive remote sizes` call with every remote path of step 6 (sizes of every file, with no cap: one subagent
 transcript was 34 MB). The remote folder is the realpath the session's last move to that remote saved, when
 its remote_cwd is the same: on spark ~/.claude is a link, so the transcripts sit under the link target's slug.
@@ -275,9 +284,10 @@ lid close ends as one with nothing to move (exit 0, or 1 when sessions refused b
 "stays here" notice). The agents keep their turns and carry on when the Mac
 wakes. It is all or none: a batch that fits only in part would still interrupt agents it then could not move
 in time, and the next lid close, with the remote holding more, may fit. Repos found by planning and their
-ignored files are not counted (planning comes after the interrupt); the fixed costs stand in for them.
-A session whose repos sync takes most of the budget: on 2 Dec one with 5 repos spent about 24 s of the 28 s
-on work other than copying, so the gate keeps such a session on the Mac whatever it has to copy.
+ignored files are not counted (planning comes after the interrupt); the overheads stand in for them. With the
+fixed costs, a session with 5 repos needs 27 s of the 28 s before copying anything, and choosing the remote
+takes 1 to 3 s first, so the gate keeps it on the Mac until a move to that remote is measured. A move that copies a lot in a git push counts that push as
+overhead (only rsync copies are timed); the median of 3 keeps one such move from closing the gate.
 
 From then on every step uses the chosen remote and its path_map. With several remotes, one that
 answers ssh in more than 8 s counts as not ready, and the log says so.
