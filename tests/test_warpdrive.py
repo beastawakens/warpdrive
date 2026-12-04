@@ -1269,6 +1269,41 @@ class PlacementTests(Base):
         write(wd.rates_path(), 'not json')
         self.assertEqual(wd.rate('spark'), wd.DEFAULT_RATE)
 
+    def test_rate_uses_the_sample_until_a_move_measures(self):
+        self.assertEqual(wd.rate('spark'), wd.DEFAULT_RATE)
+        wd.write_json(wd.rates_path(), {'spark': {'sample': {'bytes': 40 << 20, 'seconds': 2}}})
+        self.assertEqual(wd.rate('spark'), (40 << 20) / 2)  # 20 MB/s from the setup sample
+        wd.write_json(wd.rates_path(), {'spark': {'bytes': 100 << 20, 'seconds': 1,
+                                                  'sample': {'bytes': 40 << 20, 'seconds': 2}}})
+        self.assertEqual(wd.rate('spark'), 100 << 20)  # a measured move wins over the sample
+
+    def test_sample_rate_measures_an_unmeasured_remote(self):
+        cfg = json.loads(json.dumps(self.cfg))
+        cfg['remote'].update(ssh='fakehost')
+        remote = wd.Remote(cfg)
+        remote._info = {'home': '/home/x', 'version': 'x'}  # skip the info round-trip expand() needs
+        wd.rsync_splits_args()  # cache against the real rsync before run is mocked
+
+        def fake(cmd, **k):
+            if cmd[0] == 'rsync':
+                time.sleep(0.02)
+            return mock.Mock(returncode=0, stdout='', stderr='')
+        with mock.patch.object(wd, 'SAMPLE_BYTES', 1 << 20), mock.patch.object(wd, 'run', side_effect=fake):
+            wd.sample_rate(remote)
+        s = json.loads(read(wd.rates_path()))['spark']['sample']
+        self.assertEqual(s['bytes'], 1 << 20)
+        self.assertGreater(s['seconds'], 0)
+        self.assertEqual(wd.rate('spark'), s['bytes'] / s['seconds'])
+        # a measured move already there: no remote touched
+        wd.write_json(wd.rates_path(), {'spark': {'bytes': 60 << 20, 'seconds': 1}})
+        with mock.patch.object(wd, 'run', side_effect=AssertionError('should not touch the remote')):
+            wd.sample_rate(remote)
+            wd.sample_rate(wd.Remote(self.cfg))  # a local-folder remote returns at once
+        write(wd.rates_path(), 'not json')  # a broken file must not strand the remote on DEFAULT_RATE
+        with mock.patch.object(wd, 'SAMPLE_BYTES', 1 << 20), mock.patch.object(wd, 'run', side_effect=fake):
+            wd.sample_rate(remote)
+        self.assertGreater(wd.rate('spark'), wd.DEFAULT_RATE)
+
     def test_compression_only_below_the_threshold_and_never_locally(self):
         cfg = json.loads(json.dumps(self.cfg))
         cfg['remote'].update(ssh='fakehost')

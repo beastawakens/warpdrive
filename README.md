@@ -193,7 +193,7 @@ Logs go to `~/.local/state/warpdrive/warpdrive.log`. Session state is in `~/.loc
 
 - Only the agent moves. Dev servers, test runs and watchers stop with the local terminal.
 - A turn in progress is interrupted. warpdrive tells the agent it moved and asks it to carry on. If the move then fails, warpdrive tells the agent on the Mac to carry on there.
-- The lid close's time check guesses the time that setting up repos takes, and does not count ignored files in repos. The first lid close to a machine assumes a slow link (0.5 MB a second) until a move or a return has measured it.
+- The lid close's time check guesses the time that setting up repos takes, and does not count ignored files in repos. `setup-remote` measures the link once, so the first lid close to a machine has a real rate; before any sample it assumes a slow link (0.5 MB a second).
 - Submodules keep their recorded commit, but warpdrive does not copy their contents. Untracked repos nested inside a repo are not copied at all.
 - warpdrive refuses to hand over a repo during a merge, rebase, cherry-pick or revert, and never checks out over a repo on the remote that it did not create.
 - When the Mac copy cannot be moved forward safely (it changed meanwhile, it is a sparse checkout, or the remote stopped tracking files that exist here), the remote work comes back on a `warpdrive/<id>` branch instead.
