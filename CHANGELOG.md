@@ -4,6 +4,12 @@ All notable changes to warpdrive are in this file. The format follows [Keep a Ch
 
 ## [Unreleased]
 
+## [0.9.0] - 2026-12-04
+
+### Added
+
+- `setup-remote` measures a remote's link once (8 MB, plain rsync) and records the rate, so the first lid close to a remote uses a real number instead of the slow 0.5 MB/s default.
+
 ## [0.8.0] - 2026-12-03
 
 ### Added

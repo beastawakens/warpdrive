@@ -35,7 +35,7 @@ import tty
 import urllib.request
 from concurrent.futures import ThreadPoolExecutor, wait as wait_all
 
-VERSION = '0.8.0'
+VERSION = '0.9.0'
 SCRIPT = os.path.realpath(__file__)
 # Path components (fnmatch patterns; a pattern with "/" matches consecutive components) the remote rebuilds.
 REGENERABLE = ['node_modules', '.venv', 'venv', '__pycache__', '.pytest_cache', '.mypy_cache',
@@ -56,6 +56,7 @@ SETTLE_MAX = 5.0  # seconds go waits at most for an interrupted agent's session 
 # remote's first lid move may stay here for it, so measure at install time if that bites.
 DEFAULT_RATE = 0.5 * (1 << 20)
 RATE_MIN = 8 << 20  # bytes a move must copy before its rate is recorded: rsync start-up swamps smaller copies
+SAMPLE_BYTES = 8 << 20  # setup pushes this much incompressible data once to measure a new remote's rate
 COMPRESS_BELOW = 20 << 20  # bytes/s: rsync -z runs at about 25 MB/s here, so a faster link is quicker without it
 COMPRESS_LEVEL = 3  # about 85% of level 6's saving at twice its speed (zlib on a 179 MB transcript)
 DEFAULTS = {'agents': ['claude-code', 'codex'], 'return_on_open': True,
@@ -109,8 +110,11 @@ def expand(p):
     return os.path.expanduser(p)
 
 
+STATE_REL = '~/.local/state/warpdrive'
+
+
 def state_dir():
-    return expand('~/.local/state/warpdrive')
+    return expand(STATE_REL)
 
 
 def now_iso():
@@ -593,12 +597,20 @@ def rates_path():
     return os.path.join(state_dir(), 'rates.json')
 
 
-def rate(name):
-    """Bytes a second the last measured move or back to remote name copied at; DEFAULT_RATE before any."""
-    with contextlib.suppress(OSError, ValueError, KeyError, TypeError, AttributeError, ZeroDivisionError):
-        r = (read_json(rates_path()) or {})[name]
-        if r['bytes'] > 0 and r['seconds'] > 0:
+def _measured(r):
+    """bytes a second from a rates.json record (a move's bytes/seconds, or a setup sample), or None."""
+    with contextlib.suppress(TypeError, AttributeError, ZeroDivisionError):
+        if r.get('bytes', 0) > 0 and r.get('seconds', 0) > 0:
             return r['bytes'] / r['seconds']
+    return None
+
+
+def rate(name):
+    """Bytes a second the last measured move or back to remote name copied at, or a setup sample if there is no
+    move yet; DEFAULT_RATE before either. A measured move always wins over the sample."""
+    with contextlib.suppress(OSError, ValueError, KeyError, TypeError, AttributeError):
+        r = (read_json(rates_path()) or {})[name]
+        return _measured(r) or _measured(r.get('sample') or {}) or DEFAULT_RATE
     return DEFAULT_RATE
 
 
@@ -634,6 +646,55 @@ def record_rate(name, move=None):
     rates[name] = r
     with contextlib.suppress(OSError):  # a full disk must not fail a move that worked
         write_json(rates_path(), rates)
+
+
+def sample_rate(remote):
+    """Measure an unmeasured remote's rate once at setup, so the first lid gate uses a real number, not
+    DEFAULT_RATE, and a fast remote's first lid move is not kept here for nothing. Plain rsync of incompressible
+    data, so -z never inflates it, and ssh and rsync start-up stay in the time: the figure can only come out low,
+    which keeps a borderline first move local rather than failing it mid-copy. A real move later overrides it."""
+    if remote.local:
+        return  # a local-folder remote copies at memory speed and the gate never -z's or, in practice, gates it
+    with contextlib.suppress(OSError, ValueError, KeyError, TypeError, AttributeError):
+        if _measured((read_json(rates_path()) or {}).get(remote.name) or {}):
+            return  # a real move already measured this remote
+    rdir = remote.expand(STATE_REL)
+    dst = rdir + '/.sample'
+    src = secs = None
+    saved, remote.compress = remote.compress, False  # measure the raw link, not the -z path
+    try:
+        with tempfile.NamedTemporaryFile(delete=False) as f:
+            f.write(os.urandom(SAMPLE_BYTES))
+            src = f.name
+        remote.run(['mkdir', rdir])
+        t0 = time.time()
+        remote.rsync(['-t', src, remote.rsync_url(dst)])
+        secs = time.time() - t0
+    except (OSError, WdError) as e:
+        say(f'could not measure {remote.name} for the lid gate ({e})')
+    finally:
+        remote.compress = saved
+        if src:
+            with contextlib.suppress(OSError):
+                os.unlink(src)
+        if secs:  # the sample landed; truncate the 8 MB file, keeping the path for next time
+            with contextlib.suppress(WdError):
+                remote.run(['put-file', dst], '')
+    if not secs or secs <= 0:
+        return
+    try:
+        rates = read_json(rates_path()) or {}
+    except (OSError, ValueError):
+        rates = {}  # as record_rate does: a broken file must not strand the remote on DEFAULT_RATE for good
+    rates = rates if isinstance(rates, dict) else {}
+    r = rates.get(remote.name) if isinstance(rates.get(remote.name), dict) else {}
+    r['sample'] = {'bytes': SAMPLE_BYTES, 'seconds': secs, 'at': now_iso()}
+    rates[remote.name] = r
+    try:
+        write_json(rates_path(), rates)
+        say(f'measured {remote.name}: about {SAMPLE_BYTES / secs / (1 << 20):.1f} MB/s for the lid gate')
+    except OSError as e:
+        say(f'measured {remote.name} but could not save the rate ({e})')
 
 
 def pull_files(remote, src_root, rels, dst_root):
@@ -3331,6 +3392,7 @@ def setup_remote(cfg):
         say(f'copied the {a["name"]} token')
     if res.get('sudo'):
         raise WdError(f'on {remote.name}, run once: {res["sudo"]}; then run warpdrive setup-remote again')
+    sample_rate(remote)
     return 0
 
 

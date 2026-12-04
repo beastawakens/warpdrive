@@ -208,7 +208,9 @@ the lid trigger is paused.
 
 `~/.local/state/warpdrive/rates.json`: per remote name, `{bytes, seconds, at}` of the last go or back to it that
 copied at least 8 MB (ignored files and session files; smaller copies are mostly rsync start-up, so they keep
-the old record). bytes/seconds is the remote's rate; without a record it is 0.5 MB/s, a DERP relay. seconds is
+the old record), and `sample`, `{bytes, seconds, at}` from setup-remote pushing 8 MB of incompressible data once
+with plain rsync, so the first lid gate to a remote has a real rate before any move. bytes/seconds is the
+remote's rate; it falls back to the sample, and to 0.5 MB/s (a DERP relay) before either. seconds is
 the time in which at least one copy ran, so copies at once (sessions, repos) count their time once. The lid
 gate and rsync compression use it. `moves` holds the last 3 go runs to that remote in which every session moved
 and at least one repo synced: `overhead`, the seconds from the lid gate's place in go to the end of starting the
