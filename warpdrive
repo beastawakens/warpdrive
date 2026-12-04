@@ -64,7 +64,7 @@ DEFAULTS = {'agents': ['claude-code', 'codex'], 'return_on_open': True,
             'max_plain_dir_mb': 200, 'max_ignored_file_mb': 10, 'install_deps': True,
             'env_vars': [], 'notify': True, 'regenerable': REGENERABLE, 'lid_states': ['working', 'blocked'],
             'remote_space': '{space}', 'stay_if_used_remotely': True, 'hold_shows_status': False,
-            'large_copy_mb': 100}
+            'large_copy_mb': 100, 'keep_remotes_awake': True, 'space_remotes': {}}
 # One ssh connection shared by every ssh, rsync and git call in a run: the lid is closing.
 SSH_OPTS = ['-o', 'BatchMode=yes', '-o', 'ControlMaster=auto', '-o', 'ControlPath=~/.ssh/wd-%C',
             '-o', 'ControlPersist=60', '-o', 'ConnectTimeout=5', '-o', 'ServerAliveInterval=5',
@@ -331,6 +331,13 @@ def load_config():
     if isinstance(cfg['large_copy_mb'], bool) or not isinstance(cfg['large_copy_mb'], (int, float)) \
             or cfg['large_copy_mb'] < 0:
         raise WdError(f'{p}: large_copy_mb must be a number of megabytes, 0 or more')
+    if not isinstance(cfg['keep_remotes_awake'], bool):
+        raise WdError(f'{p}: keep_remotes_awake must be true or false')
+    names = {r.get('name') for r in cfg['remotes']}
+    if not isinstance(cfg['space_remotes'], dict) or not all(
+            isinstance(v, list) and all(n in names for n in v) for v in cfg['space_remotes'].values()):
+        raise WdError(f'{p}: space_remotes must map a space to a list of remote names '
+                      f'({", ".join(sorted(n for n in names if n))})')
     for v in cfg['env_vars']:
         if not re.match(r'^[A-Za-z_][A-Za-z0-9_]*$', v):
             raise WdError(f'{p}: env_vars entry {v!r} is not a variable name')
@@ -1996,6 +2003,8 @@ def name_place(cfg, hc, place, deps, deadline):
 def launch(cfg, hc, s, deps):
     m = cfg['remote']['hc_machine']
     args = ['launch', '--agent', s['agent'], '--id', s['id'], '--account', s['account']]
+    if cfg['keep_remotes_awake']:
+        args.append('--keep-awake')
     if s['agent'] == 'claude-code':
         args += ['--config-dir', account(cfg, s['account'])['remote_dir']]
     if s['was_working']:
@@ -2214,6 +2223,11 @@ def go(cfg, terminals=None, all_=False, trigger='manual', hc=None, states=None, 
         top = toplevel(s['local_cwd']) if os.path.isdir(s['local_cwd']) else None
         return ([top], []) if top else ([], [s['local_cwd']])
     early = {s['id']: h for s in sessions for h in [held_elsewhere(*cwd_paths(s))] if h}
+    spaces = {s.get('space') for s in sessions}
+    order = cfg['space_remotes'].get(next(iter(spaces))) if len(spaces) == 1 else None
+    if order:  # a space's remotes go first; the rest keep the global order, so an all-busy list falls back
+        rank = {n: i for i, n in enumerate(order)}
+        cfg = dict(cfg, remotes=sorted(cfg['remotes'], key=lambda r: rank.get(r['name'], len(order))))
     # Pick and check the remote before interrupting anyone: offline, every agent keeps its turn.
     # A remote that already holds some of the batch's work goes first, so that work is not refused.
     try:
@@ -3957,10 +3971,21 @@ def r_install_deps(a):
     return install_deps(a.path, REGENERABLE)
 
 
+def keep_awake_prefix():
+    """Wrap the agent so the remote does not idle-sleep while it runs; nothing if neither tool is here."""
+    if sys.platform == 'darwin' and shutil.which('caffeinate'):
+        return ['caffeinate', '-i']
+    if shutil.which('systemd-inhibit'):
+        return ['systemd-inhibit', '--what=idle', '--who=warpdrive', '--why=warpdrive session', '--mode=block']
+    return []
+
+
 def r_launch(a):
     argv = ['codex', 'resume', a.id] if a.agent == 'codex' else ['claude', '--resume', a.id]
     if a.prompt:
         argv.append(a.prompt)
+    if a.keep_awake:
+        argv = keep_awake_prefix() + argv
     env = dict(os.environ, WD_ENV=expand('~/.config/warpdrive/env.sh'), PATH=tool_path())
     if a.agent == 'claude-code':
         d = expand(a.config_dir or '~/.claude')
@@ -4161,7 +4186,8 @@ def main(argv=None):
     rcmd('setup', r_setup)
     rcmd('doctor', r_doctor)
     rcmd('launch', r_launch, ('--agent', {'required': True}), ('--id', {'required': True}),
-         ('--account', {'default': 'default'}), ('--config-dir', {}), ('--prompt', {}))
+         ('--account', {'default': 'default'}), ('--config-dir', {}), ('--prompt', {}),
+         ('--keep-awake', {'action': 'store_true'}))
 
     a = p.parse_args(argv)
     try:
