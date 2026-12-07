@@ -112,7 +112,9 @@ string-mapping the local slug (cwd under a symlinked directory resolves elsewher
   "remote_space": "{space}",
   "stay_if_used_remotely": true,
   "hold_shows_status": false,
-  "large_copy_mb": 100
+  "large_copy_mb": 100,
+  "keep_remotes_awake": true,
+  "space_remotes": {"gpu": ["spark"]}
 }
 ```
 
@@ -136,6 +138,16 @@ what the remote lacks) add up to more than this many megabytes, go sends one not
 how much and to which remote ("Copying at least 120 MB to spark"), so someone on phone data knows. The
 figure counts only the repos, folders and sessions whose copy has started, so the move may copy more. It does not wait or ask: a closed lid has nobody to answer. It
 must be a number, 0 or more.
+
+`keep_remotes_awake` (default true): a moved agent runs under `caffeinate -i` on a macOS remote or
+`systemd-inhibit --what=idle` on a Linux one, so the remote does not idle-sleep while it holds a session.
+It can still be told to sleep or shut down. When the agent ends, so does the block. If neither tool is on
+the remote, the agent runs as before. It must be true or false.
+
+`space_remotes` maps a Herdr space name to the remotes it prefers, in order. When every session in a move
+shares that space, those remotes are tried first; the rest of `remotes` follows, so a move still lands
+somewhere when none of the space's remotes are ready. A remote that already holds some of the batch's work
+still goes first of all. Spaces not listed, and moves that span several spaces, use the global order.
 
 `remotes` lists the machines in priority order. Each takes the keys above (`name`, `ssh`,
 `hc_machine`, `home_links`) and may have its own `path_map`; a remote without one uses the

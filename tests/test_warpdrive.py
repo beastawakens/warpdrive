@@ -1086,6 +1086,29 @@ class ProgressTests(Base):
             with self.assertRaisesRegex(wd.WdError, 'large_copy_mb'):
                 wd.load_config()
 
+    def test_config_checks_keep_awake_and_space_remotes(self):
+        cfgp = wd.config_path()
+        base = json.loads(read(cfgp))
+        write(cfgp, json.dumps(dict(base, keep_remotes_awake='yes')))
+        with self.assertRaisesRegex(wd.WdError, 'keep_remotes_awake'):
+            wd.load_config()
+        write(cfgp, json.dumps(dict(base, space_remotes={'api': ['nope']})))
+        with self.assertRaisesRegex(wd.WdError, 'space_remotes'):
+            wd.load_config()
+        write(cfgp, json.dumps(dict(base, space_remotes={'api': ['spark']})))
+        self.assertEqual(wd.load_config()['space_remotes'], {'api': ['spark']})
+        self.assertIs(wd.load_config()['keep_remotes_awake'], True)
+
+    def test_keep_awake_prefix_picks_the_tool_for_the_platform(self):
+        with mock.patch.object(wd.sys, 'platform', 'darwin'), \
+                mock.patch.object(wd.shutil, 'which', lambda x: '/usr/bin/' + x):
+            self.assertEqual(wd.keep_awake_prefix(), ['caffeinate', '-i'])
+        with mock.patch.object(wd.sys, 'platform', 'linux'), \
+                mock.patch.object(wd.shutil, 'which', lambda x: '/u/' + x if x == 'systemd-inhibit' else None):
+            self.assertEqual(wd.keep_awake_prefix()[0], 'systemd-inhibit')
+        with mock.patch.object(wd.sys, 'platform', 'linux'), mock.patch.object(wd.shutil, 'which', lambda x: None):
+            self.assertEqual(wd.keep_awake_prefix(), [])
+
 
 class PlacementTests(Base):
     """The session's own files: counted, timed, gated on a lid close, seeded on the way back."""
@@ -2322,6 +2345,37 @@ class MultiRemoteTests(Base):
         self.assertEqual(repo_state(os.path.join(self.mirror2, 'proj')), repo_state(proj))
         self.assertEqual([x for x in self.runs if x[0] == 'spark'], [])
         self.assertIn('Moved 1 session to mini (spark not ready)', sys.stdout.getvalue())
+
+    def test_a_space_sends_work_to_its_own_remote_first(self):
+        proj = self.make_repo('proj')
+        self.claude_session(proj, working=False)
+        self.hc.terms['t1']['where'] = 'api / main'
+        cfg = dict(self.cfg, space_remotes={'api': ['mini']})  # mini leads for space api, spark leads globally
+        self.assertEqual(wd.go(cfg, ['t1'], hc=self.hc), 0)
+        self.assertEqual(wd.load_session(SID)['remote'], 'mini')
+        self.assertEqual(os.listdir(self.mirror), [])
+
+    def test_a_space_falls_back_to_the_global_order(self):
+        proj = self.make_repo('proj')
+        self.claude_session(proj, working=False)
+        self.hc.terms['t1']['where'] = 'api / main'
+        self.hc.machine_state = {'mini': 'unreachable', 'spark': 'connected'}
+        cfg = dict(self.cfg, space_remotes={'api': ['mini']})
+        self.assertEqual(wd.go(cfg, ['t1'], hc=self.hc), 0)
+        self.assertEqual(wd.load_session(SID)['remote'], 'spark')  # its only listed remote is down
+
+    def test_keep_awake_flag_follows_the_setting(self):
+        proj = self.make_repo('proj')
+        self.claude_session(proj, working=False)
+        self.assertEqual(wd.go(self.cfg, ['t1'], hc=self.hc, to='spark'), 0)  # on by default
+        launch = next(c[1][-1] for c in self.hc.calls if c[0] == 'run' and 'launch' in c[1][-1])
+        self.assertIn('--keep-awake', launch)
+        self.hc.calls.clear()
+        proj2 = self.make_repo('proj2')
+        self.claude_session(proj2, working=False, sid=self.SID2, term='t2')
+        self.assertEqual(wd.go(dict(self.cfg, keep_remotes_awake=False), ['t2'], hc=self.hc, to='mini'), 0)
+        launch = next(c[1][-1] for c in self.hc.calls if c[0] == 'run' and 'launch' in c[1][-1])
+        self.assertNotIn('--keep-awake', launch)
 
     def test_waterfall_skips_a_remote_ssh_cannot_reach(self):
         proj = self.make_repo('proj')

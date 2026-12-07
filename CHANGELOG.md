@@ -4,6 +4,13 @@ All notable changes to warpdrive are in this file. The format follows [Keep a Ch
 
 ## [Unreleased]
 
+## [0.11.0] - 2026-12-07
+
+### Added
+
+- `space_remotes` in the config maps a Herdr space to the remotes it prefers, in order. A move whose sessions all share that space tries those remotes first, then falls back to the global order, so work still lands when none are ready.
+- `keep_remotes_awake` (default true) runs a moved agent under `caffeinate -i` or `systemd-inhibit --what=idle`, so a remote does not idle-sleep while it holds a session.
+
 ## [0.10.0] - 2026-12-07
 
 ### Changed
