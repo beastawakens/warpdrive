@@ -4,6 +4,10 @@ All notable changes to warpdrive are in this file. The format follows [Keep a Ch
 
 ## [Unreleased]
 
+### Changed
+
+- The menu bar app no longer gets throttled by App Nap, so its menu opens without a lag after the Mac has been idle. It holds a user-initiated activity for its lifetime; the Mac can still sleep on a lid close. Opening the menu no longer spawns two `warpdrive` subprocesses each time, since the 15-second refresh already keeps it current.
+
 ## [0.11.0] - 2026-12-07
 
 ### Added

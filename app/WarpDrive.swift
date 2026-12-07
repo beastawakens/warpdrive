@@ -497,6 +497,7 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
     var menuOpen = false, stale = false, fetching = false
     var updateInfo: Update?
     var spin: Timer?, frame = 0      // steps the busy mark while an action, lid command or any move runs
+    var napHold: NSObjectProtocol?   // held for the app's life so App Nap does not throttle the menu between clicks
     var progress: [String] = []      // read from progressPath on each step of spin
     // A move this app started (busy/lidChild) or one running elsewhere, such as a Herdr right-click go: readProgress is empty unless its pid is alive.
     var moving: Bool { busy != nil || (lidChild?.isRunning ?? false) || !readProgress().isEmpty }
@@ -504,6 +505,9 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
     func applicationDidFinishLaunching(_ n: Notification) {
         menu.delegate = self
         item.menu = menu
+        // A menu-bar accessory app gets App Napped between clicks, which lags the first menu open. Holding a user-
+        // initiated activity keeps it responsive; the idle-sleep-allowing variant still lets the Mac sleep on a lid close.
+        napHold = ProcessInfo.processInfo.beginActivity(options: .userInitiatedAllowingIdleSystemSleep, reason: "menu bar stays responsive")
         redraw()
         refresh()
         // Check 60 s after launch, then every 24 h.
@@ -572,7 +576,7 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
     }
 
-    func menuWillOpen(_ menu: NSMenu) { menuOpen = true; refresh() }
+    func menuWillOpen(_ menu: NSMenu) { menuOpen = true }   // the 15 s timer keeps the snapshot fresh; no per-open subprocess spawn
     // Rebuild just before the next opening, not on close: AppKit may still dispatch the chosen item after close.
     func menuNeedsUpdate(_ menu: NSMenu) { if stale { redraw() } }
     func menuDidClose(_ menu: NSMenu) { menuOpen = false }
