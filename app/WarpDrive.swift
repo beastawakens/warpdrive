@@ -496,9 +496,10 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
     var actions: [NSMenuItem: Action] = [:]
     var menuOpen = false, stale = false, fetching = false
     var updateInfo: Update?
-    var spin: Timer?, frame = 0      // steps the busy mark while an action or lid command runs
+    var spin: Timer?, frame = 0      // steps the busy mark while an action, lid command or any move runs
     var progress: [String] = []      // read from progressPath on each step of spin
-    var moving: Bool { busy != nil || (lidChild?.isRunning ?? false) }
+    // A move this app started (busy/lidChild) or one running elsewhere, such as a Herdr right-click go: readProgress is empty unless its pid is alive.
+    var moving: Bool { busy != nil || (lidChild?.isRunning ?? false) || !readProgress().isEmpty }
 
     func applicationDidFinishLaunching(_ n: Notification) {
         menu.delegate = self

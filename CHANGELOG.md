@@ -4,6 +4,10 @@ All notable changes to warpdrive are in this file. The format follows [Keep a Ch
 
 ## [Unreleased]
 
+### Changed
+
+- The menu bar app now shows the progress of a move started elsewhere, such as from Herdr's right-click menu, not only moves it starts itself. It watches the same progress file and shows the same "Syncing to spark" lines and working mark, and stops showing them when the move ends or its process dies.
+
 ## [0.9.0] - 2026-12-04
 
 ### Added
