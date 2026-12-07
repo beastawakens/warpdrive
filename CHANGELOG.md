@@ -4,6 +4,8 @@ All notable changes to warpdrive are in this file. The format follows [Keep a Ch
 
 ## [Unreleased]
 
+## [0.13.0] - 2026-12-07
+
 ### Added
 
 - `checkpoint_every` (minutes, default 15; 0 turns it off). While a session is away, a loop on the remote pushes each of its repos with a GitHub origin to a hidden ref, `refs/warpdrive/checkpoints/<id>`, every `checkpoint_every` minutes, so a remote lost before a bring-back does not lose committed work or tracked, uncommitted changes. Tracked files only (`git stash create`), never untracked or ignored ones; a repo with no GitHub origin is skipped. The loop stops when the session comes home.
