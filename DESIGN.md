@@ -114,7 +114,8 @@ string-mapping the local slug (cwd under a symlinked directory resolves elsewher
   "hold_shows_status": false,
   "large_copy_mb": 100,
   "keep_remotes_awake": true,
-  "space_remotes": {"gpu": ["spark"]}
+  "space_remotes": {"gpu": ["spark"]},
+  "checkpoint_every": 15
 }
 ```
 
@@ -148,6 +149,8 @@ the remote, the agent runs as before. It must be true or false.
 shares that space, those remotes are tried first; the rest of `remotes` follows, so a move still lands
 somewhere when none of the space's remotes are ready. A remote that already holds some of the batch's work
 still goes first of all. Spaces not listed, and moves that span several spaces, use the global order.
+
+`checkpoint_every` (default 15 minutes; 0 turns it off): see Checkpoints below. It must be a number, 0 or more.
 
 `remotes` lists the machines in priority order. Each takes the keys above (`name`, `ssh`,
 `hc_machine`, `home_links`) and may have its own `path_map`; a remote without one uses the
@@ -529,6 +532,28 @@ longer in config fails with a message saying to add it back.
 5. owner=local, returned_at. If the local terminal is gone, start the agent in a new local
    terminal with `hc run --bg --outlive-parent --no-parent --cwd <cwd> ...`. Otherwise the
    hold loop in that pane resumes it.
+
+## Checkpoints
+
+A remote lost before a bring-back (the machine dies or is wiped) would take with it any work done while
+away. A checkpoint is a safety net: it pushes that work to the repo's own GitHub origin, where the Mac
+can fetch it back.
+
+When `checkpoint_every` is more than 0, go starts a loop on the remote once the agent is up, in its own
+terminal `wd-ckpt-<id8>` with `--outlive-parent --no-parent` so it survives the Mac sleeping. Every
+`checkpoint_every` minutes the loop runs `warpdrive remote checkpoint --id <id> <remote repo paths>`.
+For each repo whose `origin` is on github.com, that pushes `git stash create` — a commit of the tracked,
+uncommitted changes — or `HEAD` when the tree is clean, force, to `refs/warpdrive/checkpoints/<id>`.
+Tracked files only, never untracked or ignored ones. A repo with no GitHub origin, or any push that
+fails, is logged and stepped over so the rest still checkpoint. The agent's own gh credentials on the
+remote authenticate the push.
+
+The ref lives under `refs/warpdrive/`, so it never shows up as a branch, a pull request or a CI build.
+Each session id has one such ref; each checkpoint and each later handover overwrites it.
+
+back stops the loop (it kills `wd-ckpt-<id8>` along with the agent). It leaves the ref in place — the
+next handover overwrites it, and it is hidden and bounded. To recover from one by hand:
+`git fetch origin '+refs/warpdrive/checkpoints/<id>:refs/warpdrive/recovered'`, then inspect that ref.
 
 ## lid
 

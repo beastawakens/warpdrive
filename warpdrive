@@ -35,7 +35,7 @@ import tty
 import urllib.request
 from concurrent.futures import ThreadPoolExecutor, wait as wait_all
 
-VERSION = '0.12.0'
+VERSION = '0.13.0'
 SCRIPT = os.path.realpath(__file__)
 # Path components (fnmatch patterns; a pattern with "/" matches consecutive components) the remote rebuilds.
 REGENERABLE = ['node_modules', '.venv', 'venv', '__pycache__', '.pytest_cache', '.mypy_cache',
@@ -64,7 +64,7 @@ DEFAULTS = {'agents': ['claude-code', 'codex'], 'return_on_open': True,
             'max_plain_dir_mb': 200, 'max_ignored_file_mb': 10, 'install_deps': True,
             'env_vars': [], 'notify': True, 'regenerable': REGENERABLE, 'lid_states': ['working', 'blocked'],
             'remote_space': '{space}', 'stay_if_used_remotely': True, 'hold_shows_status': False,
-            'large_copy_mb': 100, 'keep_remotes_awake': True, 'space_remotes': {}}
+            'large_copy_mb': 100, 'keep_remotes_awake': True, 'space_remotes': {}, 'checkpoint_every': 15}
 # One ssh connection shared by every ssh, rsync and git call in a run: the lid is closing.
 SSH_OPTS = ['-o', 'BatchMode=yes', '-o', 'ControlMaster=auto', '-o', 'ControlPath=~/.ssh/wd-%C',
             '-o', 'ControlPersist=60', '-o', 'ConnectTimeout=5', '-o', 'ServerAliveInterval=5',
@@ -333,6 +333,9 @@ def load_config():
         raise WdError(f'{p}: large_copy_mb must be a number of megabytes, 0 or more')
     if not isinstance(cfg['keep_remotes_awake'], bool):
         raise WdError(f'{p}: keep_remotes_awake must be true or false')
+    if isinstance(cfg['checkpoint_every'], bool) or not isinstance(cfg['checkpoint_every'], (int, float)) \
+            or cfg['checkpoint_every'] < 0:
+        raise WdError(f'{p}: checkpoint_every must be a number of minutes, 0 or more (0 turns checkpoints off)')
     names = {r.get('name') for r in cfg['remotes']}
     if not isinstance(cfg['space_remotes'], dict) or not all(
             isinstance(v, list) and all(n in names for n in v) for v in cfg['space_remotes'].values()):
@@ -2035,10 +2038,40 @@ def launch(cfg, hc, s, deps):
         if st.get('state') == 'blocked':
             start_failed(hc, t, 'was waiting for an answer at start (a trust, login or other dialog)')
         if st.get('app') in cfg['agents'] and st.get('state') in ('idle', 'working', 'done'):
-            return
+            break
         if time.time() > deadline:
             start_failed(hc, t, 'showed no running agent within 15 s')
         time.sleep(0.5)
+    if cfg['checkpoint_every'] > 0:
+        start_checkpoint(cfg, hc, s)
+
+
+def start_checkpoint(cfg, hc, s):
+    """Start a loop on the remote that checkpoints the session's repos to their GitHub origin every
+    checkpoint_every minutes (see r_checkpoint). Best-effort: a failure to start it never fails the handover."""
+    m = cfg['remote']['hc_machine']
+    rpaths = [map_path(r, cfg['path_map']) for r in s.get('repos', [])]
+    if not rpaths:
+        return
+    loop = ('while :; do ' + remote_cmd(['checkpoint', '--id', s['id'], *rpaths])
+            + f'; sleep {max(1, int(cfg["checkpoint_every"] * 60))}; done')
+    try:
+        info = hc.run(['--on', m, '--bg', '--name', 'wd-ckpt-' + s['id'][:8], '--outlive-parent', '--no-parent', loop])
+        s['checkpoint_terminal'] = qualify(m, info['address'])
+        save_session(s)
+    except (WdError, HcError) as e:
+        log(f'{s["id"][:8]}: could not start the checkpoint loop on {cfg["remote"]["name"]}: {e}')
+
+
+def stop_checkpoint(hc, s):
+    """Kill the session's checkpoint loop (start_checkpoint) if one runs. Called on every path that tears the
+    remote agent down: bring-back and a failed handover's rollback, so the --outlive-parent loop never outlives it."""
+    ct = s.get('checkpoint_terminal')
+    if ct:
+        with contextlib.suppress(WdError, HcError):
+            kill_remote(hc, ct)
+        s['checkpoint_terminal'] = None
+        save_session(s)
 
 
 def start_failed(hc, t, why):
@@ -2451,6 +2484,7 @@ def go(cfg, terminals=None, all_=False, trigger='manual', hc=None, states=None, 
             log(f'{s["id"][:8]}: handover failed ({e}) but the state says it is on {name}; left as it is')
             continue
         stays(s, e)
+        stop_checkpoint(hc, s)
         if s['id'] in interrupted and not crash and not still:
             carry_on(cfg, hc, s)
     # Only a move that worked throughout and synced a repo measures what a lid close will cost.
@@ -2624,6 +2658,7 @@ def stop_remote(cfg, remote, hc, s):
         s['remote_terminal'] = None
         event(s, f'stopped {rt} on {cfg["remote"]["name"]}')
         save_session(s)
+    stop_checkpoint(hc, s)
 
 
 def hold_file(sid):
@@ -3980,6 +4015,30 @@ def keep_awake_prefix():
     return []
 
 
+def r_checkpoint(a):
+    """Remote side of the checkpoint loop: push each repo's committed work and its tracked, uncommitted changes to
+    refs/warpdrive/checkpoints/<id> on the repo's GitHub origin, so a remote lost before a bring-back does not lose
+    code. Tracked files only (git stash create), never untracked or ignored ones; a repo with no GitHub origin is
+    skipped, and any repo's failure is logged and stepped over so the rest still checkpoint."""
+    ref = 'refs/warpdrive/checkpoints/' + a.id
+    for repo in a.repos:
+        try:
+            if not os.path.isdir(repo):
+                continue
+            if 'github.com' not in git(repo, 'remote', 'get-url', 'origin', check=False):
+                continue
+            try:
+                wip = git(repo, 'stash', 'create').strip()  # a commit of the tracked WIP, '' when the tree is clean
+            except WdError as e:
+                wip = ''  # could not capture WIP (e.g. index.lock held): still checkpoint the committed work
+                print(f'{os.path.basename(repo)}: could not capture uncommitted work ({e}); checkpointing HEAD only')
+            git(repo, 'push', '--force', 'origin', (wip or 'HEAD') + ':' + ref, timeout=300)
+            print(f'{os.path.basename(repo)}: checkpointed {"WIP" if wip else "HEAD"} to {ref}')
+        except Exception as e:
+            print(f'{os.path.basename(repo)}: checkpoint skipped: {e}')
+    return 0
+
+
 def r_launch(a):
     argv = ['codex', 'resume', a.id] if a.agent == 'codex' else ['claude', '--resume', a.id]
     if a.prompt:
@@ -4185,6 +4244,7 @@ def main(argv=None):
     rcmd('plugins', r_plugins, 'config_dir')
     rcmd('setup', r_setup)
     rcmd('doctor', r_doctor)
+    rcmd('checkpoint', r_checkpoint, ('--id', {'required': True}), ('repos', {'nargs': '+'}))
     rcmd('launch', r_launch, ('--agent', {'required': True}), ('--id', {'required': True}),
          ('--account', {'default': 'default'}), ('--config-dir', {}), ('--prompt', {}),
          ('--keep-awake', {'action': 'store_true'}))

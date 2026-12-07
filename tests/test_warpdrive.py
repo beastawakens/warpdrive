@@ -1099,6 +1099,16 @@ class ProgressTests(Base):
         self.assertEqual(wd.load_config()['space_remotes'], {'api': ['spark']})
         self.assertIs(wd.load_config()['keep_remotes_awake'], True)
 
+    def test_config_checks_checkpoint_every(self):
+        cfgp = wd.config_path()
+        base = json.loads(read(cfgp))
+        for bad in ('soon', -5, True):
+            write(cfgp, json.dumps(dict(base, checkpoint_every=bad)))
+            with self.assertRaisesRegex(wd.WdError, 'checkpoint_every'):
+                wd.load_config()
+        write(cfgp, json.dumps(dict(base, checkpoint_every=0)))
+        self.assertEqual(wd.load_config()['checkpoint_every'], 0)
+
     def test_keep_awake_prefix_picks_the_tool_for_the_platform(self):
         with mock.patch.object(wd.sys, 'platform', 'darwin'), \
                 mock.patch.object(wd.shutil, 'which', lambda x: '/usr/bin/' + x):
@@ -1408,6 +1418,17 @@ class PlacementTests(Base):
         self.assertEqual(sent[0][1], 't1')
         self.assertIn('could not move this session to spark', sent[0][2])
         self.assertIsNone(agent.poll())
+
+    def test_a_failed_handover_stops_the_checkpoint_loop(self):
+        self.claude_session(self.make_repo('proj'), working=False)
+        with mock.patch.object(wd, 'finish_local', side_effect=wd.NotStopped('stuck here')):
+            self.assertEqual(wd.go(self.cfg, ['t1'], hc=self.hc), 1)
+        started = [c for c in self.hc.calls if c[0] == 'run'
+                   and any(isinstance(a, str) and a.startswith('wd-ckpt-') for a in c[1])]
+        self.assertTrue(started)  # the loop was started during the handover
+        live = [a for a, x in self.hc.terms.items() if (x.get('name') or '').startswith('wd-ckpt-')]
+        self.assertFalse(live)  # and stopped in the rollback (kill_remote removes the terminal)
+        self.assertIsNone(wd.load_session(SID).get('checkpoint_terminal'))
 
     def test_no_carry_on_while_the_remote_agent_may_still_run(self):
         proj = self.make_repo('proj')
@@ -2377,6 +2398,20 @@ class MultiRemoteTests(Base):
         launch = next(c[1][-1] for c in self.hc.calls if c[0] == 'run' and 'launch' in c[1][-1])
         self.assertNotIn('--keep-awake', launch)
 
+    def test_go_starts_a_checkpoint_loop_when_configured(self):
+        def ckpt_runs():
+            return [c for c in self.hc.calls if c[0] == 'run'
+                    and any(isinstance(a, str) and a.startswith('wd-ckpt-') for a in c[1])]
+        self.claude_session(self.make_repo('proj'), working=False)
+        self.assertEqual(wd.go(self.cfg, ['t1'], hc=self.hc, to='spark'), 0)  # default 15 min
+        self.assertEqual(len(ckpt_runs()), 1)
+        self.assertIn('remote checkpoint', ckpt_runs()[0][1][-1])
+        self.assertIn('while :', ckpt_runs()[0][1][-1])
+        self.hc.calls.clear()
+        self.claude_session(self.make_repo('proj2'), working=False, sid=self.SID2, term='t2')
+        self.assertEqual(wd.go(dict(self.cfg, checkpoint_every=0), ['t2'], hc=self.hc, to='spark'), 0)
+        self.assertEqual(ckpt_runs(), [])
+
     def test_waterfall_skips_a_remote_ssh_cannot_reach(self):
         proj = self.make_repo('proj')
         self.claude_session(proj, working=False)
@@ -2760,6 +2795,44 @@ class RemoteSideTests(Base):
             write(os.path.join(repo, 'package-lock.json'), '{"changed": true}')
             wd.install_deps(repo, wd.REGENERABLE)
         self.assertEqual(read(calls).decode(), 'npm ci\nnpm ci\n')
+
+    def test_checkpoint_pushes_head_and_tracked_wip_to_a_hidden_ref(self):
+        repo = self.make_repo('proj')
+        origin = os.path.join(self.tmp, 'github.com', 'proj.git')  # path holds github.com, so it counts as pushable
+        os.makedirs(origin)
+        g(origin, 'init', '-q', '--bare')
+        g(repo, 'remote', 'add', 'origin', origin)
+        g(repo, 'push', '-q', 'origin', 'main')
+        write(os.path.join(repo, 'a.txt'), 'work in progress\n')  # tracked, uncommitted
+        write(os.path.join(repo, 'junk.tmp'), 'noise\n')          # untracked: must not be swept in
+        wd.r_checkpoint(argparse.Namespace(id=SID, repos=[repo]))
+        ref = 'refs/warpdrive/checkpoints/' + SID
+        self.assertEqual(g(origin, 'show', f'{ref}:a.txt'), 'work in progress\n')
+        self.assertNotIn('junk.tmp', g(origin, 'ls-tree', '--name-only', ref).split())
+
+    def test_checkpoint_pushes_head_when_the_wip_capture_fails(self):
+        repo = self.make_repo('proj')
+        origin = os.path.join(self.tmp, 'github.com', 'proj.git')
+        os.makedirs(origin)
+        g(origin, 'init', '-q', '--bare')
+        g(repo, 'remote', 'add', 'origin', origin)
+        g(repo, 'push', '-q', 'origin', 'main')
+        write(os.path.join(repo, 'a.txt'), 'uncommitted\n')      # tracked WIP
+        write(os.path.join(repo, '.git', 'index.lock'), '')      # blocks git stash create
+        wd.r_checkpoint(argparse.Namespace(id=SID, repos=[repo]))
+        ref = 'refs/warpdrive/checkpoints/' + SID
+        self.assertEqual(g(origin, 'rev-parse', ref), g(repo, 'rev-parse', 'HEAD'))  # HEAD, not a WIP commit
+        self.assertIn('could not capture uncommitted work', sys.stdout.getvalue())
+
+    def test_checkpoint_skips_a_repo_without_a_github_origin(self):
+        repo = self.make_repo('proj')
+        origin = os.path.join(self.tmp, 'elsewhere', 'proj.git')
+        os.makedirs(origin)
+        g(origin, 'init', '-q', '--bare')
+        g(repo, 'remote', 'add', 'origin', origin)
+        g(repo, 'push', '-q', 'origin', 'main')
+        wd.r_checkpoint(argparse.Namespace(id=SID, repos=[repo]))
+        self.assertEqual(g(origin, 'for-each-ref', 'refs/warpdrive/').strip(), '')
 
     def test_launch_sources_env_and_switches_account(self):
         bin_dir = os.path.join(self.tmp, 'bin')
