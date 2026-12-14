@@ -4,6 +4,13 @@ All notable changes to warpdrive are in this file. The format follows [Keep a Ch
 
 ## [Unreleased]
 
+## [0.14.0] - 2026-12-14
+
+### Fixed
+
+- Moving a Codex session to a remote works again under Codex 0.177. The remote `codex resume` runs with `--dangerously-bypass-hook-trust`, so it no longer stops on the remote's own untrusted plugin hooks, which warpdrive could not answer and which rolled the move back.
+- warpdrive finds a Codex session through the `state_*.sqlite` index when the rollout file alone is ambiguous, such as a pane you resumed but have not typed into, and says plainly when a pane has no session yet instead of printing a confusing error.
+
 ## [0.13.0] - 2026-12-07
 
 ### Added

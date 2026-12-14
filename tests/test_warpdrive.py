@@ -18,6 +18,7 @@ import subprocess
 import sys
 import tarfile
 import tempfile
+import types
 import threading
 import time
 import _thread
@@ -2058,6 +2059,35 @@ class EndToEndTests(Base):
         with self.assertRaisesRegex(wd.WdError, 'cannot tell which Codex rollout'):
             wd.resolve(self.cfg, self.hc, 't1')
 
+    def test_codex_resolves_a_resumed_pane_from_the_index(self):
+        # A resumed pane's rollout predates its start, so the mtime fallback drops it; the app-server
+        # index (state_*.sqlite) still names the file.
+        import sqlite3
+        proj = self.make_repo('proj')
+        roll = os.path.join(self.lhome, '.codex/sessions/2026/11/30', f'rollout-2026-11-30T09-00-00-{CODEX_ID}.jsonl')
+        write(roll, json.dumps({'type': 'session_meta', 'payload': {'id': CODEX_ID, 'cwd': proj}}) + '\n')
+        agent = self.agent_process()
+        os.utime(roll, (1, 1))  # older than the pane's start, so the mtime fallback skips it
+        db = os.path.join(self.lhome, '.codex/state_5.sqlite')
+        con = sqlite3.connect(db)
+        con.execute('CREATE TABLE threads (id TEXT, rollout_path TEXT, cwd TEXT, archived INT, updated_at INT)')
+        con.execute('INSERT INTO threads VALUES (?, ?, ?, 0, 1)', (CODEX_ID, roll, proj))
+        con.commit()
+        con.close()
+        self.hc.add('t1', pid=999999, foreground={'pid': agent.pid, 'cwd': proj}, cwd=proj,
+                    status={'app': 'codex', 'state': 'idle'})
+        s = wd.resolve(self.cfg, self.hc, 't1')
+        self.assertEqual(s['id'], CODEX_ID)
+        self.assertEqual(s['local_session_file'], roll)
+
+    def test_codex_says_when_the_session_has_not_started(self):
+        proj = self.make_repo('proj')
+        agent = self.agent_process()
+        self.hc.add('t1', pid=999999, foreground={'pid': agent.pid, 'cwd': proj}, cwd=proj,
+                    status={'app': 'codex', 'state': 'idle'})
+        with self.assertRaisesRegex(wd.WdError, 'no started Codex session'):
+            wd.resolve(self.cfg, self.hc, 't1')
+
     def test_back_when_the_pane_is_not_holding(self):
         proj = self.make_repo('proj')
         self.claude_session(proj, working=False)
@@ -2751,6 +2781,21 @@ class MultiRemoteTests(Base):
         write(cfgp, json.dumps(dict(good, hold_shows_status='yes')))
         with self.assertRaisesRegex(wd.WdError, 'hold_shows_status'):
             wd.load_config()
+
+    def test_remote_launch_bypasses_codex_hook_trust(self):
+        # The remote's Codex hooks are untrusted there, so resume must not block on their review prompt.
+        class Exec(Exception):
+            pass
+
+        def argv_for(agent):
+            a = types.SimpleNamespace(agent=agent, id=SID, prompt=None, keep_awake=False, config_dir=None)
+            with mock.patch.object(wd.os, 'execvpe', side_effect=Exec) as ex:
+                with self.assertRaises(Exec):
+                    wd.r_launch(a)
+            return ex.call_args[0][1][4:]  # after sh -c <script> sh
+
+        self.assertEqual(argv_for('codex'), ['codex', 'resume', '--dangerously-bypass-hook-trust', SID])
+        self.assertEqual(argv_for('claude-code'), ['claude', '--resume', SID])
 
     def test_sync_config_and_setup_remote_reach_every_remote(self):
         write(os.path.join(self.lhome, '.claude/settings.json'), '{}')
