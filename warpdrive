@@ -35,7 +35,7 @@ import tty
 import urllib.request
 from concurrent.futures import ThreadPoolExecutor, wait as wait_all
 
-VERSION = '0.13.0'
+VERSION = '0.14.0'
 SCRIPT = os.path.realpath(__file__)
 # Path components (fnmatch patterns; a pattern with "/" matches consecutive components) the remote rebuilds.
 REGENERABLE = ['node_modules', '.venv', 'venv', '__pycache__', '.pytest_cache', '.mypy_cache',
@@ -1626,6 +1626,28 @@ def rollout_cwd(path):
         return None
 
 
+def codex_thread_path(cwd):
+    """The one live Codex thread for cwd, from the app-server index (state_*.sqlite), or None.
+    Codex 0.177+ keeps the rollout open in a daemon, so lsof misses it and a resumed pane's rollout
+    can predate its start; the index has the exact path. None when there is no db, not exactly one
+    match, or a schema this does not know."""
+    import sqlite3
+    dbs = glob.glob(os.path.join(codex_home(), 'state_*.sqlite'))
+    if not dbs:
+        return None
+    try:
+        con = sqlite3.connect('file:' + max(dbs, key=os.path.getmtime) + '?mode=ro', uri=True, timeout=1)
+        try:
+            rows = con.execute('SELECT rollout_path FROM threads WHERE cwd = ? AND archived = 0 '
+                               'ORDER BY updated_at DESC LIMIT 2', (cwd,)).fetchall()
+        finally:
+            con.close()
+    except (sqlite3.Error, OSError):
+        return None
+    paths = [r[0] for r in rows if r[0] and os.path.isfile(r[0])]
+    return paths[0] if len(paths) == 1 else None
+
+
 def resolve_codex(info):
     sdir = os.path.join(codex_home(), 'sessions')
     prefixes = ('n' + sdir + '/', 'n' + os.path.realpath(sdir) + '/')  # lsof prints the realpath
@@ -1642,16 +1664,25 @@ def resolve_codex(info):
     if found:
         path = found.pop()
     else:
-        # The spec's fallback, the newest rollout for this cwd, guesses when two Codex panes share a cwd.
-        # Take it only when exactly one rollout for the cwd was written since this codex started.
+        # The daemon (Codex 0.177+) owns the rollout fd, so lsof finds nothing. Prefer the newest
+        # rollout written for this cwd since the pane started; two panes sharing a cwd stay a guess,
+        # so take it only when there is exactly one.
         start = pid_start_epoch(pid)
         files = sorted(glob.glob(os.path.join(sdir, '*', '*', '*', 'rollout-*.jsonl')),
                        key=os.path.getmtime, reverse=True)[:500]
         hits = [p for p in files if start is not None and os.path.getmtime(p) >= start and rollout_cwd(p) == cwd]
-        if len(hits) != 1:
-            raise WdError(f'cannot tell which Codex rollout this terminal uses ({len(hits)} written in {cwd} '
-                          'since it started)')
-        path = hits[0]
+        if len(hits) == 1:
+            path = hits[0]
+        else:
+            # A resumed pane's rollout predates its start, so the mtime filter drops it; the index
+            # holds the exact path. Still one thread per cwd only.
+            path = codex_thread_path(cwd)
+            if not path:
+                in_cwd = [p for p in files if rollout_cwd(p) == cwd]
+                if not in_cwd:
+                    raise WdError(f'no started Codex session in {cwd} yet; type a message in it, then move')
+                raise WdError(f'cannot tell which Codex rollout this terminal uses ({len(hits)} written in {cwd} '
+                              'since it started)')
     m = UUID_RX.search(path)
     if not m:
         raise WdError(f'cannot read a session id from {path}')
@@ -4040,7 +4071,11 @@ def r_checkpoint(a):
 
 
 def r_launch(a):
-    argv = ['codex', 'resume', a.id] if a.agent == 'codex' else ['claude', '--resume', a.id]
+    # --dangerously-bypass-hook-trust: Codex 0.177's hooks flag lives on the shared app-server daemon,
+    # so '--disable hooks' would stop to ask to restart it for every client. This keeps hooks enabled
+    # (the remote's own plugin hooks) and only skips the trust review a resume here cannot answer.
+    argv = (['codex', 'resume', '--dangerously-bypass-hook-trust', a.id] if a.agent == 'codex'
+            else ['claude', '--resume', a.id])
     if a.prompt:
         argv.append(a.prompt)
     if a.keep_awake:

@@ -335,7 +335,8 @@ that remote, its sessions stay there, and it exits 1.
      the account it was found under. Check procStart/liveness. Session file =
      `<local_dir>/projects/<slug(cwd)>/<id>.jsonl` (if missing, search projects/*/<id>.jsonl).
    - codex: the rollout file the codex process has open (`lsof -p PID -Fn`), else the newest
-     rollout whose session_meta cwd equals the terminal cwd. account = "codex".
+     rollout whose session_meta cwd equals the terminal cwd, else (Codex 0.177+ keeps the rollout
+     open in a daemon) the one thread for that cwd in the `state_*.sqlite` index. account = "codex".
    - Unresolvable: skip with a reason; never guess between two candidates.
 2. Interrupt if working: `hc interrupt <t>`, remember was_working. Wait until the session
    file size is unchanged for 500 ms (max 5 s). If the interrupt fails, that session stays here
@@ -421,7 +422,7 @@ that remote, its sessions stay there, and it exits 1.
    `hc run --on <hc_machine> --bg --name wd-<id8> --outlive-parent --no-parent --cwd <remote cwd> --label warpdrive=<id> [--label herdr.space=sp<hash> --label herdr.tab=tb<hash>] warpdrive remote launch --account A --agent X --id ID [--continue]`
    `remote launch` sources ~/.config/warpdrive/env.sh, sets CLAUDE_CONFIG_DIR for non-default
    accounts (unset CLAUDE_CODE_OAUTH_TOKEN), and execs `claude --resume ID [PROMPT]` or
-   `codex resume ID [PROMPT]`. PROMPT (only when was_working): "warpdrive moved this session
+   `codex resume --dangerously-bypass-hook-trust ID [PROMPT]`. The flag skips the remote's own untrusted-hook review, which a headless resume cannot answer. PROMPT (only when was_working): "warpdrive moved this session
    from <local> to <remote> while you were working. Files and git state are as you left
    them. Carry on where you left off." When a deps terminal was started, add: "Dependencies
 are being installed in <machine>/<t> (`hc wait <machine>/<t>` before running tests)."
