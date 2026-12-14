@@ -2797,6 +2797,30 @@ class MultiRemoteTests(Base):
         self.assertEqual(argv_for('codex'), ['codex', 'resume', '--dangerously-bypass-hook-trust', SID])
         self.assertEqual(argv_for('claude-code'), ['claude', '--resume', SID])
 
+    def test_remote_launch_trusts_the_codex_folder(self):
+        # resume must not stop on Codex's folder-trust prompt either; r_launch pre-trusts the folder.
+        class Exec(Exception):
+            pass
+
+        cwd0 = os.getcwd()
+        os.chdir(self.work)
+        self.addCleanup(os.chdir, cwd0)
+        folder = os.getcwd()
+        cfg = os.path.join(self.lhome, '.codex/config.toml')
+        a = types.SimpleNamespace(agent='codex', id=SID, prompt=None, keep_awake=False, config_dir=None)
+        with mock.patch.object(wd.os, 'execvpe', side_effect=Exec):
+            with self.assertRaises(Exec):
+                wd.r_launch(a)
+        body = read(cfg).decode()
+        self.assertIn(f'[projects."{folder}"]', body)
+        self.assertIn('trust_level = "trusted"', body)
+        os.remove(cfg)
+        a.agent = 'claude-code'  # claude does not touch the Codex config
+        with mock.patch.object(wd.os, 'execvpe', side_effect=Exec):
+            with self.assertRaises(Exec):
+                wd.r_launch(a)
+        self.assertFalse(os.path.exists(cfg))
+
     def test_sync_config_and_setup_remote_reach_every_remote(self):
         write(os.path.join(self.lhome, '.claude/settings.json'), '{}')
         both = [os.path.join(h, '.claude/settings.json') for h in (self.rhome, self.rhome2)]

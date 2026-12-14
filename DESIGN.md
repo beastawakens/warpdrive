@@ -422,7 +422,7 @@ that remote, its sessions stay there, and it exits 1.
    `hc run --on <hc_machine> --bg --name wd-<id8> --outlive-parent --no-parent --cwd <remote cwd> --label warpdrive=<id> [--label herdr.space=sp<hash> --label herdr.tab=tb<hash>] warpdrive remote launch --account A --agent X --id ID [--continue]`
    `remote launch` sources ~/.config/warpdrive/env.sh, sets CLAUDE_CONFIG_DIR for non-default
    accounts (unset CLAUDE_CODE_OAUTH_TOKEN), and execs `claude --resume ID [PROMPT]` or
-   `codex resume --dangerously-bypass-hook-trust ID [PROMPT]`. The flag skips the remote's own untrusted-hook review, which a headless resume cannot answer. PROMPT (only when was_working): "warpdrive moved this session
+   `codex resume --dangerously-bypass-hook-trust ID [PROMPT]`. The flag skips the remote's own untrusted-hook review, which a headless resume cannot answer. For Codex it also marks the session's folder trusted in the remote Codex config first, so resume does not stop on the folder-trust prompt either. PROMPT (only when was_working): "warpdrive moved this session
    from <local> to <remote> while you were working. Files and git state are as you left
    them. Carry on where you left off." When a deps terminal was started, add: "Dependencies
 are being installed in <machine>/<t> (`hc wait <machine>/<t>` before running tests)."
