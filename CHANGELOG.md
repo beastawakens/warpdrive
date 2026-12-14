@@ -4,6 +4,12 @@ All notable changes to warpdrive are in this file. The format follows [Keep a Ch
 
 ## [Unreleased]
 
+## [0.15.0] - 2026-12-14
+
+### Fixed
+
+- Moving a Codex session to a remote no longer stops on Codex's folder-trust prompt. Before launch, warpdrive marks the session's folder `trust_level = "trusted"` in the remote Codex config, as it already does for Claude's trust dialog, so resuming into a folder the remote has not seen runs instead of waiting for an answer that rolls the move back.
+
 ## [0.14.0] - 2026-12-14
 
 ### Fixed

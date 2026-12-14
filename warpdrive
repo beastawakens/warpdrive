@@ -35,7 +35,7 @@ import tty
 import urllib.request
 from concurrent.futures import ThreadPoolExecutor, wait as wait_all
 
-VERSION = '0.14.0'
+VERSION = '0.15.0'
 SCRIPT = os.path.realpath(__file__)
 # Path components (fnmatch patterns; a pattern with "/" matches consecutive components) the remote rebuilds.
 REGENERABLE = ['node_modules', '.venv', 'venv', '__pycache__', '.pytest_cache', '.mypy_cache',
@@ -4070,10 +4070,31 @@ def r_checkpoint(a):
     return 0
 
 
+def trust_codex_folder(path):
+    """Mark the folder trusted in the remote Codex config, so resume does not stop on a folder-trust
+    prompt a headless move cannot answer. Idempotent; warpdrive is moving the user's own session into
+    their own checkout."""
+    cfg = os.path.join(codex_home(), 'config.toml')
+    key = '[projects."%s"]' % path
+    try:
+        text = open(cfg).read() if os.path.exists(cfg) else ''
+        if key in text:
+            return
+        os.makedirs(os.path.dirname(cfg), exist_ok=True)
+        with open(cfg, 'a') as f:
+            if text and not text.endswith('\n'):
+                f.write('\n')
+            f.write('\n%s\ntrust_level = "trusted"\n' % key)
+    except OSError:
+        pass
+
+
 def r_launch(a):
     # --dangerously-bypass-hook-trust: Codex 0.177's hooks flag lives on the shared app-server daemon,
     # so '--disable hooks' would stop to ask to restart it for every client. This keeps hooks enabled
     # (the remote's own plugin hooks) and only skips the trust review a resume here cannot answer.
+    if a.agent == 'codex':
+        trust_codex_folder(os.getcwd())  # so resume does not stop on Codex's folder-trust prompt
     argv = (['codex', 'resume', '--dangerously-bypass-hook-trust', a.id] if a.agent == 'codex'
             else ['claude', '--resume', a.id])
     if a.prompt:
