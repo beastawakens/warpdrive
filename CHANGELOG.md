@@ -4,6 +4,12 @@ All notable changes to warpdrive are in this file. The format follows [Keep a Ch
 
 ## [Unreleased]
 
+## [0.16.0] - 2026-12-15
+
+### Fixed
+
+- Moving a Codex session no longer crashes when `lsof` is not on the PATH of the shell that launched the move. `lsof` lives in `/usr/sbin`, which some shells (a Codex or Herdr pane among them) drop, so the move died with `FileNotFoundError: 'lsof'` before it started. warpdrive now treats a missing `lsof` as no open-file hint and resolves the session from the app-server index and rollout files instead, which is how a Codex 0.177 daemon session resolves anyway.
+
 ## [0.15.0] - 2026-12-14
 
 ### Fixed

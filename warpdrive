@@ -35,7 +35,7 @@ import tty
 import urllib.request
 from concurrent.futures import ThreadPoolExecutor, wait as wait_all
 
-VERSION = '0.15.0'
+VERSION = '0.16.0'
 SCRIPT = os.path.realpath(__file__)
 # Path components (fnmatch patterns; a pattern with "/" matches consecutive components) the remote rebuilds.
 REGENERABLE = ['node_modules', '.venv', 'venv', '__pycache__', '.pytest_cache', '.mypy_cache',
@@ -1655,7 +1655,11 @@ def resolve_codex(info):
     pid = fg.get('pid') or info.get('pid')
     found = set()
     for p in [pid] + descendants(pid):
-        for line in run(['lsof', '-p', str(p), '-Fn'], check=False).stdout.splitlines():
+        try:
+            out = run(['lsof', '-p', str(p), '-Fn'], check=False).stdout
+        except OSError:
+            break  # no lsof on this shell's PATH; the daemon/mtime/index path below still resolves it
+        for line in out.splitlines():
             if line.startswith(prefixes) and UUID_RX.search(line) and '/rollout-' in line:
                 found.add(line[1:])
     if len(found) > 1:

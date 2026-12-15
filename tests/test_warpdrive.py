@@ -2059,6 +2059,27 @@ class EndToEndTests(Base):
         with self.assertRaisesRegex(wd.WdError, 'cannot tell which Codex rollout'):
             wd.resolve(self.cfg, self.hc, 't1')
 
+    def test_codex_resolves_when_lsof_is_not_on_path(self):
+        # The shell that launched the move may lack /usr/sbin; a missing lsof must not crash resolve.
+        proj = self.make_repo('proj')
+        agent = self.agent_process()
+        roll = os.path.join(self.lhome, '.codex/sessions/2026/12/15',
+                            f'rollout-2026-12-15T09-00-00-{CODEX_ID}.jsonl')
+        write(roll, json.dumps({'type': 'session_meta', 'payload': {'id': CODEX_ID, 'cwd': proj}}) + '\n')
+        self.hc.add('t1', pid=999999, foreground={'pid': agent.pid, 'cwd': proj}, cwd=proj,
+                    status={'app': 'codex', 'state': 'idle'})
+        real_run = wd.run
+
+        def no_lsof(cmd, *a, **k):
+            if cmd and cmd[0] == 'lsof':
+                raise FileNotFoundError(2, 'No such file or directory', 'lsof')
+            return real_run(cmd, *a, **k)
+
+        with mock.patch.object(wd, 'run', side_effect=no_lsof):
+            s = wd.resolve(self.cfg, self.hc, 't1')
+        self.assertEqual(s['id'], CODEX_ID)
+        self.assertEqual(s['local_session_file'], roll)
+
     def test_codex_resolves_a_resumed_pane_from_the_index(self):
         # A resumed pane's rollout predates its start, so the mtime fallback drops it; the app-server
         # index (state_*.sqlite) still names the file.

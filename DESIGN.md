@@ -334,7 +334,7 @@ that remote, its sessions stay there, and it exits 1.
      find `<account local_dir>/sessions/<pid>.json` across accounts; its sessionId and cwd and
      the account it was found under. Check procStart/liveness. Session file =
      `<local_dir>/projects/<slug(cwd)>/<id>.jsonl` (if missing, search projects/*/<id>.jsonl).
-   - codex: the rollout file the codex process has open (`lsof -p PID -Fn`), else the newest
+   - codex: the rollout file the codex process has open (`lsof -p PID -Fn`, when lsof is on PATH), else the newest
      rollout whose session_meta cwd equals the terminal cwd, else (Codex 0.177+ keeps the rollout
      open in a daemon) the one thread for that cwd in the `state_*.sqlite` index. account = "codex".
    - Unresolvable: skip with a reason; never guess between two candidates.
