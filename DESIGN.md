@@ -115,6 +115,7 @@ string-mapping the local slug (cwd under a symlinked directory resolves elsewher
   "large_copy_mb": 100,
   "keep_remotes_awake": true,
   "space_remotes": {"gpu": ["spark"]},
+  "space_limits": {"data": {"max_plain_dir_mb": 2000, "max_ignored_file_mb": 50}},
   "checkpoint_every": 15
 }
 ```
@@ -150,6 +151,19 @@ shares that space, those remotes are tried first; the rest of `remotes` follows,
 somewhere when none of the space's remotes are ready. A remote that already holds some of the batch's work
 still goes first of all. Spaces not listed, and moves that span several spaces, use the global order.
 
+`space_limits` maps a Herdr space name to its own `max_plain_dir_mb` and `max_ignored_file_mb`, so one
+large project does not force bigger limits on every other. Either key may be given alone; a key not given,
+a space not listed and a session with no space use the global value. Each value must be a number of
+megabytes above 0. The limits are the moved session's: its space decides whether its folder and its plain-dir
+files go (steps 3 and 5). A repo copies once for the whole batch (step 4), so it takes the largest value of
+each limit among the batch's sessions that use it: its one remote copy serves them all, and none should miss a
+file another may need. The numbers a repo went with are kept in repos.json and back asks the remote with those
+same numbers, so a config edit while it is away, or a session that failed to move, cannot make back skip
+edits to a file that went. A plain dir comes back with its session's space limits. A repo already away is not
+copied again when a session from a space with higher limits joins it: bring it back first. A message about
+something left behind for its size names the setting to raise, for example "raise max_ignored_file_mb, or
+set it per space under space_limits".
+
 `checkpoint_every` (default 15 minutes; 0 turns it off): see Checkpoints below. It must be a number, 0 or more.
 
 `remotes` lists the machines in priority order. Each takes the keys above (`name`, `ssh`,
@@ -177,7 +191,7 @@ remote. The first `warpdrive init --remote <ssh> --hc-machine <name>` writes a s
 
 ```
 warpdrive init [--remote SSH] [--hc-machine NAME]   write a starter config, run doctor
-warpdrive doctor [--remote NAME] [--launch]          check both sides, print fixes
+warpdrive doctor [--remote NAME] [--launch|--no-launch]  check both sides, print fixes
 warpdrive setup-remote [--remote NAME]               idempotent remote setup (below)
 warpdrive sync-config [--account NAME] [--remote NAME]
                                                      push agent config to the remotes
@@ -190,7 +204,8 @@ warpdrive history [--json] [--limit N]               recent session events, newe
 warpdrive pause | resume                             turn the lid trigger off or on
 warpdrive hold ID                                    runs in a local pane while the remote owns ID
 warpdrive lid closed|open [--external-display]       called by the WarpDrive app; applies config rules
-warpdrive update [--check] [--json] [--yes]          update to the latest release (below)
+warpdrive update [--check] [--json] [--yes] [--no-launch-check]
+                                                     update to the latest release (below)
 warpdrive herdr-mod install|uninstall                copy the Herdr app mod into place, or remove it
 warpdrive remote <subcommand> ...                    runs ON the remote (same script installed there)
 ```
@@ -227,7 +242,10 @@ the lid trigger is paused.
 copied at least 8 MB (ignored files and session files; smaller copies are mostly rsync start-up, so they keep
 the old record), and `sample`, `{bytes, seconds, at}` from setup-remote pushing 8 MB of incompressible data once
 with plain rsync, so the first lid gate to a remote has a real rate before any move. bytes/seconds is the
-remote's rate; it falls back to the sample, and to 0.5 MB/s (a DERP relay) before either. seconds is
+remote's rate; it falls back to the sample, and to 0.5 MB/s (a DERP relay) before either. It is the last
+measurement whatever path the link took: one remote measured 0.55 MB/s over a relay and 43 MB/s direct, so after a
+fast move a lid close over a relay passes the gate and overruns sleep, and after a slow one a direct link is refused.
+seconds is
 the time in which at least one copy ran, so copies at once (sessions, repos) count their time once. The lid
 gate and rsync compression use it. `moves` holds the last 3 go runs to that remote in which every session moved
 and at least one repo synced: `overhead`, the seconds from the lid gate's place in go to the end of starting the
@@ -243,6 +261,10 @@ lid gate uses the median of each, so one quick move does not decide; of 2 it use
 agreed on at the last transfer, and owner (remote while any remote-owned session uses it).
 It has no remote field: the remote holding a repo is the remote of its remote-owned sessions, and
 a second record of the same fact would need migrating.
+
+`~/.local/state/warpdrive/launch.json`: per remote name, `{versions, warpdrive, at}` of the last clean launch
+check (doctor below): the remote's claude and codex versions as its doctor reported them, and this warpdrive's.
+A failed check removes the remote's entry.
 
 `~/.local/state/warpdrive/progress.json` exists only while go or back runs: `{pid, lines}`, where
 lines say what it is doing for the menu bar app, the step first ("Resolving sessions", "Choosing a
@@ -303,7 +325,8 @@ its remote_cwd is the same: on spark ~/.claude is a link, so the transcripts sit
 A session not moved there before uses the mapped cwd, so under a link it counts as all new. A file there that is shorter
 counts only its missing tail, as session files only grow and rsync sends only the change. If the call fails,
 every file counts. If the batch does not fit, nobody is interrupted, nothing moves, go logs the estimate and
-sends one notice ("reviews stays here: about 9.2 MB to copy to spark, more than fits before sleep"), and the
+sends one notice ("reviews stays here: copying about 9.2 MB to spark would take about 41 s, but the Mac sleeps in
+27 s; move it by hand before closing the lid"; past 90 s the time is in minutes), and the
 lid close ends as one with nothing to move (exit 0, or 1 when sessions refused before the gate get their own
 "stays here" notice). The agents keep their turns and carry on when the Mac
 wakes. It is all or none: a batch that fits only in part would still interrupt agents it then could not move
@@ -351,7 +374,7 @@ that remote, its sessions stay there, and it exits 1.
      notebook_path, and `cd <path>` in Bash commands). Keep those that exist. Cap at
      `max_repos_per_session` (cwd repo first, then most-mentioned) and say what was dropped.
    - plain dir: if the cwd is not inside a git repo, is not the home directory and is not a
-     mapped root such as ~/src, and is smaller than `max_plain_dir_mb` (excluding ignored
+     mapped root such as ~/src, and is smaller than `max_plain_dir_mb` (the session's space limit; excluding ignored
      junk like node_modules, .venv, target, dist, build), sync it as a plain dir; if it is over, say so.
 4. Sync each repo (once per batch; skip repos whose owner is already remote: the remote copy
    is newer and must not be overwritten). If such a repo changed here since it went, the session stays
@@ -588,7 +611,8 @@ nothing else.
 `remotes` is every remote in priority order; `remote` is the first, for apps from 0.3.0.
 `away` has one entry per remote-owned session: id, agent, account, space, tab, local_terminal,
 remote_terminal, remote_status (the remote terminal's status in `hc ls`, or null when it is not
-live), handed_at, trigger, cwd, remote (the name of the remote it is on). `here` has one entry per terminal `go --all` would pick, before
+live), handed_at, trigger, cwd, remote (the name of the remote it is on), not_copied (the local paths
+it left behind, as in the session file; an empty list when none). `here` has one entry per terminal `go --all` would pick, before
 the lid_states filter: space, tab, terminal, agent, status, cwd. The app calls it often, so it
 makes one `hc ls` call and reads state files: no ssh and no `hc get` per terminal.
 If `hc ls` fails, `hc_error` holds the reason (null otherwise), `here` is empty and `away` still
@@ -666,6 +690,7 @@ menu would close the submenu under the pointer.
 <remote>, <remote>...: N away · lid trigger on|off
 Away on <remote>                              one section per remote with sessions on it
   <space> / <tab>  <status> · <time away>  >  Bring back | Show in herdr
+                    (with not_copied: "· N not copied" ends the title, and the submenu adds one greyed line per path)
                     (no space: the local terminal, or the first 8 characters of the id)
   Bring all back                              (disabled when none)
 On this Mac
@@ -700,7 +725,7 @@ Commands the app runs: `back ID`, `back --all`, `go [--to=NAME] TERMINAL...`, `g
 
 From `warpdrive list --json`: the names in `remotes` (or `remote.name` from an older CLI); `lid.paused` (the lid trigger is on when false); each
 `away` entry's `id`, `space`, `tab`, `local_terminal`, `remote_status`, `remote` (the first remote when missing) and `handed_at` (time away is now minus
-`handed_at`); and the `here` list of agent terminals (`space`, `tab`, `terminal`, `status`),
+`handed_at`) and `not_copied` (absent from an older CLI: nothing shown); and the `here` list of agent terminals (`space`, `tab`, `terminal`, `status`),
 which the app groups by `space`. From `warpdrive history --json --limit 15`: `at`, `event`, `space`,
 `tab`. Any of `space` and `tab` may be null. Menu actions run `back ID`, `back --all`, `go [--to=NAME] TERMINAL`,
 `go [--to=NAME] --space=NAME` (one argument, so a name that starts with `-` works; not offered for terminals with no space), `sync-config`, `doctor`, `pause`
@@ -810,7 +835,7 @@ remote lacks.
 
 ## update
 
-`warpdrive update [--check] [--json] [--yes]` updates warpdrive from its GitHub releases.
+`warpdrive update [--check] [--json] [--yes] [--no-launch-check]` updates warpdrive from its GitHub releases.
 
 1. Read `https://api.github.com/repos/beastawakens/warpdrive/releases/latest` (10 s timeout,
    no token). Drafts, pre-releases and tags that are not strict `vX.Y.Z` count as no release.
@@ -842,6 +867,14 @@ remote lacks.
    variable (an update from a terminal), when `launchctl print gui/UID/dev.warpdrive.app` finds
    the job, run `launchctl kickstart -k` on it, so the old app does not keep running.
 8. Print `updated warpdrive X to Y`.
+9. Unless `--no-launch-check` is given or the app ran the update, run the launch check on each remote
+   step 6 updated: `doctor --launch --remote NAME` with this Python and the new script from the temp
+   dir, since this process is still the old code and the probe must match the remote's new copy.
+   Without the lock, so a lid close need not wait. Print its lines. When it exits non-zero or does not
+   finish in 10 minutes, print a line that says the update is installed and to run
+   `warpdrive doctor --launch --remote NAME` once fixed; update still exits 0. The app's update skips
+   it: the app throws the output away on success, and a lid close waits while the app's update runs.
+   The next plain doctor runs it instead, because warpdrive's version changed (doctor, below).
 
 ## doctor
 
@@ -852,7 +885,11 @@ works non-interactively; remote warpdrive version equals local; mapped home writ
 remote claude/codex versions vs local (warn on skew); each remote account logged in
 (`claude auth status` with CLAUDE_CONFIG_DIR) and which email; lid sensor readable;
 launchd agent loaded; missing remote programs; an installed Herdr mod that differs from this script's (a warning).
-Plain doctor ends with a one-line hint that `--launch` exists.
+Plain doctor runs the launch check below on a remote whose warpdrive matches when there has been no clean
+check yet, or when the remote's claude or codex version or this warpdrive's version differs from the last
+clean check in `launch.json`; new start-up prompts come with new versions, and Claude Code updates itself.
+Otherwise it prints a one-line note with the time the check last passed. A clean check (no FAIL line from it)
+records the versions; a failed one removes the record, so the next doctor checks again.
 
 `doctor --launch` also starts each agent in `agents` that is installed on a remote whose warpdrive
 matches this one, the way a move does (go step 7), and reports "starts cleanly" or why not, with the
@@ -861,8 +898,9 @@ screen. It runs `warpdrive remote launch` with no `--id`, so `claude` or
 `~/.local/state/warpdrive/probe` on the remote, which it pre-trusts like a move: Claude's trust dialog
 in the first account's json, Codex's folder trust in its config.toml. Claude uses the first account. It
 waits for the agent exactly as a move does, sends no prompt (no tokens used), and always kills and removes
-the terminal, also on failure or Ctrl-C. Opt-in, because it opens a terminal on the remote for a few
-seconds; it catches a new start-up prompt before a real move rolls back on it.
+the terminal, also on failure or Ctrl-C. It opens a terminal on the remote for a few seconds, so plain
+doctor runs it only when a version changed; it catches a new start-up prompt before a real move rolls back
+on it.
 
 ## Safety rules
 
@@ -897,4 +935,4 @@ Three ways in, one way out of date:
 - `scripts/get.sh`, served as `https://beastawakens.github.io/warpdrive/install.sh`: finds the latest release from the `/releases/latest` redirect (no API token), downloads the tarball and `SHA256SUMS`, refuses on a hash mismatch, unpacks to `~/.local/share/warpdrive/X.Y.Z` and runs `install.sh`. `WARPDRIVE_VERSION` pins a version. `WARPDRIVE_RELEASES_URL` replaces the releases URL, for tests only.
 - From source: `./install.sh`.
 
-Workflows in `.github/workflows/`: `ci.yml` runs the tests on GitHub-hosted macOS (system Python 3.9) and Ubuntu (Python 3.10 and 3.12), runs them again on both with a bare `PATH=/usr/bin:/bin`, and on macOS builds the app, dumps the menu for each fixture, and installs the release tarball in the formula's order (build the app, then move the script). `release.yml` runs only on a strict `vX.Y.Z` tag (a pre-release tag such as `v0.2.0-rc.1` would become the latest release, which nothing can install): tests on Python 3.9 and 3.12, check that the tag, `VERSION` and a `CHANGELOG.md` section agree, build, create the GitHub release, and update the tap when the `TAP_TOKEN` secret exists. `agent-canary.yml` runs weekly and fails when the latest Codex or Claude Code lacks a flag warpdrive launches them with. `pages.yml` deploys `site/` plus `scripts/get.sh` as `install.sh` to GitHub Pages. Actions are pinned to commit SHAs, and Dependabot keeps them current.
+Workflows in `.github/workflows/`: `ci.yml` runs the tests on GitHub-hosted macOS (system Python 3.9) and Ubuntu (Python 3.10 and 3.12), runs them again on Ubuntu with a bare `PATH=/usr/bin:/bin`, and on macOS builds the app, dumps the menu for each fixture, and installs the release tarball in the formula's order (build the app, then move the script). `release.yml` runs only on a strict `vX.Y.Z` tag (a pre-release tag such as `v0.2.0-rc.1` would become the latest release, which nothing can install): tests on Python 3.9 and 3.12, check that the tag, `VERSION` and a `CHANGELOG.md` section agree, build, create the GitHub release, and update the tap when the `TAP_TOKEN` secret exists. `agent-canary.yml` runs weekly and fails when the latest Codex or Claude Code lacks a flag warpdrive launches them with. `pages.yml` deploys `site/` plus `scripts/get.sh` as `install.sh` to GitHub Pages. Actions are pinned to commit SHAs, and Dependabot keeps them current.

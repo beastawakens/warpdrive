@@ -1103,6 +1103,21 @@ class ProgressTests(Base):
         self.assertEqual(wd.load_config()['space_remotes'], {'api': ['spark']})
         self.assertIs(wd.load_config()['keep_remotes_awake'], True)
 
+    def test_config_checks_space_limits(self):
+        cfgp = wd.config_path()
+        base = json.loads(read(cfgp))
+        for bad in (['api'], {'api': 2000}, {'api': {'max_plain_dir_mb': '2000'}}, {'api': {'max_plain_dir_mb': 0}},
+                    {'api': {'max_ignored_file_mb': True}}, {'api': {'max_repos_per_session': 20}}):
+            write(cfgp, json.dumps(dict(base, space_limits=bad)))
+            with self.assertRaisesRegex(wd.WdError, 'space_limits'):
+                wd.load_config()
+        write(cfgp, json.dumps(dict(base, space_limits={'api': {'max_ignored_file_mb': 50}})))
+        cfg = wd.load_config()
+        self.assertEqual(wd.limits_for(cfg, ['api'])['max_ignored_file_mb'], 50)
+        self.assertEqual(wd.limits_for(cfg, ['api'])['max_plain_dir_mb'], 200)  # not given: the global one
+        self.assertEqual(wd.limits_for(cfg, [None])['max_ignored_file_mb'], 1)
+        self.assertEqual(wd.limits_for(cfg, ['web', 'api'])['max_ignored_file_mb'], 50)  # shared: the largest
+
     def test_config_checks_checkpoint_every(self):
         cfgp = wd.config_path()
         base = json.loads(read(cfgp))
@@ -1144,7 +1159,9 @@ class PlacementTests(Base):
         with mock.patch.object(wd, 'DEFAULT_RATE', 50_000):  # 2 MB at 50 kB/s: 40 s
             rc, notes = self.lid_close()
         self.assertEqual(rc, 0)
-        self.assertEqual(notes, ['reviews stays here: about 2.0 MB to copy to spark, more than fits before sleep'])
+        self.assertEqual(len(notes), 1)
+        self.assertRegex(notes[0], r'^reviews stays here: copying about 2\.0 MB to spark would take about \d+ s, '
+                                   r'but the Mac sleeps in \d+ s; move it by hand before closing the lid$')
         self.assertFalse([c for c in self.hc.calls if c[0] in ('interrupt', 'run', 'send')])
         self.assertIsNone(agent.poll())
         self.assertIsNone(wd.load_session(SID))
@@ -1189,7 +1206,7 @@ class PlacementTests(Base):
         self.big_session(mb=0)
         rc, notes = self.lid_close(started=time.time() - (wd.LID_HOLD - 5))
         self.assertEqual(len(notes), 1)
-        self.assertIn('more than fits before sleep', notes[0])
+        self.assertIn('by hand before closing the lid', notes[0])
         self.assertFalse([c for c in self.hc.calls if c[0] == 'interrupt'])
         rc, notes = self.lid_close()
         self.assertEqual(wd.load_session(SID)['owner'], 'remote')
@@ -1198,7 +1215,7 @@ class PlacementTests(Base):
         self.big_session(mb=0)
         wd.save_session(dict(id=SID, owner='local', history=[], repos=['/a', '/b', '/c', '/d', '/e']))
         rc, notes = self.lid_close()  # no record: 5 + 7 + 3 for each of 6 repos is 30 s, more than 28
-        self.assertIn('more than fits before sleep', notes[0])
+        self.assertIn('would take about 30 s', notes[0])
         self.assertFalse([c for c in self.hc.calls if c[0] == 'interrupt'])
         wd.write_json(wd.rates_path(), {'spark': {'bytes': 60 << 20, 'seconds': 1,  # a fast direct link
                                                   'moves': [{'overhead': 9, 'session': 6.5, 'repos': 5}]}})
@@ -1207,10 +1224,12 @@ class PlacementTests(Base):
 
     def test_lid_gate_refuses_a_large_copy_over_a_slow_measured_link(self):
         self.big_session(mb=2)
-        wd.write_json(wd.rates_path(), {'spark': {'bytes': 1 << 20, 'seconds': 10,  # 0.1 MB/s: 20 s for 2 MB
+        wd.write_json(wd.rates_path(), {'spark': {'bytes': 1 << 20, 'seconds': 100,  # 0.01 MB/s: 200 s for 2 MB
                                                   'moves': [{'overhead': 9, 'session': 6.5, 'repos': 1}]}})
-        rc, notes = self.lid_close()
-        self.assertEqual(notes, ['reviews stays here: about 2.0 MB to copy to spark, more than fits before sleep'])
+        rc, notes = self.lid_close()  # 9 + 6.5 + 5 to settle + 200 s: minutes, not seconds
+        self.assertEqual(len(notes), 1)
+        self.assertRegex(notes[0], r'^reviews stays here: copying about 2\.0 MB to spark would take about 4 min, '
+                                   r'but the Mac sleeps in 2\d s; move it by hand before closing the lid$')
         self.assertFalse([c for c in self.hc.calls if c[0] == 'interrupt'])
 
     def test_a_slow_measured_move_does_not_close_the_lid_gate(self):
@@ -1225,7 +1244,8 @@ class PlacementTests(Base):
         wd.write_json(wd.rates_path(), {'spark': {'bytes': 1 << 20, 'seconds': 10,  # 0.1 MB/s: 10 s for 1 MB
                                                   'moves': [{'overhead': 9, 'session': 6.5, 'repos': 1}]}})
         rc, notes = self.lid_close()  # 9 + 6.5 + 5 to settle + 10 = 30.5 s; 25.5 s without settle would fit
-        self.assertEqual(notes, ['reviews stays here: about 1.0 MB to copy to spark, more than fits before sleep'])
+        self.assertEqual(len(notes), 1)
+        self.assertIn('copying about 1.0 MB to spark would take about 3', notes[0])
 
     def test_rsync_start_up_stays_in_the_measured_overhead(self):
         self.big_session(mb=0)
@@ -1681,15 +1701,39 @@ class EndToEndTests(Base):
         self.assertEqual(self.hc.terms, {})
         self.assertEqual([c[1] for c in self.hc.calls if c[0] == 'run'][1:], [], 'codex never starts')
 
-    def test_doctor_probes_launch_only_when_asked_and_hints_at_it_otherwise(self):
-        r = {'version': wd.VERSION, 'versions': {'claude': '1.0'}}
+    def test_plain_doctor_probes_launch_only_when_versions_changed_since_the_last_clean_check(self):
+        r = {'version': wd.VERSION, 'versions': {'claude': '1.0', 'codex': None}}
+        fail = lambda cfg, remote, hc, versions, check: check(False, 'claude starts cleanly on spark')
         with mock.patch.object(wd, 'doctor_remote', return_value=r), mock.patch.object(wd, 'probe_launch') as probe:
-            wd.doctor(self.cfg, hc=self.hc)
-            self.assertFalse(probe.called)
-            self.assertIn('hint: warpdrive doctor --launch', sys.stdout.getvalue())
-            wd.doctor(self.cfg, hc=self.hc, launch=True)
-            self.assertEqual(probe.call_args[0][3], {'claude': '1.0'})
-        self.assertEqual(sys.stdout.getvalue().count('hint:'), 1)
+            wd.doctor(self.cfg, hc=self.hc, auto=False)  # the menu bar app: says it is due, starts nothing
+            self.assertEqual(probe.call_count, 0)
+            self.assertIn('the launch check is due on spark', sys.stdout.getvalue())
+            wd.doctor(self.cfg, hc=self.hc)  # never checked: it checks
+            self.assertEqual(probe.call_count, 1)
+            self.assertIn('no launch check yet on spark, so doctor runs it', sys.stdout.getvalue())
+            rec = json.loads(read(os.path.join(wd.state_dir(), 'launch.json')))['spark']
+            seen = dict(r['versions'], config=[['claude-code', 'codex'], 'default', True])
+            self.assertEqual((rec['versions'], rec['warpdrive']), (seen, wd.VERSION))
+            wd.doctor(self.cfg, hc=self.hc)  # nothing changed: a note, no check
+            self.assertEqual(probe.call_count, 1)
+            self.assertIn(f'the launch check last passed on spark at {rec["at"]}', sys.stdout.getvalue())
+            wd.doctor(self.cfg, hc=self.hc, launch=True)  # asked: it checks anyway
+            self.assertEqual(probe.call_count, 2)
+            r['versions'] = {'claude': '1.1', 'codex': None}  # Claude Code updated itself
+            probe.side_effect = fail
+            self.assertEqual(wd.doctor(self.cfg, hc=self.hc), 1)
+            self.assertEqual(probe.call_count, 3)
+            self.assertIn('versions changed since the launch check last passed', sys.stdout.getvalue())
+            self.assertNotIn('spark', json.loads(read(os.path.join(wd.state_dir(), 'launch.json'))))
+            wd.doctor(self.cfg, hc=self.hc)  # a failed check is not a pass: it checks again
+            self.assertEqual(probe.call_count, 4)
+            with mock.patch.object(wd, 'VERSION', '9.9.9'):  # a new warpdrive can bring a new prompt too
+                r['version'] = '9.9.9'
+                probe.side_effect = None
+                wd.doctor(self.cfg, hc=self.hc)
+                wd.doctor(self.cfg, hc=self.hc)
+                self.assertEqual(probe.call_count, 5)
+        self.assertNotIn('hint:', sys.stdout.getvalue())
 
     def test_dvc_cache_is_skipped_unless_tracked_files_link_into_it(self):
         repo = self.make_repo('dvc')
@@ -1954,13 +1998,22 @@ class EndToEndTests(Base):
         self.assertEqual(out['away'], [{
             'id': SID, 'agent': 'claude-code', 'account': 'default', 'space': 'daily', 'tab': 'infosec',
             'local_terminal': 't1', 'remote_terminal': rt, 'remote_status': 'idle',
-            'handed_at': wd.load_session(SID)['handed_at'], 'trigger': 'manual', 'cwd': proj, 'remote': 'spark'}])
+            'handed_at': wd.load_session(SID)['handed_at'], 'trigger': 'manual', 'cwd': proj, 'remote': 'spark',
+            'not_copied': []}])
         # t1 still shows claude-code in the fake, but its session is away; t3 runs no agent; t4 is ours
         self.assertEqual(out['here'], [{'space': 'daily', 'tab': 'pr-jump', 'terminal': 't2', 'agent': 'claude-code',
                                         'status': 'idle', 'cwd': proj}])
         self.assertIsNone(out['hc_error'])
         self.hc.terms[rt]['state'] = 'finished'
         self.assertIsNone(wd.listing(self.cfg, hc=self.hc)['away'][0]['remote_status'])
+
+    def test_list_gives_what_an_away_session_left_behind(self):
+        notes = os.path.join(self.work, 'notes')
+        write(os.path.join(notes, 'data.bin'), b'x' * (2 << 20))
+        self.claude_session(notes, working=False)
+        self.cfg['max_plain_dir_mb'] = 1
+        self.assertEqual(wd.go(self.cfg, ['t1'], hc=self.hc), 0)
+        self.assertEqual(wd.listing(self.cfg, hc=self.hc)['away'][0]['not_copied'], [notes])
 
     def test_list_without_hc_or_with_a_bad_session_file(self):
         proj = self.make_repo('proj')
@@ -2256,6 +2309,54 @@ class EndToEndTests(Base):
         self.assertIn(f'not copied: {notes}', sys.stdout.getvalue())
         self.assertEqual(wd.back(self.cfg, [SID], hc=self.hc), 0)
         self.assertNotIn('not_copied', wd.load_session(SID))
+
+    def test_space_limits_let_a_bigger_folder_through_for_that_space_only(self):
+        notes, other = os.path.join(self.work, 'notes'), os.path.join(self.work, 'other')
+        for d in (notes, other):
+            for i in range(3):
+                write(os.path.join(d, f'part{i}.bin'), b'x' * 800_000)  # 2.4 MB in all, each under 1 MB
+        self.claude_session(notes, working=False)
+        self.claude_session(other, working=False, sid=self.SID2, term='t2')
+        self.hc.terms['t1']['where'], self.hc.terms['t2']['where'] = 'data / a', 'web / b'
+        self.cfg.update(max_plain_dir_mb=1, space_limits={'data': {'max_plain_dir_mb': 5}})
+        self.assertEqual(wd.go(self.cfg, ['t1', 't2'], hc=self.hc), 0)
+        self.assertEqual(sorted(os.listdir(self.mirror_of(notes))), ['part0.bin', 'part1.bin', 'part2.bin'])
+        self.assertFalse(os.path.exists(os.path.join(self.mirror_of(other), 'part0.bin')))
+        self.assertEqual(wd.load_session(SID)['not_copied'], [])
+        self.assertEqual(wd.load_session(self.SID2)['not_copied'], [other])
+        self.assertIn(f'{other} is over max_plain_dir_mb (1 MB); not copied; raise max_plain_dir_mb, or set it per '
+                      'space under space_limits', sys.stdout.getvalue())
+
+    def test_a_plain_dir_comes_back_with_the_limits_it_went_with(self):
+        notes = os.path.join(self.work, 'notes')
+        write(os.path.join(notes, 'big.bin'), b'x' * 1_500_000)  # over the global max_ignored_file_mb (1)
+        self.claude_session(notes, working=False)
+        self.hc.terms['t1']['where'] = 'data / a'
+        self.cfg['space_limits'] = {'data': {'max_ignored_file_mb': 2}}
+        self.assertEqual(wd.go(self.cfg, ['t1'], hc=self.hc), 0)
+        write(os.path.join(self.mirror_of(notes), 'big.bin'), b'y' * 1_500_000)
+        self.cfg['space_limits'] = {}  # the config changed while the session was away
+        self.assertEqual(wd.back(self.cfg, [SID], hc=self.hc), 0)
+        self.assertEqual(read(os.path.join(notes, 'big.bin'))[:1], b'y')
+
+    def test_space_limits_let_a_bigger_ignored_file_through_and_back(self):
+        proj, web = self.make_repo('proj'), self.make_repo('web')
+        for r in (proj, web):
+            write(os.path.join(r, 'big.bin'), b'x' * 1_500_000)  # over the global max_ignored_file_mb (1)
+        self.claude_session(proj, working=False)
+        self.claude_session(web, working=False, sid=self.SID2, term='t2')
+        self.hc.terms['t1']['where'], self.hc.terms['t2']['where'] = 'data / a', 'web / b'
+        self.cfg['space_limits'] = {'data': {'max_ignored_file_mb': 2}}
+        self.assertEqual(wd.go(self.cfg, ['t1', 't2'], hc=self.hc), 0)
+        self.assertTrue(os.path.exists(os.path.join(self.mirror_of(proj), 'big.bin')))
+        self.assertFalse(os.path.exists(os.path.join(self.mirror_of(web), 'big.bin')))
+        self.assertEqual(wd.load_session(self.SID2)['not_copied'], [os.path.join(web, 'big.bin')])
+        self.assertIn(f'{web}: ignored files not copied: big.bin (over 1 MB); raise max_ignored_file_mb, or set it '
+                      'per space under space_limits', sys.stdout.getvalue())
+        # Back reads the remote with the limits the repo went with, so an edit to the big file comes home.
+        write(os.path.join(self.mirror_of(proj), 'big.bin'), b'y' * 1_500_000)
+        self.assertEqual(wd.back(self.cfg, [SID], hc=self.hc), 0)
+        self.assertEqual(read(os.path.join(proj, 'big.bin')), b'y' * 1_500_000)
 
     def test_go_counts_a_big_ignored_file_but_not_regenerable_ones(self):
         proj = self.make_repo('proj')
@@ -2667,7 +2768,7 @@ class MultiRemoteTests(Base):
         with mock.patch.object(wd, 'DEFAULT_RATE', 50_000), mock.patch.object(wd, 'notify') as n:
             self.assertEqual(wd.go(self.cfg, ['t2', 't3'], trigger='lid', hc=self.hc), 1)
         notes = [c.args[1] for c in n.call_args_list]
-        self.assertTrue([x for x in notes if 'more than fits before sleep' in x])
+        self.assertTrue([x for x in notes if 'by hand before closing the lid' in x])
         self.assertIn(f'{self.SID2[:8]} stays here: {proj} is on mini', '\n'.join(notes))
         self.assertIn(f'{proj} is on mini', wd.load_session(self.SID2)['history'][-1]['event'])
         self.assertFalse([c for c in self.hc.calls if c[0] == 'interrupt'])
@@ -2769,7 +2870,8 @@ class MultiRemoteTests(Base):
 
     def test_doctor_checks_every_remote_and_fails_on_a_broken_one(self):
         self.broken = {('spark', 'doctor')}
-        with mock.patch.object(wd.shutil, 'which', return_value=None):  # never the real claude or codex
+        # never the real claude, codex or hc
+        with mock.patch.object(wd.shutil, 'which', return_value=None), mock.patch.object(wd, 'probe_launch'):
             self.assertEqual(wd.main(['doctor']), 1)
             out = sys.stdout.getvalue()
             self.assertIn('== spark', out)
@@ -3480,7 +3582,17 @@ class UpdateTests(Base):
 
     @staticmethod
     def script(version):
-        return f'#!/usr/bin/env python3\nprint("{version}")\n'
+        # doctor records how it was run, and fails when ~/doctor-fails exists.
+        return (f'#!/usr/bin/env python3\nimport os, sys\nif sys.argv[1:2] == ["doctor"]:\n'
+                f'    open(os.path.expanduser("~/doctor-ran"), "a").write(" ".join(sys.argv[1:]) + "\\n")\n'
+                f'    fails = os.path.exists(os.path.expanduser("~/doctor-fails"))\n'
+                f'    print(("FAIL  " if fails else "ok    ") + "claude starts cleanly on " + sys.argv[-1])\n'
+                f'    sys.exit(fails)\n'
+                f'print("{version}")\n')
+
+    def doctor_ran(self):
+        p = os.path.join(self.lhome, 'doctor-ran')
+        return read(p).decode() if os.path.exists(p) else ''
 
     def check(self):
         sys.stdout.truncate(0)
@@ -3533,6 +3645,29 @@ class UpdateTests(Base):
         job = f'gui/{os.getuid()}/dev.warpdrive.app'
         self.assertEqual(self.launchctl(), f'print {job}\nkickstart -k {job}\n')
 
+    def test_update_runs_the_launch_check_from_the_new_script_and_survives_its_failure(self):
+        self.release(self.newer)
+        self.assertEqual(wd.main(['update', '--yes']), 0)
+        # The fake new script answered, not this process: the old code cannot match the remote's new copy.
+        self.assertEqual(self.doctor_ran(), 'doctor --launch --remote spark\n')
+        self.assertIn('ok    claude starts cleanly on spark', sys.stdout.getvalue())
+        self.assertNotIn('needs attention', sys.stdout.getvalue())
+        write(os.path.join(self.lhome, 'doctor-fails'), '')
+        self.release(f'{wd.semver(wd.VERSION)[0] + 2}.0.0')
+        self.assertEqual(wd.main(['update', '--yes']), 0)
+        out = sys.stdout.getvalue()
+        self.assertIn('FAIL  claude starts cleanly on spark', out)
+        self.assertIn('then run: warpdrive doctor --launch --remote spark', out)
+        self.assertEqual(read(self.rbin), self.script(f'{wd.semver(wd.VERSION)[0] + 2}.0.0').encode())  # kept
+
+    def test_update_skips_the_launch_check_when_asked_and_from_the_app(self):
+        self.release(self.newer)
+        self.assertEqual(wd.main(['update', '--yes', '--no-launch-check']), 0)
+        with mock.patch.dict(os.environ, {'WARPDRIVE_FROM_APP': '1'}):
+            self.assertEqual(wd.main(['update', '--yes']), 0)
+        self.assertTrue(os.path.exists(self.ran))
+        self.assertEqual(self.doctor_ran(), '')
+
     def test_update_reaches_every_reachable_remote(self):
         self.two_remotes()
         self.release(self.newer)
@@ -3547,6 +3682,7 @@ class UpdateTests(Base):
         self.assertEqual(read(os.path.join(self.rhome2, '.local/bin/warpdrive')), self.script(self.newer).encode())
         self.assertFalse(os.path.exists(self.rbin))
         self.assertIn('spark was not updated', sys.stdout.getvalue())
+        self.assertEqual(self.doctor_ran(), 'doctor --launch --remote mini\n')  # only the remote that took it
 
     def test_the_app_restarts_itself_after_its_own_update(self):
         self.release(self.newer)
