@@ -19,6 +19,7 @@ All notable changes to warpdrive are in this file. The format follows [Keep a Ch
 ### Changed
 
 - When a lid close keeps sessions on the Mac because the copy would not finish before sleep, the notification now says how long the copy would take and how long was left, and suggests moving by hand, for example "reviews stays here: copying about 313 MB to spark would take about 11 min, but the Mac sleeps in 27 s; move it by hand before closing the lid". A move from the menu or the command line is never held back this way.
+- The menu bar app shows what a move left behind. An away session with folders, files or repos not copied ends its menu line with "· 2 not copied", and its submenu lists the paths. `warpdrive list --json` has them in a new `not_copied` field on each `away` entry.
 
 ## [0.17.0] - 2026-12-17
 

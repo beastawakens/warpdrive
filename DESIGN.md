@@ -611,7 +611,8 @@ nothing else.
 `remotes` is every remote in priority order; `remote` is the first, for apps from 0.3.0.
 `away` has one entry per remote-owned session: id, agent, account, space, tab, local_terminal,
 remote_terminal, remote_status (the remote terminal's status in `hc ls`, or null when it is not
-live), handed_at, trigger, cwd, remote (the name of the remote it is on). `here` has one entry per terminal `go --all` would pick, before
+live), handed_at, trigger, cwd, remote (the name of the remote it is on), not_copied (the local paths
+it left behind, as in the session file; an empty list when none). `here` has one entry per terminal `go --all` would pick, before
 the lid_states filter: space, tab, terminal, agent, status, cwd. The app calls it often, so it
 makes one `hc ls` call and reads state files: no ssh and no `hc get` per terminal.
 If `hc ls` fails, `hc_error` holds the reason (null otherwise), `here` is empty and `away` still
@@ -689,6 +690,7 @@ menu would close the submenu under the pointer.
 <remote>, <remote>...: N away · lid trigger on|off
 Away on <remote>                              one section per remote with sessions on it
   <space> / <tab>  <status> · <time away>  >  Bring back | Show in herdr
+                    (with not_copied: "· N not copied" ends the title, and the submenu adds one greyed line per path)
                     (no space: the local terminal, or the first 8 characters of the id)
   Bring all back                              (disabled when none)
 On this Mac
@@ -723,7 +725,7 @@ Commands the app runs: `back ID`, `back --all`, `go [--to=NAME] TERMINAL...`, `g
 
 From `warpdrive list --json`: the names in `remotes` (or `remote.name` from an older CLI); `lid.paused` (the lid trigger is on when false); each
 `away` entry's `id`, `space`, `tab`, `local_terminal`, `remote_status`, `remote` (the first remote when missing) and `handed_at` (time away is now minus
-`handed_at`); and the `here` list of agent terminals (`space`, `tab`, `terminal`, `status`),
+`handed_at`) and `not_copied` (absent from an older CLI: nothing shown); and the `here` list of agent terminals (`space`, `tab`, `terminal`, `status`),
 which the app groups by `space`. From `warpdrive history --json --limit 15`: `at`, `event`, `space`,
 `tab`. Any of `space` and `tab` may be null. Menu actions run `back ID`, `back --all`, `go [--to=NAME] TERMINAL`,
 `go [--to=NAME] --space=NAME` (one argument, so a name that starts with `-` works; not offered for terminals with no space), `sync-config`, `doctor`, `pause`
