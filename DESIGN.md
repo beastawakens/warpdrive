@@ -206,7 +206,9 @@ URLs in logged or printed text lose any `user:token@` part.
 id, agent (claude-code|codex), account, local_terminal, local_cwd, remote_cwd,
 remote_terminal, repos (list of local repo roots), plain_dirs, owner (remote|local|failed),
 was_working, handed_at, returned_at, space and tab (the herdr "where" of the local terminal at
-handover), remote (the name of the remote it went to), history of events. State from 0.3.0 has no
+handover), remote (the name of the remote it went to), not_copied (while the session is away: the local
+paths of the repos, folders and files go left out, as step 9 counts them; `status` lists them and `status
+--json` prints the field as it is), history of events. State from 0.3.0 has no
 `remote`: such a session belongs to the remote whose `hc_machine` is the machine part of its
 `remote_terminal` (`spark/t5`), else to the first remote. back writes `remote` into it before it
 clears `remote_terminal`. A session on a remote that has since been renamed or removed from config
@@ -347,10 +349,10 @@ that remote, its sessions stay there, and it exits 1.
    - repos: git toplevel of the cwd (if any) plus git toplevels of absolute paths under a
      mapped prefix that appear in the session file's tool inputs (file_path, path, cwd,
      notebook_path, and `cd <path>` in Bash commands). Keep those that exist. Cap at
-     `max_repos_per_session` (cwd repo first, then most-mentioned) and log what was dropped.
+     `max_repos_per_session` (cwd repo first, then most-mentioned) and say what was dropped.
    - plain dir: if the cwd is not inside a git repo, is not the home directory and is not a
      mapped root such as ~/src, and is smaller than `max_plain_dir_mb` (excluding ignored
-     junk like node_modules, .venv, target, dist, build), sync it as a plain dir.
+     junk like node_modules, .venv, target, dist, build), sync it as a plain dir; if it is over, say so.
 4. Sync each repo (once per batch; skip repos whose owner is already remote: the remote copy
    is newer and must not be overwritten). If such a repo changed here since it went, the session stays
    here: "<repo> changed here while session <id8> (<agent>, space <space>) still has it on <remote>; bring
@@ -380,7 +382,7 @@ that remote, its sessions stay there, and it exits 1.
       .venv, venv, __pycache__, .pytest_cache, .mypy_cache, .ruff_cache, target, dist, build,
       out, .next, .nuxt, .turbo, .cache, .parcel-cache, coverage, .gradle, .terraform, vendor,
       .bundle, tmp, log, logs, .DS_Store and the rest of REGENERABLE; .dvc/cache too unless .dvc/config sets cache.type symlink) and files over `max_ignored_file_mb` (default 10),
-      log what was dropped. Ask the remote for its manifest of the same files (`warpdrive remote
+      say which files were too big and only log the regenerable ones and nested repos. Ask the remote for its manifest of the same files (`warpdrive remote
       ignored`); a file with the same size and sha1 there is not counted. rsync the rest
       (--files-from) to the remote repo in batches of at most max(500, n/20) files or max(8 MB, total/20),
       so about 40 at most (20 by count, 20 by bytes), and write the count to the progress file after each (openrsync has no
@@ -437,7 +439,11 @@ are being installed in <machine>/<t> (`hc wait <machine>/<t>` before running tes
    If the local terminal's program was the agent itself (no shell), rely on `keep` (set it
    with `hc keep <t>` before step 8) so a shell replaces it.
 9. Record the remote's name in each session's state. Notify "Moved N sessions to <remote>", plus
-   " (<names> not ready)" when the waterfall skipped any.
+   " (<names> not ready)" when the waterfall skipped any, plus "; N folders and M files not copied (see
+   warpdrive status)" when steps 3-5 left out anything the moved sessions may need: repos over
+   `max_repos_per_session`, a folder over `max_plain_dir_mb`, and ignored or plain-dir files over
+   `max_ignored_file_mb` or past the `max_plain_dir_mb` total. Regenerable files, nested repos and files
+   deleted while listing do not count.
 
 Failure in steps 4-7 for a session: kill the remote terminal if started, leave the local
 agent running (send it nothing), set owner back to local, restore repos.json baseline for

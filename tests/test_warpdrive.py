@@ -2174,6 +2174,32 @@ class EndToEndTests(Base):
                       f'bring it back first: warpdrive back {SID[:8]}', s['history'][-1]['event'])
         self.assertIsNone(agent2.poll())
 
+    def test_go_says_a_folder_over_max_plain_dir_mb_was_not_copied(self):
+        notes = os.path.join(self.work, 'notes')
+        write(os.path.join(notes, 'data.bin'), b'x' * (2 << 20))
+        self.claude_session(notes, working=False)
+        self.cfg['max_plain_dir_mb'] = 1
+        self.assertEqual(wd.go(self.cfg, ['t1'], hc=self.hc), 0)
+        self.assertIn('Moved 1 session to spark; 1 folder not copied (see warpdrive status)', sys.stdout.getvalue())
+        self.assertEqual(wd.load_session(SID)['not_copied'], [notes])
+        wd.status(self.cfg, False)
+        self.assertIn(f'not copied: {notes}', sys.stdout.getvalue())
+        self.assertEqual(wd.back(self.cfg, [SID], hc=self.hc), 0)
+        self.assertNotIn('not_copied', wd.load_session(SID))
+
+    def test_go_counts_a_big_ignored_file_but_not_regenerable_ones(self):
+        proj = self.make_repo('proj')
+        write(os.path.join(proj, 'big.bin'), b'x' * (1024 * 1024 + 1))
+        write(os.path.join(proj, 'node_modules/dep/index.js'), 'regenerable\n')
+        self.claude_session(proj, working=False)
+        self.assertEqual(wd.go(self.cfg, ['t1'], hc=self.hc), 0)
+        out = sys.stdout.getvalue()
+        self.assertIn(f'{proj}: ignored files not copied: big.bin (over 1 MB)', out)
+        self.assertNotIn('node_modules', out)
+        self.assertIn('Moved 1 session to spark; 1 file not copied (see warpdrive status)', out)
+        self.assertEqual(wd.load_session(SID)['not_copied'], [os.path.join(proj, 'big.bin')])
+        self.assertNotIn('not_copied', wd.load_repos()[proj])
+
     def test_go_and_back_update_the_remote_first(self):
         proj = self.make_repo('proj')
         self.claude_session(proj, working=False)

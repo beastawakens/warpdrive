@@ -174,7 +174,7 @@ List each Claude account in `accounts`. If you keep a setup token in the Keychai
 | `warpdrive back [--all \| ID...]` | Brings sessions back |
 | `warpdrive herdr-mod install\|uninstall` | Copies the Herdr app mod to `~/.config/herdr-app/mods/warpdrive/` and checks it, or removes it |
 | `warpdrive update [--check] [--json] [--yes]` | Checks for a newer release and installs it. `--check` only reports |
-| `warpdrive status [--json]` | Shows which machine owns each session, and its remote |
+| `warpdrive status [--json]` | Shows which machine owns each session, its remote, and any folders or files a move left behind because they were too big |
 | `warpdrive list --json` | Prints the remotes, the sessions on them and the agent terminals that could go, as JSON |
 | `warpdrive history --json [--limit N]` | Prints recent handovers and returns as JSON, newest first (50 unless you give `--limit`) |
 | `warpdrive pause` and `warpdrive resume` | Turn the lid trigger off and on again. While it is off, closing or opening the lid does nothing |

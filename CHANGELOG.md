@@ -10,6 +10,7 @@ All notable changes to warpdrive are in this file. The format follows [Keep a Ch
 
 ### Changed
 
+- A move that leaves something behind no longer reads as a plain success. When a folder is over `max_plain_dir_mb`, an ignored file is over `max_ignored_file_mb`, or a session uses more repos than `max_repos_per_session`, the last line and the desktop notification end with, for example, "1 folder not copied (see warpdrive status)". `warpdrive status` lists what was left behind while the session is away, and `status --json` has it in a new `not_copied` field. Regenerable folders such as `node_modules` still go unmentioned.
 - When a move stops because a repo changed on the Mac while another session still has it on the remote, the message now names that session (short id, agent and Herdr space) and gives the command that brings it back, such as `warpdrive back 1a2b3c4d`.
 
 ## [0.16.0] - 2026-12-15
