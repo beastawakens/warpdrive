@@ -2493,8 +2493,9 @@ def go(cfg, terminals=None, all_=False, trigger='manual', hc=None, states=None, 
             raise WdError(f'{bad[0]}: {repo_err[bad[0]]}')
         t = time.time()
         s['not_copied'] += [p for r in s['repos'] if r in synced for p in synced[r]['not_copied']]
-        s['plain_manifests'] = {d: sync_plain(limits_for(cfg, [s.get('space')]), remote, d, s['not_copied'])
-                                for d in s['plain_dirs']}
+        lim = limits_for(cfg, [s.get('space')])
+        s['limits'] = {k: lim[k] for k in SIZE_LIMITS}  # back lists the remote with the limits it went with
+        s['plain_manifests'] = {d: sync_plain(lim, remote, d, s['not_copied']) for d in s['plain_dirs']}
         place_session(cfg, remote, s)
         s['deps_terminals'] = [synced[r]['deps_terminal'] for r in s['repos']
                                if r in synced and synced[r].get('deps_terminal')]
@@ -2968,7 +2969,7 @@ def back_from(cfg, sessions, trigger, hc):
                                 'it comes back with that session')
                     continue
                 rd = map_path(d, cfg['path_map'])
-                rfiles = remote.json(['manifest', rd], ignored_payload(limits_for(cfg, [s.get('space')])))['files']
+                rfiles = remote.json(['manifest', rd], ignored_payload(dict(cfg, **s.get('limits', {}))))['files']
                 msgs += pull_changed(remote, d, rd, rfiles, (s.get('plain_manifests') or {}).get(d) or {},
                                      s['id'][:8], 'files')
         except WdError as e:
@@ -3541,18 +3542,33 @@ def update(check=False, as_json=False, yes=False, launch_check=True):
     return 0
 
 
+LAUNCH_CHECK_WAIT = 600  # seconds update gives the launch check on one remote
+
+
 def update_launch_check(script, name):
     """After an update: doctor --launch on remote name, run by the new script, since this process is still the old
     code. Outside the lock, so a lid close need not wait for it. It reports and never fails the update."""
     say(f'checking that the agents start on {name} (warpdrive doctor --launch)')
+    p = subprocess.Popen([sys.executable, script, 'doctor', '--launch', '--remote', name], stdin=subprocess.DEVNULL,
+                         stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
     try:
-        p = run([sys.executable, script, 'doctor', '--launch', '--remote', name], check=False, timeout=600)
-        for line in (p.stdout + p.stderr).splitlines():
-            say(line)
+        out = p.communicate(timeout=LAUNCH_CHECK_WAIT)[0]
         ok = p.returncode == 0
-    except WdError as e:
-        say(f'the check on {name} did not finish ({e})')
+    except (KeyboardInterrupt, subprocess.TimeoutExpired) as e:
+        # Never kill it outright: the child closes its probe terminal on the remote on its way out.
+        if isinstance(e, subprocess.TimeoutExpired):
+            p.send_signal(signal.SIGINT)  # Ctrl-C already reached it through the terminal
+        try:
+            out = p.communicate(timeout=30)[0]
+        except subprocess.TimeoutExpired:
+            p.kill()
+            out = p.communicate()[0]
+        if isinstance(e, KeyboardInterrupt):
+            raise
+        say(f'the check on {name} did not finish in {LAUNCH_CHECK_WAIT} s')
         ok = False
+    for line in out.splitlines():
+        say(line)
     if not ok:
         say(f'the update is installed, but {name} needs attention; fix what the check says, '
             f'then run: warpdrive doctor --launch --remote {name}')
@@ -3776,7 +3792,8 @@ def config_programs(cfg):
     return sorted(progs)
 
 
-def doctor(cfg, hc=None, only=None, launch=False):
+def doctor(cfg, hc=None, only=None, launch=False, auto=True):
+    """launch: run the launch check whatever the record says; auto=False: never run it unasked, only say it is due."""
     hc = hc or HC
     bad = 0
 
@@ -3802,18 +3819,22 @@ def doctor(cfg, hc=None, only=None, launch=False):
         if not r:
             continue
         last = last_launch(remote.name)
+        # What a pass covered: the agent versions, and the config that decides which agents start and how.
+        seen = dict(r['versions'], config=[sorted(v['agents']), v['accounts'][0]['name'], v['keep_remotes_awake']])
         # New prompts come with new versions (Claude Code updates itself), so plain doctor checks when one changed.
-        due = launch or not last or last.get('versions') != r['versions'] or last.get('warpdrive') != VERSION
+        due = launch or not last or last.get('versions') != seen or last.get('warpdrive') != VERSION
         if not due:
             print(f'note: the launch check last passed on {remote.name} at {last.get("at")}, with these versions; '
                   'warpdrive doctor --launch runs it again')
+        elif not launch and not auto:  # the menu bar app: a check would hold its busy state, and with it a lid close
+            print(f'note: the launch check is due on {remote.name}; run warpdrive doctor --launch')
         elif r['version'] == VERSION:  # an older remote launch cannot start a fresh session
             if not launch:
                 why = 'versions changed since the launch check last passed' if last else 'no launch check yet'
                 print(f'note: {why} on {remote.name}, so doctor runs it')
             before = bad
             probe_launch(v, remote, hc, r['versions'], check)
-            record_launch(remote.name, r['versions'] if bad == before else None)
+            record_launch(remote.name, seen if bad == before else None)
         else:
             check(False, f'{remote.name} can run the launch check (its warpdrive is {r["version"]}, not {VERSION})',
                   'warpdrive setup-remote', warn=True)
@@ -4437,8 +4458,10 @@ def main(argv=None):
     sp.add_argument('--remote')
     sp.add_argument('--hc-machine')
     only = {'metavar': 'NAME', 'help': 'only this remote (default: every one)'}
-    sp = cmd('doctor', lambda a: doctor(load_config(), only=a.remote, launch=a.launch), 'check both sides, print fixes')
+    sp = cmd('doctor', lambda a: doctor(load_config(), only=a.remote, launch=a.launch, auto=not a.no_launch),
+             'check both sides, print fixes')
     sp.add_argument('--remote', **only)
+    sp.add_argument('--no-launch', action='store_true', help='never start agents on the remote, only say when the check is due')
     sp.add_argument('--launch', action='store_true',
                     help='also start each agent on the remote for a few seconds to check nothing stops it')
     sp = cmd('setup-remote', lambda a: for_each_remote(load_config(), a.remote, setup_remote),

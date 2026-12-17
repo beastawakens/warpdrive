@@ -191,7 +191,7 @@ remote. The first `warpdrive init --remote <ssh> --hc-machine <name>` writes a s
 
 ```
 warpdrive init [--remote SSH] [--hc-machine NAME]   write a starter config, run doctor
-warpdrive doctor [--remote NAME] [--launch]          check both sides, print fixes
+warpdrive doctor [--remote NAME] [--launch|--no-launch]  check both sides, print fixes
 warpdrive setup-remote [--remote NAME]               idempotent remote setup (below)
 warpdrive sync-config [--account NAME] [--remote NAME]
                                                      push agent config to the remotes

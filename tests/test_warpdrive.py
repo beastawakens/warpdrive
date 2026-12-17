@@ -1705,11 +1705,15 @@ class EndToEndTests(Base):
         r = {'version': wd.VERSION, 'versions': {'claude': '1.0', 'codex': None}}
         fail = lambda cfg, remote, hc, versions, check: check(False, 'claude starts cleanly on spark')
         with mock.patch.object(wd, 'doctor_remote', return_value=r), mock.patch.object(wd, 'probe_launch') as probe:
+            wd.doctor(self.cfg, hc=self.hc, auto=False)  # the menu bar app: says it is due, starts nothing
+            self.assertEqual(probe.call_count, 0)
+            self.assertIn('the launch check is due on spark', sys.stdout.getvalue())
             wd.doctor(self.cfg, hc=self.hc)  # never checked: it checks
             self.assertEqual(probe.call_count, 1)
             self.assertIn('no launch check yet on spark, so doctor runs it', sys.stdout.getvalue())
             rec = json.loads(read(os.path.join(wd.state_dir(), 'launch.json')))['spark']
-            self.assertEqual((rec['versions'], rec['warpdrive']), (r['versions'], wd.VERSION))
+            seen = dict(r['versions'], config=[['claude-code', 'codex'], 'default', True])
+            self.assertEqual((rec['versions'], rec['warpdrive']), (seen, wd.VERSION))
             wd.doctor(self.cfg, hc=self.hc)  # nothing changed: a note, no check
             self.assertEqual(probe.call_count, 1)
             self.assertIn(f'the launch check last passed on spark at {rec["at"]}', sys.stdout.getvalue())
@@ -2322,6 +2326,18 @@ class EndToEndTests(Base):
         self.assertEqual(wd.load_session(self.SID2)['not_copied'], [other])
         self.assertIn(f'{other} is over max_plain_dir_mb (1 MB); not copied; raise max_plain_dir_mb, or set it per '
                       'space under space_limits', sys.stdout.getvalue())
+
+    def test_a_plain_dir_comes_back_with_the_limits_it_went_with(self):
+        notes = os.path.join(self.work, 'notes')
+        write(os.path.join(notes, 'big.bin'), b'x' * 1_500_000)  # over the global max_ignored_file_mb (1)
+        self.claude_session(notes, working=False)
+        self.hc.terms['t1']['where'] = 'data / a'
+        self.cfg['space_limits'] = {'data': {'max_ignored_file_mb': 2}}
+        self.assertEqual(wd.go(self.cfg, ['t1'], hc=self.hc), 0)
+        write(os.path.join(self.mirror_of(notes), 'big.bin'), b'y' * 1_500_000)
+        self.cfg['space_limits'] = {}  # the config changed while the session was away
+        self.assertEqual(wd.back(self.cfg, [SID], hc=self.hc), 0)
+        self.assertEqual(read(os.path.join(notes, 'big.bin'))[:1], b'y')
 
     def test_space_limits_let_a_bigger_ignored_file_through_and_back(self):
         proj, web = self.make_repo('proj'), self.make_repo('web')

@@ -587,7 +587,7 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
         guard let a = actions[sender] else { return }
         switch a {
         case .run(let label, let args): run(label, args)
-        case .doctor: run("doctor", ["doctor"]) { out, err in self.show("warpdrive doctor", out + err) }
+        case .doctor: run("doctor", ["doctor", "--no-launch"])   // no launch check from here: busy would hold a lid close { out, err in self.show("warpdrive doctor", out + err) }
         case .checkUpdate: checkUpdate(manual: true)
         case .update: update()
         case .updateHelp(let how):
