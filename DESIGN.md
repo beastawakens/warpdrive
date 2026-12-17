@@ -177,7 +177,7 @@ remote. The first `warpdrive init --remote <ssh> --hc-machine <name>` writes a s
 
 ```
 warpdrive init [--remote SSH] [--hc-machine NAME]   write a starter config, run doctor
-warpdrive doctor [--remote NAME]                     check both sides, print fixes
+warpdrive doctor [--remote NAME] [--launch]          check both sides, print fixes
 warpdrive setup-remote [--remote NAME]               idempotent remote setup (below)
 warpdrive sync-config [--account NAME] [--remote NAME]
                                                      push agent config to the remotes
@@ -840,6 +840,17 @@ works non-interactively; remote warpdrive version equals local; mapped home writ
 remote claude/codex versions vs local (warn on skew); each remote account logged in
 (`claude auth status` with CLAUDE_CONFIG_DIR) and which email; lid sensor readable;
 launchd agent loaded; missing remote programs; an installed Herdr mod that differs from this script's (a warning).
+Plain doctor ends with a one-line hint that `--launch` exists.
+
+`doctor --launch` also starts each agent in `agents` that is installed on a remote whose warpdrive
+matches this one, the way a move does (go step 7), and reports "starts cleanly" or why not, with the
+screen. It runs `warpdrive remote launch` with no `--id`, so `claude` or
+`codex --dangerously-bypass-hook-trust` starts a fresh session, in one fixed folder,
+`~/.local/state/warpdrive/probe` on the remote, which it pre-trusts like a move: Claude's trust dialog
+in the first account's json, Codex's folder trust in its config.toml. Claude uses the first account. It
+waits for the agent exactly as a move does, sends no prompt (no tokens used), and always kills and removes
+the terminal, also on failure or Ctrl-C. Opt-in, because it opens a terminal on the remote for a few
+seconds; it catches a new start-up prompt before a real move rolls back on it.
 
 ## Safety rules
 

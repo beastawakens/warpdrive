@@ -4,6 +4,10 @@ All notable changes to warpdrive are in this file. The format follows [Keep a Ch
 
 ## [Unreleased]
 
+### Added
+
+- `warpdrive doctor --launch` starts Claude and Codex on each remote the way a move does, as a fresh session in one scratch folder, and says whether each one starts cleanly or what stopped it, with its screen. It catches a new start-up prompt (a trust, login or other dialog) before a real move rolls back on it. It sends no prompt, so it uses no tokens, and it always closes the terminal afterwards. Plain `doctor` ends with a hint that the option exists.
+
 ## [0.16.0] - 2026-12-15
 
 ### Fixed

@@ -1632,6 +1632,62 @@ class EndToEndTests(Base):
         self.assertIn('spark/t8 ended; could not read its screen: hc read spark/t8: no terminal',
                       read(os.path.join(wd.state_dir(), 'warpdrive.log')).decode())
 
+    def probe(self, **hc_state):
+        """doctor --launch's checks, with the fake hc starting agents as hc_state says."""
+        for k, v in hc_state.items():
+            setattr(self.hc, k, v)
+        lines = []
+        wd.probe_launch(self.cfg, self.remote, self.hc, {'claude': '1.0', 'codex': '1.0'},
+                        lambda good, what, fix=None, warn=False: lines.append((good, what, fix)))
+        return lines
+
+    def test_launch_probe_starts_each_agent_fresh_in_one_trusted_folder_and_closes_it(self):
+        self.assertEqual([(good, what) for good, what, _ in self.probe()],
+                         [(True, 'claude starts cleanly on spark'), (True, 'codex starts cleanly on spark')])
+        folder = os.path.join(self.rhome, '.local/state/warpdrive/probe')
+        runs = [c[1] for c in self.hc.calls if c[0] == 'run']
+        self.assertEqual([r[r.index('--cwd') + 1] for r in runs], [folder, folder])
+        self.assertIn('--agent claude-code', runs[0][-1])
+        self.assertIn('--agent codex', runs[1][-1])
+        for r in runs:  # a fresh session, and no prompt: nothing costs tokens
+            self.assertNotIn('--id', r[-1])
+            self.assertNotIn('--prompt', r[-1])
+        trust = json.loads(read(os.path.join(self.rhome, '.claude.json')))
+        self.assertTrue(trust['projects'][folder]['hasTrustDialogAccepted'])
+        self.assertEqual(self.hc.terms, {})
+        self.assertEqual([c[1] for c in self.hc.calls if c[0] == 'kill'], ['spark/t101', 'spark/t102'])
+
+    def test_launch_probe_reports_why_with_the_screen_and_closes_it(self):
+        for state, status, why in (('live', 'blocked', 'was waiting for an answer at start'),
+                                   ('finished', 'idle', 'ended at start'),
+                                   ('live', 'starting', 'showed no running agent within 0 s')):
+            with self.subTest(why), mock.patch.object(wd, 'START_WAIT', 0):
+                lines = self.probe(start_state=state, start_status=status)
+                self.assertEqual(len(lines), 2)
+                for good, what, fix in lines:
+                    self.assertFalse(good)
+                    self.assertIn(why, what)
+                    self.assertIn('\n      | screen of spark/t', what)
+                    self.assertIn('answer what it asks', fix)
+                self.assertEqual(self.hc.terms, {}, 'every probe terminal is removed')
+
+    def test_launch_probe_closes_the_terminal_on_ctrl_c(self):
+        with mock.patch.object(wd, 'wait_started', side_effect=KeyboardInterrupt):
+            with self.assertRaises(KeyboardInterrupt):
+                self.probe()
+        self.assertEqual(self.hc.terms, {})
+        self.assertEqual([c[1] for c in self.hc.calls if c[0] == 'run'][1:], [], 'codex never starts')
+
+    def test_doctor_probes_launch_only_when_asked_and_hints_at_it_otherwise(self):
+        r = {'version': wd.VERSION, 'versions': {'claude': '1.0'}}
+        with mock.patch.object(wd, 'doctor_remote', return_value=r), mock.patch.object(wd, 'probe_launch') as probe:
+            wd.doctor(self.cfg, hc=self.hc)
+            self.assertFalse(probe.called)
+            self.assertIn('hint: warpdrive doctor --launch', sys.stdout.getvalue())
+            wd.doctor(self.cfg, hc=self.hc, launch=True)
+            self.assertEqual(probe.call_args[0][3], {'claude': '1.0'})
+        self.assertEqual(sys.stdout.getvalue().count('hint:'), 1)
+
     def test_dvc_cache_is_skipped_unless_tracked_files_link_into_it(self):
         repo = self.make_repo('dvc')
         write(os.path.join(repo, '.gitignore'), '/model.onnx\n')
@@ -2817,6 +2873,9 @@ class MultiRemoteTests(Base):
 
         self.assertEqual(argv_for('codex'), ['codex', 'resume', '--dangerously-bypass-hook-trust', SID])
         self.assertEqual(argv_for('claude-code'), ['claude', '--resume', SID])
+        # doctor --launch starts a fresh session the same way: no --id, so no resume.
+        self.assertEqual(wd.agent_argv('codex'), ['codex', '--dangerously-bypass-hook-trust'])
+        self.assertEqual(wd.agent_argv('claude-code'), ['claude'])
 
     def test_remote_launch_trusts_the_codex_folder(self):
         # resume must not stop on Codex's folder-trust prompt either; r_launch pre-trusts the folder.
