@@ -15,9 +15,8 @@ jobs:
           # 3.9 comes from macOS system Python (the macos job): runner images no longer ship 3.9.
           - {os: ubuntu-latest, python: "3.10"}
           - {os: ubuntu-latest, python: "3.12"}
-    # macOS runs on the owner's Mac (self-hosted runner labelled warpdrive-mac), except for pull requests from
-    # forks: those never run on it, so code from outside cannot run there. GitHub's macOS queue can be long.
-    runs-on: ${{ matrix.os == 'macos-latest' && !github.event.pull_request.head.repo.fork && fromJSON('["self-hosted", "warpdrive-mac"]') || matrix.os }}
+    # The macOS job exists to run the tests on the system Python 3.9 that Macs ship.
+    runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
@@ -42,3 +41,19 @@ jobs:
             build/WarpDrive.app/Contents/MacOS/WarpDrive --dump-menu --json-file "$f" > /dev/null
           done
           [ "$(/usr/libexec/PlistBuddy -c 'Print CFBundleVersion' build/WarpDrive.app/Contents/Info.plist)" = "$("$d/bin/warpdrive" --version)" ]
+  bare-path:
+    # A launching shell can have a thin PATH (no /usr/sbin, no Homebrew); the suite must pass with only the basics.
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+      - name: Test with PATH=/usr/bin:/bin
+        run: |
+          py=$(command -v python3)
+          env PATH=/usr/bin:/bin make test PYTHON="$py"

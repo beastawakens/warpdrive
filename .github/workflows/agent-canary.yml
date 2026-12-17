@@ -1,0 +1,24 @@
+name: agent-canary
+# Weekly check that the newest Codex and Claude Code CLIs still have the flags warpdrive launches them with.
+on:
+  schedule:
+    - cron: '17 6 * * 1'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  canary:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: lts/*
+      - run: npm install -g @openai/codex @anthropic-ai/claude-code
+      - run: |
+          codex --version
+          claude --version
+      # Hardcoded on purpose: these are the flags r_launch in the warpdrive script passes. Keep them in step.
+      - name: Check the flags warpdrive relies on
+        run: |
+          codex resume --help | grep -e --dangerously-bypass-hook-trust
+          claude --help | grep -e --resume
