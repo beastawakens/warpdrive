@@ -56,8 +56,10 @@ LID_HOLD = 28  # seconds the app holds sleep for a lid command: keep equal to on
 GATE_START, GATE_SESSION, GATE_PLACE = 5, 7, 3
 START_WAIT = 15  # seconds a remote agent has to show it is running after launch
 SETTLE_MAX = 5.0  # seconds go waits at most for an interrupted agent's session file to stop growing
-# shortcut: a DERP relay's rate (0.57 MB/s measured) until a move or back to that remote is measured; a fast
-# remote's first lid move may stay here for it, so measure at install time if that bites.
+# A DERP relay's rate (0.57 MB/s measured) until setup-remote samples the remote or a move or back measures it.
+# shortcut: the last measurement wins, and one remote ran at 0.55 MB/s over a relay and 43 MB/s direct 9 days apart,
+# so a lid close on a slower path than the last move passes the gate and overruns sleep; keep the slowest recent
+# rate for the gate if that bites.
 DEFAULT_RATE = 0.5 * (1 << 20)
 RATE_MIN = 8 << 20  # bytes a move must copy before its rate is recorded: rsync start-up swamps smaller copies
 SAMPLE_BYTES = 8 << 20  # setup pushes this much incompressible data once to measure a new remote's rate
@@ -2393,9 +2395,12 @@ def go(cfg, terminals=None, all_=False, trigger='manual', hc=None, states=None, 
         fits, n, need, left = lid_fits(cfg, remote, sessions, last, len(places), started)
         log(f'go: lid gate: about {n / (1 << 20):.1f} MB, {need:.0f} s needed, {left:.0f} s left')
         if not fits:
-            who = ', '.join(s.get('tab') or s['id'][:8] for s in sessions)
-            notify(cfg, f'{who} stay{"s" if len(sessions) == 1 else ""} here: about '
-                        f'{n / (1 << 20):.{0 if n >= 10 << 20 else 1}f} MB to copy to {name}, more than fits before sleep')
+            who, one = ', '.join(s.get('tab') or s['id'][:8] for s in sessions), len(sessions) == 1
+            took = f'{need / 60:.0f} min' if need >= 90 else f'{need:.0f} s'
+            # Say how far over it is and what still works: a move by hand is never gated.
+            notify(cfg, f'{who} stay{"s" if one else ""} here: copying about '
+                        f'{n / (1 << 20):.{0 if n >= 10 << 20 else 1}f} MB to {name} would take about {took}, but the '
+                        f'Mac sleeps in {max(0, left):.0f} s; move {"it" if one else "them"} by hand before closing the lid')
             for s, e in failed:  # refused above, before the gate
                 stays(s, e)
             return 1 if failed else 0

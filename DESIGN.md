@@ -242,7 +242,10 @@ the lid trigger is paused.
 copied at least 8 MB (ignored files and session files; smaller copies are mostly rsync start-up, so they keep
 the old record), and `sample`, `{bytes, seconds, at}` from setup-remote pushing 8 MB of incompressible data once
 with plain rsync, so the first lid gate to a remote has a real rate before any move. bytes/seconds is the
-remote's rate; it falls back to the sample, and to 0.5 MB/s (a DERP relay) before either. seconds is
+remote's rate; it falls back to the sample, and to 0.5 MB/s (a DERP relay) before either. It is the last
+measurement whatever path the link took: one remote measured 0.55 MB/s over a relay and 43 MB/s direct, so after a
+fast move a lid close over a relay passes the gate and overruns sleep, and after a slow one a direct link is refused.
+seconds is
 the time in which at least one copy ran, so copies at once (sessions, repos) count their time once. The lid
 gate and rsync compression use it. `moves` holds the last 3 go runs to that remote in which every session moved
 and at least one repo synced: `overhead`, the seconds from the lid gate's place in go to the end of starting the
@@ -322,7 +325,8 @@ its remote_cwd is the same: on spark ~/.claude is a link, so the transcripts sit
 A session not moved there before uses the mapped cwd, so under a link it counts as all new. A file there that is shorter
 counts only its missing tail, as session files only grow and rsync sends only the change. If the call fails,
 every file counts. If the batch does not fit, nobody is interrupted, nothing moves, go logs the estimate and
-sends one notice ("reviews stays here: about 9.2 MB to copy to spark, more than fits before sleep"), and the
+sends one notice ("reviews stays here: copying about 9.2 MB to spark would take about 41 s, but the Mac sleeps in
+27 s; move it by hand before closing the lid"; past 90 s the time is in minutes), and the
 lid close ends as one with nothing to move (exit 0, or 1 when sessions refused before the gate get their own
 "stays here" notice). The agents keep their turns and carry on when the Mac
 wakes. It is all or none: a batch that fits only in part would still interrupt agents it then could not move

@@ -1159,7 +1159,9 @@ class PlacementTests(Base):
         with mock.patch.object(wd, 'DEFAULT_RATE', 50_000):  # 2 MB at 50 kB/s: 40 s
             rc, notes = self.lid_close()
         self.assertEqual(rc, 0)
-        self.assertEqual(notes, ['reviews stays here: about 2.0 MB to copy to spark, more than fits before sleep'])
+        self.assertEqual(len(notes), 1)
+        self.assertRegex(notes[0], r'^reviews stays here: copying about 2\.0 MB to spark would take about \d+ s, '
+                                   r'but the Mac sleeps in \d+ s; move it by hand before closing the lid$')
         self.assertFalse([c for c in self.hc.calls if c[0] in ('interrupt', 'run', 'send')])
         self.assertIsNone(agent.poll())
         self.assertIsNone(wd.load_session(SID))
@@ -1204,7 +1206,7 @@ class PlacementTests(Base):
         self.big_session(mb=0)
         rc, notes = self.lid_close(started=time.time() - (wd.LID_HOLD - 5))
         self.assertEqual(len(notes), 1)
-        self.assertIn('more than fits before sleep', notes[0])
+        self.assertIn('by hand before closing the lid', notes[0])
         self.assertFalse([c for c in self.hc.calls if c[0] == 'interrupt'])
         rc, notes = self.lid_close()
         self.assertEqual(wd.load_session(SID)['owner'], 'remote')
@@ -1213,7 +1215,7 @@ class PlacementTests(Base):
         self.big_session(mb=0)
         wd.save_session(dict(id=SID, owner='local', history=[], repos=['/a', '/b', '/c', '/d', '/e']))
         rc, notes = self.lid_close()  # no record: 5 + 7 + 3 for each of 6 repos is 30 s, more than 28
-        self.assertIn('more than fits before sleep', notes[0])
+        self.assertIn('would take about 30 s', notes[0])
         self.assertFalse([c for c in self.hc.calls if c[0] == 'interrupt'])
         wd.write_json(wd.rates_path(), {'spark': {'bytes': 60 << 20, 'seconds': 1,  # a fast direct link
                                                   'moves': [{'overhead': 9, 'session': 6.5, 'repos': 5}]}})
@@ -1222,10 +1224,12 @@ class PlacementTests(Base):
 
     def test_lid_gate_refuses_a_large_copy_over_a_slow_measured_link(self):
         self.big_session(mb=2)
-        wd.write_json(wd.rates_path(), {'spark': {'bytes': 1 << 20, 'seconds': 10,  # 0.1 MB/s: 20 s for 2 MB
+        wd.write_json(wd.rates_path(), {'spark': {'bytes': 1 << 20, 'seconds': 100,  # 0.01 MB/s: 200 s for 2 MB
                                                   'moves': [{'overhead': 9, 'session': 6.5, 'repos': 1}]}})
-        rc, notes = self.lid_close()
-        self.assertEqual(notes, ['reviews stays here: about 2.0 MB to copy to spark, more than fits before sleep'])
+        rc, notes = self.lid_close()  # 9 + 6.5 + 5 to settle + 200 s: minutes, not seconds
+        self.assertEqual(len(notes), 1)
+        self.assertRegex(notes[0], r'^reviews stays here: copying about 2\.0 MB to spark would take about 4 min, '
+                                   r'but the Mac sleeps in 2\d s; move it by hand before closing the lid$')
         self.assertFalse([c for c in self.hc.calls if c[0] == 'interrupt'])
 
     def test_a_slow_measured_move_does_not_close_the_lid_gate(self):
@@ -1240,7 +1244,8 @@ class PlacementTests(Base):
         wd.write_json(wd.rates_path(), {'spark': {'bytes': 1 << 20, 'seconds': 10,  # 0.1 MB/s: 10 s for 1 MB
                                                   'moves': [{'overhead': 9, 'session': 6.5, 'repos': 1}]}})
         rc, notes = self.lid_close()  # 9 + 6.5 + 5 to settle + 10 = 30.5 s; 25.5 s without settle would fit
-        self.assertEqual(notes, ['reviews stays here: about 1.0 MB to copy to spark, more than fits before sleep'])
+        self.assertEqual(len(notes), 1)
+        self.assertIn('copying about 1.0 MB to spark would take about 3', notes[0])
 
     def test_rsync_start_up_stays_in_the_measured_overhead(self):
         self.big_session(mb=0)
@@ -2738,7 +2743,7 @@ class MultiRemoteTests(Base):
         with mock.patch.object(wd, 'DEFAULT_RATE', 50_000), mock.patch.object(wd, 'notify') as n:
             self.assertEqual(wd.go(self.cfg, ['t2', 't3'], trigger='lid', hc=self.hc), 1)
         notes = [c.args[1] for c in n.call_args_list]
-        self.assertTrue([x for x in notes if 'more than fits before sleep' in x])
+        self.assertTrue([x for x in notes if 'by hand before closing the lid' in x])
         self.assertIn(f'{self.SID2[:8]} stays here: {proj} is on mini', '\n'.join(notes))
         self.assertIn(f'{proj} is on mini', wd.load_session(self.SID2)['history'][-1]['event'])
         self.assertFalse([c for c in self.hc.calls if c[0] == 'interrupt'])
