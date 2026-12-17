@@ -4,6 +4,8 @@ All notable changes to warpdrive are in this file. The format follows [Keep a Ch
 
 ## [Unreleased]
 
+## [0.18.0] - 2026-12-17
+
 ### Added
 
 - `space_limits` in the config sets `max_plain_dir_mb` and `max_ignored_file_mb` for one Herdr space, for example `"space_limits": {"data": {"max_plain_dir_mb": 2000, "max_ignored_file_mb": 50}}`. A large project no longer forces bigger limits on everything else. Either key may be given alone; anything not set, and sessions with no space, use the global values. A repo shared by sessions from several spaces in one move takes the largest limit among them.
@@ -12,12 +14,7 @@ All notable changes to warpdrive are in this file. The format follows [Keep a Ch
 
 - When a move leaves a folder or file behind for its size, the message now names the setting that would let it through, for example "raise max_ignored_file_mb, or set it per space under space_limits".
 - `warpdrive update` from the terminal now runs the launch check (`doctor --launch`) on each remote it updated and prints the result. A failed check does not undo the update: it says what stopped the agent and to run `warpdrive doctor --launch` once it is fixed. `--no-launch-check` skips it.
-
-### Changed
-
 - Plain `warpdrive doctor` runs the launch check on a remote by itself when it has never passed there, or when Claude, Codex or warpdrive has changed version since it last passed. Otherwise it says when the check last passed, in place of the hint about `--launch`. warpdrive keeps what each clean check saw in `~/.local/state/warpdrive/launch.json`.
-### Changed
-
 - When a lid close keeps sessions on the Mac because the copy would not finish before sleep, the notification now says how long the copy would take and how long was left, and suggests moving by hand, for example "reviews stays here: copying about 313 MB to spark would take about 11 min, but the Mac sleeps in 27 s; move it by hand before closing the lid". A move from the menu or the command line is never held back this way.
 - The menu bar app shows what a move left behind. An away session with folders, files or repos not copied ends its menu line with "· 2 not copied", and its submenu lists the paths. `warpdrive list --json` has them in a new `not_copied` field on each `away` entry.
 
