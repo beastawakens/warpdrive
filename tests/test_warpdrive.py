@@ -209,6 +209,9 @@ class Base(unittest.TestCase):
         p = mock.patch.object(wd, 'HOLD_START_WAIT', 0)  # no hold ever starts here: waiting for one only costs time
         p.start()
         self.addCleanup(p.stop)
+        p = mock.patch.object(wd, 'RSYNC_RETRY_WAIT', 0)
+        p.start()
+        self.addCleanup(p.stop)
         cfg = {'remote': {'name': 'spark', 'ssh': 'local', 'hc_machine': 'spark', 'local_home': self.rhome},
                'path_map': [[self.work, self.mirror]],
                'accounts': [{'name': 'default', 'local_dir': '~/.claude', 'local_json': '~/.claude.json'},
@@ -1632,6 +1635,62 @@ class EndToEndTests(Base):
         self.assertIn('spark/t8 ended; could not read its screen: hc read spark/t8: no terminal',
                       read(os.path.join(wd.state_dir(), 'warpdrive.log')).decode())
 
+    def probe(self, **hc_state):
+        """doctor --launch's checks, with the fake hc starting agents as hc_state says."""
+        for k, v in hc_state.items():
+            setattr(self.hc, k, v)
+        lines = []
+        wd.probe_launch(self.cfg, self.remote, self.hc, {'claude': '1.0', 'codex': '1.0'},
+                        lambda good, what, fix=None, warn=False: lines.append((good, what, fix)))
+        return lines
+
+    def test_launch_probe_starts_each_agent_fresh_in_one_trusted_folder_and_closes_it(self):
+        self.assertEqual([(good, what) for good, what, _ in self.probe()],
+                         [(True, 'claude starts cleanly on spark'), (True, 'codex starts cleanly on spark')])
+        folder = os.path.join(self.rhome, '.local/state/warpdrive/probe')
+        runs = [c[1] for c in self.hc.calls if c[0] == 'run']
+        self.assertEqual([r[r.index('--cwd') + 1] for r in runs], [folder, folder])
+        self.assertIn('--agent claude-code', runs[0][-1])
+        self.assertIn('--agent codex', runs[1][-1])
+        for r in runs:  # a fresh session, and no prompt: nothing costs tokens
+            self.assertNotIn('--id', r[-1])
+            self.assertNotIn('--prompt', r[-1])
+        trust = json.loads(read(os.path.join(self.rhome, '.claude.json')))
+        self.assertTrue(trust['projects'][folder]['hasTrustDialogAccepted'])
+        self.assertEqual(self.hc.terms, {})
+        self.assertEqual([c[1] for c in self.hc.calls if c[0] == 'kill'], ['spark/t101', 'spark/t102'])
+
+    def test_launch_probe_reports_why_with_the_screen_and_closes_it(self):
+        for state, status, why in (('live', 'blocked', 'was waiting for an answer at start'),
+                                   ('finished', 'idle', 'ended at start'),
+                                   ('live', 'starting', 'showed no running agent within 0 s')):
+            with self.subTest(why), mock.patch.object(wd, 'START_WAIT', 0):
+                lines = self.probe(start_state=state, start_status=status)
+                self.assertEqual(len(lines), 2)
+                for good, what, fix in lines:
+                    self.assertFalse(good)
+                    self.assertIn(why, what)
+                    self.assertIn('\n      | screen of spark/t', what)
+                    self.assertIn('answer what it asks', fix)
+                self.assertEqual(self.hc.terms, {}, 'every probe terminal is removed')
+
+    def test_launch_probe_closes_the_terminal_on_ctrl_c(self):
+        with mock.patch.object(wd, 'wait_started', side_effect=KeyboardInterrupt):
+            with self.assertRaises(KeyboardInterrupt):
+                self.probe()
+        self.assertEqual(self.hc.terms, {})
+        self.assertEqual([c[1] for c in self.hc.calls if c[0] == 'run'][1:], [], 'codex never starts')
+
+    def test_doctor_probes_launch_only_when_asked_and_hints_at_it_otherwise(self):
+        r = {'version': wd.VERSION, 'versions': {'claude': '1.0'}}
+        with mock.patch.object(wd, 'doctor_remote', return_value=r), mock.patch.object(wd, 'probe_launch') as probe:
+            wd.doctor(self.cfg, hc=self.hc)
+            self.assertFalse(probe.called)
+            self.assertIn('hint: warpdrive doctor --launch', sys.stdout.getvalue())
+            wd.doctor(self.cfg, hc=self.hc, launch=True)
+            self.assertEqual(probe.call_args[0][3], {'claude': '1.0'})
+        self.assertEqual(sys.stdout.getvalue().count('hint:'), 1)
+
     def test_dvc_cache_is_skipped_unless_tracked_files_link_into_it(self):
         repo = self.make_repo('dvc')
         write(os.path.join(repo, '.gitignore'), '/model.onnx\n')
@@ -2059,6 +2118,20 @@ class EndToEndTests(Base):
         with self.assertRaisesRegex(wd.WdError, 'cannot tell which Codex rollout'):
             wd.resolve(self.cfg, self.hc, 't1')
 
+    def test_report_dropped_counts_size_drops_with_decimal_caps(self):
+        dropped = ['a.bin (over 0.5 MB)', 'b.bin (over 10 MB)', 'c (over the 150.5 MB total)', 'node_modules (regenerable)']
+        self.assertEqual(wd.report_dropped('/r', dropped, 'files'), ['/r/a.bin', '/r/b.bin', '/r/c'])
+
+    def test_main_appends_missing_system_dirs_to_path(self):
+        with mock.patch.dict(os.environ, {'PATH': '/opt/x:/bin'}):
+            with self.assertRaises(SystemExit):
+                wd.main(['--version'])
+            self.assertEqual(os.environ['PATH'], '/opt/x:/bin:/usr/bin:/usr/sbin:/sbin')
+
+    def test_run_names_a_missing_tool_instead_of_a_traceback(self):
+        with self.assertRaisesRegex(wd.WdError, 'no-such-tool-xyz: not found on PATH'):
+            wd.run(['no-such-tool-xyz'])
+
     def test_codex_resolves_when_lsof_is_not_on_path(self):
         # The shell that launched the move may lack /usr/sbin; a missing lsof must not crash resolve.
         proj = self.make_repo('proj')
@@ -2068,14 +2141,14 @@ class EndToEndTests(Base):
         write(roll, json.dumps({'type': 'session_meta', 'payload': {'id': CODEX_ID, 'cwd': proj}}) + '\n')
         self.hc.add('t1', pid=999999, foreground={'pid': agent.pid, 'cwd': proj}, cwd=proj,
                     status={'app': 'codex', 'state': 'idle'})
-        real_run = wd.run
+        real_sub = subprocess.run
 
         def no_lsof(cmd, *a, **k):
             if cmd and cmd[0] == 'lsof':
                 raise FileNotFoundError(2, 'No such file or directory', 'lsof')
-            return real_run(cmd, *a, **k)
+            return real_sub(cmd, *a, **k)
 
-        with mock.patch.object(wd, 'run', side_effect=no_lsof):
+        with mock.patch.object(subprocess, 'run', side_effect=no_lsof):
             s = wd.resolve(self.cfg, self.hc, 't1')
         self.assertEqual(s['id'], CODEX_ID)
         self.assertEqual(s['local_session_file'], roll)
@@ -2162,10 +2235,40 @@ class EndToEndTests(Base):
         self.claude_session(proj, working=False)
         self.assertEqual(wd.go(self.cfg, ['t1'], hc=self.hc), 0)
         write(os.path.join(proj, 'a.txt'), 'edited here meanwhile\n')
+        wd.save_session(dict(wd.load_session(SID), space='main'))
         agent2, _ = self.claude_session(proj, working=False, sid=self.SID2, term='t2')
         self.assertEqual(wd.go(self.cfg, ['t2'], hc=self.hc), 1)
-        self.assertEqual(wd.load_session(self.SID2)['owner'], 'local')
+        s = wd.load_session(self.SID2)
+        self.assertEqual(s['owner'], 'local')
+        self.assertIn(f'{proj} changed here while session {SID[:8]} (claude-code, space main) still has it on spark; '
+                      f'bring it back first: warpdrive back {SID[:8]}', s['history'][-1]['event'])
         self.assertIsNone(agent2.poll())
+
+    def test_go_says_a_folder_over_max_plain_dir_mb_was_not_copied(self):
+        notes = os.path.join(self.work, 'notes')
+        write(os.path.join(notes, 'data.bin'), b'x' * (2 << 20))
+        self.claude_session(notes, working=False)
+        self.cfg['max_plain_dir_mb'] = 1
+        self.assertEqual(wd.go(self.cfg, ['t1'], hc=self.hc), 0)
+        self.assertIn('Moved 1 session to spark; 1 folder not copied (see warpdrive status)', sys.stdout.getvalue())
+        self.assertEqual(wd.load_session(SID)['not_copied'], [notes])
+        wd.status(self.cfg, False)
+        self.assertIn(f'not copied: {notes}', sys.stdout.getvalue())
+        self.assertEqual(wd.back(self.cfg, [SID], hc=self.hc), 0)
+        self.assertNotIn('not_copied', wd.load_session(SID))
+
+    def test_go_counts_a_big_ignored_file_but_not_regenerable_ones(self):
+        proj = self.make_repo('proj')
+        write(os.path.join(proj, 'big.bin'), b'x' * (1024 * 1024 + 1))
+        write(os.path.join(proj, 'node_modules/dep/index.js'), 'regenerable\n')
+        self.claude_session(proj, working=False)
+        self.assertEqual(wd.go(self.cfg, ['t1'], hc=self.hc), 0)
+        out = sys.stdout.getvalue()
+        self.assertIn(f'{proj}: ignored files not copied: big.bin (over 1 MB)', out)
+        self.assertNotIn('node_modules', out)
+        self.assertIn('Moved 1 session to spark; 1 file not copied (see warpdrive status)', out)
+        self.assertEqual(wd.load_session(SID)['not_copied'], [os.path.join(proj, 'big.bin')])
+        self.assertNotIn('not_copied', wd.load_repos()[proj])
 
     def test_go_and_back_update_the_remote_first(self):
         proj = self.make_repo('proj')
@@ -2817,6 +2920,9 @@ class MultiRemoteTests(Base):
 
         self.assertEqual(argv_for('codex'), ['codex', 'resume', '--dangerously-bypass-hook-trust', SID])
         self.assertEqual(argv_for('claude-code'), ['claude', '--resume', SID])
+        # doctor --launch starts a fresh session the same way: no --id, so no resume.
+        self.assertEqual(wd.agent_argv('codex'), ['codex', '--dangerously-bypass-hook-trust'])
+        self.assertEqual(wd.agent_argv('claude-code'), ['claude'])
 
     def test_remote_launch_trusts_the_codex_folder(self):
         # resume must not stop on Codex's folder-trust prompt either; r_launch pre-trusts the folder.
@@ -3257,6 +3363,27 @@ class TrustTests(Base):
         with mock.patch.dict(os.environ, {'PATH': self.tmp}):
             with self.assertRaisesRegex(wd.HcError, 'hc not found'):
                 wd.Hc().get('t1')
+
+    def rsync_exits(self, *codes):
+        """Remote.rsync with rsync exiting with codes in turn; returns the rsync calls."""
+        calls = []
+
+        def run(cmd, **kw):
+            calls.append(cmd)
+            return subprocess.CompletedProcess(cmd, codes[len(calls) - 1], '', 'rsync: connection unexpectedly closed')
+        with mock.patch.object(wd, 'run', run):
+            self.remote.rsync(['-t', 'src', 'dst'])
+        return calls
+
+    def test_rsync_retries_once_when_the_link_drops(self):
+        self.assertEqual(len(self.rsync_exits(12, 0)), 2)
+        self.assertIn('trying once more', read(os.path.join(wd.state_dir(), 'warpdrive.log')).decode())
+        with self.assertRaisesRegex(wd.WdError, 'copying src to dst failed: rsync: connection unexpectedly closed'):
+            self.rsync_exits(255, 255)  # only once
+
+    def test_rsync_does_not_retry_what_a_retry_cannot_fix(self):
+        with self.assertRaisesRegex(wd.WdError, 'copying src to dst failed'):
+            self.rsync_exits(23, 0)  # partial transfer: a missing or unreadable file fails again
 
     def test_rsync_paths_with_spaces_and_quotes(self):
         bin_dir = os.path.join(self.tmp, 'bin')

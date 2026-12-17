@@ -177,7 +177,7 @@ remote. The first `warpdrive init --remote <ssh> --hc-machine <name>` writes a s
 
 ```
 warpdrive init [--remote SSH] [--hc-machine NAME]   write a starter config, run doctor
-warpdrive doctor [--remote NAME]                     check both sides, print fixes
+warpdrive doctor [--remote NAME] [--launch]          check both sides, print fixes
 warpdrive setup-remote [--remote NAME]               idempotent remote setup (below)
 warpdrive sync-config [--account NAME] [--remote NAME]
                                                      push agent config to the remotes
@@ -206,7 +206,9 @@ URLs in logged or printed text lose any `user:token@` part.
 id, agent (claude-code|codex), account, local_terminal, local_cwd, remote_cwd,
 remote_terminal, repos (list of local repo roots), plain_dirs, owner (remote|local|failed),
 was_working, handed_at, returned_at, space and tab (the herdr "where" of the local terminal at
-handover), remote (the name of the remote it went to), history of events. State from 0.3.0 has no
+handover), remote (the name of the remote it went to), not_copied (while the session is away: the local
+paths of the repos, folders and files go left out, as step 9 counts them; `status` lists them and `status
+--json` prints the field as it is), history of events. State from 0.3.0 has no
 `remote`: such a session belongs to the remote whose `hc_machine` is the machine part of its
 `remote_terminal` (`spark/t5`), else to the first remote. back writes `remote` into it before it
 clears `remote_terminal`. A session on a remote that has since been renamed or removed from config
@@ -347,12 +349,15 @@ that remote, its sessions stay there, and it exits 1.
    - repos: git toplevel of the cwd (if any) plus git toplevels of absolute paths under a
      mapped prefix that appear in the session file's tool inputs (file_path, path, cwd,
      notebook_path, and `cd <path>` in Bash commands). Keep those that exist. Cap at
-     `max_repos_per_session` (cwd repo first, then most-mentioned) and log what was dropped.
+     `max_repos_per_session` (cwd repo first, then most-mentioned) and say what was dropped.
    - plain dir: if the cwd is not inside a git repo, is not the home directory and is not a
      mapped root such as ~/src, and is smaller than `max_plain_dir_mb` (excluding ignored
-     junk like node_modules, .venv, target, dist, build), sync it as a plain dir.
+     junk like node_modules, .venv, target, dist, build), sync it as a plain dir; if it is over, say so.
 4. Sync each repo (once per batch; skip repos whose owner is already remote: the remote copy
-   is newer and must not be overwritten):
+   is newer and must not be overwritten). If such a repo changed here since it went, the session stays
+   here: "<repo> changed here while session <id8> (<agent>, space <space>) still has it on <remote>; bring
+   it back first: warpdrive back <id8>", naming every session away with that repo and one back command
+   for all of them:
    a. Local snapshot WITHOUT touching the local index or working tree:
       copy .git/index to a temp file, `GIT_INDEX_FILE=tmp git add -A`,
       `git write-tree` -> worktree tree, `git commit-tree tree -p HEAD` (no parent if unborn)
@@ -377,7 +382,7 @@ that remote, its sessions stay there, and it exits 1.
       .venv, venv, __pycache__, .pytest_cache, .mypy_cache, .ruff_cache, target, dist, build,
       out, .next, .nuxt, .turbo, .cache, .parcel-cache, coverage, .gradle, .terraform, vendor,
       .bundle, tmp, log, logs, .DS_Store and the rest of REGENERABLE; .dvc/cache too unless .dvc/config sets cache.type symlink) and files over `max_ignored_file_mb` (default 10),
-      log what was dropped. Ask the remote for its manifest of the same files (`warpdrive remote
+      say which files were too big and only log the regenerable ones and nested repos. Ask the remote for its manifest of the same files (`warpdrive remote
       ignored`); a file with the same size and sha1 there is not counted. rsync the rest
       (--files-from) to the remote repo in batches of at most max(500, n/20) files or max(8 MB, total/20),
       so about 40 at most (20 by count, 20 by bytes), and write the count to the progress file after each (openrsync has no
@@ -434,7 +439,11 @@ are being installed in <machine>/<t> (`hc wait <machine>/<t>` before running tes
    If the local terminal's program was the agent itself (no shell), rely on `keep` (set it
    with `hc keep <t>` before step 8) so a shell replaces it.
 9. Record the remote's name in each session's state. Notify "Moved N sessions to <remote>", plus
-   " (<names> not ready)" when the waterfall skipped any.
+   " (<names> not ready)" when the waterfall skipped any, plus "; N folders and M files not copied (see
+   warpdrive status)" when steps 3-5 left out anything the moved sessions may need: repos over
+   `max_repos_per_session`, a folder over `max_plain_dir_mb`, and ignored or plain-dir files over
+   `max_ignored_file_mb` or past the `max_plain_dir_mb` total. Regenerable files, nested repos and files
+   deleted while listing do not count.
 
 Failure in steps 4-7 for a session: kill the remote terminal if started, leave the local
 agent running (send it nothing), set owner back to local, restore repos.json baseline for
@@ -458,6 +467,9 @@ never for a local-folder remote. Over a relay (about 0.6 MB/s) it copies 2-3.5 t
 link (61 MB/s) rsync -z is CPU-bound at about 25 MB/s, so a fast remote copies without it once a move has
 measured it. Level 3 keeps about 85% of level 6's saving at twice its speed. A failed rsync names what it was
 copying ("copying <source> to <destination> failed: <rsync's last line>"), never the command cut short.
+An rsync that fails on the link (exit 10 socket I/O, 12 protocol stream, 30 or 35 timeout, 255 ssh) runs
+once more after RSYNC_RETRY_WAIT (2 s) and the log says so; any other exit, a second failure, or no answer
+within NET_TIMEOUT fails at once. Other ssh calls are not retried.
 
 Speed matters (the lid is closing): resolve and interrupt all sessions first, then sync repos
 in parallel (threads), then place and start sessions in parallel. Target under 10 s for a few
@@ -840,6 +852,17 @@ works non-interactively; remote warpdrive version equals local; mapped home writ
 remote claude/codex versions vs local (warn on skew); each remote account logged in
 (`claude auth status` with CLAUDE_CONFIG_DIR) and which email; lid sensor readable;
 launchd agent loaded; missing remote programs; an installed Herdr mod that differs from this script's (a warning).
+Plain doctor ends with a one-line hint that `--launch` exists.
+
+`doctor --launch` also starts each agent in `agents` that is installed on a remote whose warpdrive
+matches this one, the way a move does (go step 7), and reports "starts cleanly" or why not, with the
+screen. It runs `warpdrive remote launch` with no `--id`, so `claude` or
+`codex --dangerously-bypass-hook-trust` starts a fresh session, in one fixed folder,
+`~/.local/state/warpdrive/probe` on the remote, which it pre-trusts like a move: Claude's trust dialog
+in the first account's json, Codex's folder trust in its config.toml. Claude uses the first account. It
+waits for the agent exactly as a move does, sends no prompt (no tokens used), and always kills and removes
+the terminal, also on failure or Ctrl-C. Opt-in, because it opens a terminal on the remote for a few
+seconds; it catches a new start-up prompt before a real move rolls back on it.
 
 ## Safety rules
 
@@ -874,4 +897,4 @@ Three ways in, one way out of date:
 - `scripts/get.sh`, served as `https://beastawakens.github.io/warpdrive/install.sh`: finds the latest release from the `/releases/latest` redirect (no API token), downloads the tarball and `SHA256SUMS`, refuses on a hash mismatch, unpacks to `~/.local/share/warpdrive/X.Y.Z` and runs `install.sh`. `WARPDRIVE_VERSION` pins a version. `WARPDRIVE_RELEASES_URL` replaces the releases URL, for tests only.
 - From source: `./install.sh`.
 
-Workflows in `.github/workflows/`: `ci.yml` runs the tests on macOS and on Ubuntu with Python 3.9 and 3.12, and on macOS builds the app, dumps the menu for each fixture, and installs the release tarball in the formula's order (build the app, then move the script). `release.yml` runs only on a strict `vX.Y.Z` tag (a pre-release tag such as `v0.2.0-rc.1` would become the latest release, which nothing can install): tests on Python 3.9 and 3.12, check that the tag, `VERSION` and a `CHANGELOG.md` section agree, build, create the GitHub release, and update the tap when the `TAP_TOKEN` secret exists. `pages.yml` deploys `site/` plus `scripts/get.sh` as `install.sh` to GitHub Pages. Actions are pinned to commit SHAs, and Dependabot keeps them current.
+Workflows in `.github/workflows/`: `ci.yml` runs the tests on GitHub-hosted macOS (system Python 3.9) and Ubuntu (Python 3.10 and 3.12), runs them again on both with a bare `PATH=/usr/bin:/bin`, and on macOS builds the app, dumps the menu for each fixture, and installs the release tarball in the formula's order (build the app, then move the script). `release.yml` runs only on a strict `vX.Y.Z` tag (a pre-release tag such as `v0.2.0-rc.1` would become the latest release, which nothing can install): tests on Python 3.9 and 3.12, check that the tag, `VERSION` and a `CHANGELOG.md` section agree, build, create the GitHub release, and update the tap when the `TAP_TOKEN` secret exists. `agent-canary.yml` runs weekly and fails when the latest Codex or Claude Code lacks a flag warpdrive launches them with. `pages.yml` deploys `site/` plus `scripts/get.sh` as `install.sh` to GitHub Pages. Actions are pinned to commit SHAs, and Dependabot keeps them current.

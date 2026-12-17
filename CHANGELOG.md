@@ -4,6 +4,23 @@ All notable changes to warpdrive are in this file. The format follows [Keep a Ch
 
 ## [Unreleased]
 
+## [0.17.0] - 2026-12-17
+
+### Added
+
+- `warpdrive doctor --launch` starts Claude and Codex on each remote the way a move does, as a fresh session in one scratch folder, and says whether each one starts cleanly or what stopped it, with its screen. It catches a new start-up prompt (a trust, login or other dialog) before a real move rolls back on it. It sends no prompt, so it uses no tokens, and it always closes the terminal afterwards. Plain `doctor` ends with a hint that the option exists.
+
+### Changed
+
+- A move that leaves something behind no longer reads as a plain success. When a folder is over `max_plain_dir_mb`, an ignored file is over `max_ignored_file_mb`, or a session uses more repos than `max_repos_per_session`, the last line and the desktop notification end with, for example, "1 folder not copied (see warpdrive status)". `warpdrive status` lists what was left behind while the session is away, and `status --json` has it in a new `not_copied` field. Regenerable folders such as `node_modules` still go unmentioned.
+- When a move stops because a repo changed on the Mac while another session still has it on the remote, the message now names that session (short id, agent and Herdr space) and gives the command that brings it back, such as `warpdrive back 1a2b3c4d`.
+
+### Fixed
+
+- warpdrive adds `/usr/bin`, `/bin`, `/usr/sbin` and `/sbin` to the end of its PATH when the shell that started it lacks them, so tools such as `lsof` are found.
+- A missing tool now ends a command with `<tool>: not found on PATH` instead of a Python traceback.
+- A copy that loses its connection part-way, such as rsync's "unexpected end of file" or an ssh connect timeout, is tried once more after 2 seconds instead of rolling the whole move back. Errors a second try cannot fix, such as a missing file, still fail at once.
+
 ## [0.16.0] - 2026-12-15
 
 ### Fixed

@@ -35,7 +35,7 @@ import tty
 import urllib.request
 from concurrent.futures import ThreadPoolExecutor, wait as wait_all
 
-VERSION = '0.16.0'
+VERSION = '0.17.0'
 SCRIPT = os.path.realpath(__file__)
 # Path components (fnmatch patterns; a pattern with "/" matches consecutive components) the remote rebuilds.
 REGENERABLE = ['node_modules', '.venv', 'venv', '__pycache__', '.pytest_cache', '.mypy_cache',
@@ -46,11 +46,15 @@ REGENERABLE = ['node_modules', '.venv', 'venv', '__pycache__', '.pytest_cache', 
 HOLD_START_WAIT = 5  # back: seconds to let the shell start the "warpdrive hold" that go typed
 EXIT_RETRY = 3  # lid open: the remote was not reachable; the menu bar app runs it again later
 NET_TIMEOUT = 900  # backstop for one ssh, rsync or git transfer; ServerAlive catches a dead link sooner
+# rsync exits a second try can fix: socket I/O (10), protocol stream (12), timeouts (30, 35), ssh lost the link (255).
+RSYNC_TRANSIENT = {10, 12, 30, 35, 255}
+RSYNC_RETRY_WAIT = 2  # seconds before that one retry
 LID_HOLD = 28  # seconds the app holds sleep for a lid command: keep equal to onPower in app/WarpDrive.swift
 # Lid gate, until a move to the remote is measured (rates.json "moves"): seconds for settle, plan and remote start
 # (launch, 1-2.4 s, runs in parallel); per session (finish_local runs one after another, 6.3-7.1 s); per repo or
 # folder the batch runs in, or ran in on its last move. Guesses from relay moves on 1 and 2 Dec.
 GATE_START, GATE_SESSION, GATE_PLACE = 5, 7, 3
+START_WAIT = 15  # seconds a remote agent has to show it is running after launch
 SETTLE_MAX = 5.0  # seconds go waits at most for an interrupted agent's session file to stop growing
 # shortcut: a DERP relay's rate (0.57 MB/s measured) until a move or back to that remote is measured; a fast
 # remote's first lid move may stay here for it, so measure at install time if that bites.
@@ -203,6 +207,10 @@ def run(cmd, cwd=None, env=None, input=None, check=True, timeout=None):
         p = subprocess.run(cmd, cwd=cwd, env=full_env, capture_output=True, text=True, timeout=timeout, **extra)
     except subprocess.TimeoutExpired:
         raise WdError(f'{shown}: no answer after {timeout} s')
+    except FileNotFoundError as e:
+        if e.filename != cmd[0]:  # a missing cwd also lands here
+            raise
+        raise WdError(f'{cmd[0]}: not found on PATH')
     if check and p.returncode != 0:
         lines = (p.stderr or p.stdout or '').strip().splitlines()
         raise WdError(f'{shown}: {no_creds(lines[-1]) if lines else "exit %d" % p.returncode}')
@@ -505,10 +513,17 @@ class Remote:
         z = ['-z', f'--compress-level={COMPRESS_LEVEL}'] if self.compress else []
         # Errors name what was copied: the command cut at 120 characters never got past the ssh options.
         what = f'copying {no_creds(args[-2])} to {no_creds(args[-1])}'
-        try:
-            p = run(['rsync', *e, *z, *args], check=False, timeout=NET_TIMEOUT)
-        except WdError:
-            raise WdError(f'{what}: no answer after {NET_TIMEOUT} s')
+
+        def once():
+            try:
+                return run(['rsync', *e, *z, *args], check=False, timeout=NET_TIMEOUT)
+            except WdError:
+                raise WdError(f'{what}: no answer after {NET_TIMEOUT} s')
+        p = once()
+        if p.returncode in RSYNC_TRANSIENT:  # one dropped link must not roll back a whole move; a copy is safe to repeat
+            log(f'{what} failed (rsync exit {p.returncode}); trying once more in {RSYNC_RETRY_WAIT} s')
+            time.sleep(RSYNC_RETRY_WAIT)
+            p = once()
         if p.returncode != 0:
             lines = (p.stderr or p.stdout or '').strip().splitlines()
             raise WdError(f'{what} failed: {no_creds(lines[-1]) if lines else "exit %d" % p.returncode}')
@@ -1657,7 +1672,7 @@ def resolve_codex(info):
     for p in [pid] + descendants(pid):
         try:
             out = run(['lsof', '-p', str(p), '-Fn'], check=False).stdout
-        except OSError:
+        except WdError:
             break  # no lsof on this shell's PATH; the daemon/mtime/index path below still resolves it
         for line in out.splitlines():
             if line.startswith(prefixes) and UUID_RX.search(line) and '/rollout-' in line:
@@ -1737,7 +1752,7 @@ def extract_paths(session_file, prefixes):
     return out
 
 
-def plain_dir_ok(cfg, d):
+def plain_dir_ok(cfg, d, skipped):
     pm = cfg['path_map']
     if d == expand('~') or any(d == l for l, _ in pm) or not map_path(d, pm) or not os.path.isdir(d):
         return False
@@ -1748,6 +1763,7 @@ def plain_dir_ok(cfg, d):
         total += os.lstat(os.path.join(d, rel)).st_size
         if total > cap:
             say(f'{d} is over max_plain_dir_mb ({cfg["max_plain_dir_mb"]} MB); not copied')
+            skipped.append(d)
             return False
     return True
 
@@ -1778,10 +1794,12 @@ def plan(cfg, s):
     repos = ([cwd_root] if cwd_root else []) + sorted((r for r in counts if r != cwd_root),
                                                       key=lambda r: (-counts[r], r))
     cap = cfg['max_repos_per_session']
+    s['not_copied'] = []  # what the session may need and will not find there: go's summary and status say so
     if len(repos) > cap:
-        log(f'{s["id"][:8]}: over max_repos_per_session, not syncing {", ".join(repos[cap:])}')
+        say(f'{s["id"][:8]}: over max_repos_per_session ({cap}); not syncing {", ".join(repos[cap:])}')
+        s['not_copied'] += repos[cap:]
     s['repos'] = repos[:cap]
-    s['plain_dirs'] = [cwd] if not cwd_top and plain_dir_ok(cfg, cwd) else []
+    s['plain_dirs'] = [cwd] if not cwd_top and plain_dir_ok(cfg, cwd, s['not_copied']) else []
 
 
 # ---------------------------------------------------------------- go 4-7
@@ -1796,6 +1814,18 @@ def local_excludes(root):
             with open(p, errors='surrogateescape') as f:
                 text += f'# from {p}\n' + f.read().rstrip('\n') + '\n'
     return text
+
+
+def report_dropped(root, dropped, what):
+    """Say which files were left out for their size, as the remote cannot make them again; only log the rest
+    (regenerable, or a repo of their own). Returns the paths of the ones said."""
+    big = [x for x in dropped if re.search(r' \(over (the )?[\d.]+ MB( total)?\)$', x)]
+    if big:
+        say(f'{root}: {what} not copied: {", ".join(big)}')
+    rest = [x for x in dropped if x not in big]
+    if rest:
+        log(f'{root}: {what} not copied (regenerable, or a repo of their own): {", ".join(rest)}')
+    return [os.path.join(root, x.rsplit(' (over ', 1)[0]) for x in big]
 
 
 def ignored_payload(cfg):
@@ -1830,15 +1860,14 @@ def sync_repo(cfg, remote, hc, root):
     remote.run(['checkout', rpath, '--head', snap['head'] or '', '--branch', snap['branch'] or '',
                 '--worktree', snap['worktree'], '--index', snap['index']], local_excludes(root))
     files, dropped = ignored_manifest(root, cfg['regenerable'], cfg['max_ignored_file_mb'], cfg['max_plain_dir_mb'])
-    if dropped:
-        log(f'{root}: ignored files not copied (regenerable, too big, or a repo of their own): {", ".join(dropped)}')
+    big = report_dropped(root, dropped, 'ignored files')
     theirs = remote.json(['ignored', rpath], ignored_payload(cfg))['files']
     push_counted(cfg, remote, root, root, files, theirs, rpath)
     files = with_stale(files, theirs)
     deps = start_deps(cfg, hc, rpath) if cfg['install_deps'] else None
     lap(f'go: synced {root}', t0)
     return {'remote_path': rpath, 'baseline': snap, 'owner': 'remote', 'ignored': files,
-            'deps_terminal': deps}
+            'deps_terminal': deps, 'not_copied': big}
 
 
 def start_deps(cfg, hc, rpath):
@@ -1853,10 +1882,12 @@ def start_deps(cfg, hc, rpath):
     return qualify(m, info['address'])
 
 
-def sync_plain(cfg, remote, d):
+def sync_plain(cfg, remote, d, skipped=None):
+    """skipped: a list to add the files left out for their size to."""
     files, dropped = dir_manifest(d, cfg['regenerable'], cfg['max_ignored_file_mb'])
-    if dropped:
-        log(f'{d}: not copied (too big, or a repo of their own): {", ".join(dropped)}')
+    big = report_dropped(d, dropped, 'files')
+    if skipped is not None:
+        skipped += big
     rd = map_path(d, cfg['path_map'])
     remote.run(['mkdir', rd])
     theirs = remote.json(['manifest', rd], ignored_payload(cfg))['files']
@@ -2062,7 +2093,15 @@ def launch(cfg, hc, s, deps):
                    '--cwd', s['remote_cwd'], *labels, remote_cmd(args)])
     t = qualify(m, info['address'])
     s['remote_terminal'] = t
-    deadline = time.time() + 15
+    wait_started(cfg, hc, t)
+    if cfg['checkpoint_every'] > 0:
+        start_checkpoint(cfg, hc, s)
+
+
+def wait_started(cfg, hc, t):
+    """Wait for the agent just started in t to come up; start_failed if it ends, errs or stops at a dialog.
+    The caller removes t on failure."""
+    deadline = time.time() + START_WAIT
     while True:
         info = hc.get(t)
         if not info or info.get('state') != 'live':
@@ -2075,10 +2114,8 @@ def launch(cfg, hc, s, deps):
         if st.get('app') in cfg['agents'] and st.get('state') in ('idle', 'working', 'done'):
             break
         if time.time() > deadline:
-            start_failed(hc, t, 'showed no running agent within 15 s')
+            start_failed(hc, t, f'showed no running agent within {START_WAIT} s')
         time.sleep(0.5)
-    if cfg['checkpoint_every'] > 0:
-        start_checkpoint(cfg, hc, s)
 
 
 def start_checkpoint(cfg, hc, s):
@@ -2111,14 +2148,18 @@ def stop_checkpoint(hc, s):
 
 def start_failed(hc, t, why):
     """Log the screen of a remote agent that did not start: the rollback removes its terminal."""
+    screen = ''
     try:
         lines = [l.rstrip() for l in hc.read(t).splitlines() if l.strip()]
-        log(f'{t} {why}; its screen:\n' + '\n'.join(lines[-30:]))
+        screen = '\n'.join(lines[-30:])
+        log(f'{t} {why}; its screen:\n' + screen)
         where = 'its screen is in the warpdrive log'
     except WdError as e:
         log(f'{t} {why}; could not read its screen: {e}')
         where = 'see the warpdrive log'
-    raise WdError(f'{t} {why}; {where}')
+    err = WdError(f'{t} {why}; {where}')
+    err.screen = screen  # doctor --launch prints it
+    raise err
 
 
 def finish_local(hc, s):
@@ -2321,6 +2362,7 @@ def go(cfg, terminals=None, all_=False, trigger='manual', hc=None, states=None, 
     def stays(s, e):
         s['owner'], s['remote_terminal'] = 'local', None
         event(s, f'handover failed: {e}')
+        s.pop('not_copied', None)  # status shows it only for a session away
         save_session(s)
         notify(cfg, f'{s["id"][:8]} stays here: {e}')
     if trigger == 'lid' and sessions:
@@ -2387,8 +2429,14 @@ def go(cfg, terminals=None, all_=False, trigger='manual', hc=None, states=None, 
         try:
             moved = [r for r in s['repos'] if held_remotely(r) and not same_state(r, snapshot(r), repos[r]['baseline'])]
             if moved:
-                raise WdError(f'{moved[0]} changed here while another session still has it on {name}; '
-                              'bring that session back first')
+                held = [x for x in map(load_session, repos[moved[0]].get('sessions', []))
+                        if x and x.get('owner') == 'remote']
+                who = ', '.join(f'{x["id"][:8]} ({x.get("agent")}' + (f', space {x["space"]}' if x.get('space') else '')
+                                + ')' for x in held)
+                one = len(held) == 1
+                raise WdError(f'{moved[0]} changed here while session{"" if one else "s"} {who} still '
+                              f'{"has" if one else "have"} it on {name}; bring {"it" if one else "them"} back first: '
+                              f'warpdrive back {" ".join(x["id"][:8] for x in held)}')
         except Exception as e:
             failed.append((s, e))
             sessions.remove(s)
@@ -2415,7 +2463,8 @@ def go(cfg, terminals=None, all_=False, trigger='manual', hc=None, states=None, 
         if bad:
             raise WdError(f'{bad[0]}: {repo_err[bad[0]]}')
         t = time.time()
-        s['plain_manifests'] = {d: sync_plain(cfg, remote, d) for d in s['plain_dirs']}
+        s['not_copied'] += [p for r in s['repos'] if r in synced for p in synced[r]['not_copied']]
+        s['plain_manifests'] = {d: sync_plain(cfg, remote, d, s['not_copied']) for d in s['plain_dirs']}
         place_session(cfg, remote, s)
         s['deps_terminals'] = [synced[r]['deps_terminal'] for r in s['repos']
                                if r in synced and synced[r].get('deps_terminal')]
@@ -2450,6 +2499,7 @@ def go(cfg, terminals=None, all_=False, trigger='manual', hc=None, states=None, 
                 users |= set(entry.get('sessions', []))
             out[r] = dict(entry, owner='remote', sessions=sorted(users))
             out[r].pop('deps_terminal', None)
+            out[r].pop('not_copied', None)
         return out
 
     # repos.json goes to disk before any local agent stops: back needs it to bring the work home.
@@ -2529,8 +2579,14 @@ def go(cfg, terminals=None, all_=False, trigger='manual', hc=None, states=None, 
     if crash:
         raise crash
     if ok:
+        # A session that arrives without some of its files must not read as a clean success.
+        nc = list(dict.fromkeys(p for s in ok for p in s.get('not_copied', [])))
+        dirs = sum(map(os.path.isdir, nc))
+        left = ' and '.join(f'{n} {w}{"s" if n != 1 else ""}'
+                            for n, w in ((dirs, 'folder'), (len(nc) - dirs, 'file')) if n)
         notify(cfg, f'Moved {len(ok)} session{"s" if len(ok) != 1 else ""} to {name}'
-                    + (f' ({", ".join(n for n, _ in skipped_remotes)} not ready)' if skipped_remotes else ''))
+                    + (f' ({", ".join(n for n, _ in skipped_remotes)} not ready)' if skipped_remotes else '')
+                    + (f'; {left} not copied (see warpdrive status)' if left else ''))
     return 1 if failed or (skipped and not all_) else 0
 
 
@@ -2888,6 +2944,7 @@ def back_from(cfg, sessions, trigger, hc):
             fail(s, e)
             continue
         s.update(owner='local', returned_at=now_iso())  # 5
+        s.pop('not_copied', None)
         if s.pop('remote_was_working', False):
             s['resume_prompt'] = (f'warpdrive brought this session back from {name} to {local_name()} while you '
                                   'were working. Files and git state are as you left them. Carry on where you left off.')
@@ -3119,6 +3176,8 @@ def status(cfg, as_json):
         print(f'{s["id"][:8]}  {s["agent"]:<11} {s.get("owner", "?"):<6} {remote_name(cfg, s):<10} '
               f'{s.get("local_terminal") or "-":<6} '
               f'{s.get("remote_terminal") or "-":<12} {s.get("local_cwd")}')
+        if s.get('owner') == 'remote' and s.get('not_copied'):
+            print(f'          not copied: {", ".join(s["not_copied"])}')
     return 0
 
 
@@ -3661,7 +3720,7 @@ def config_programs(cfg):
     return sorted(progs)
 
 
-def doctor(cfg, hc=None, only=None):
+def doctor(cfg, hc=None, only=None, launch=False):
     hc = hc or HC
     bad = 0
 
@@ -3683,7 +3742,12 @@ def doctor(cfg, hc=None, only=None):
     for v, remote in zip(views, remotes):
         if len(views) > 1:
             print(f'== {remote.name}')
-        doctor_remote(v, remote, ms, check)
+        r = doctor_remote(v, remote, ms, check)
+        if launch and r and r['version'] == VERSION:  # an older remote launch cannot start a fresh session
+            probe_launch(v, remote, hc, r['versions'], check)
+        elif launch and r:
+            check(False, f'{remote.name} can run the launch check (its warpdrive is {r["version"]}, not {VERSION})',
+                  'warpdrive setup-remote', warn=True)
     if sys.platform == 'darwin' and not all(r.local for r in remotes):
         lw = expand('~/Applications/WarpDrive.app/Contents/MacOS/WarpDrive')
         p = run([lw, '--print'], check=False) if os.access(lw, os.X_OK) else None
@@ -3693,6 +3757,9 @@ def doctor(cfg, hc=None, only=None):
     stale = herdr_mod_stale()
     if stale is not None:  # only once someone installed it
         check(not stale, 'Herdr mod matches this warpdrive', 'warpdrive herdr-mod install', warn=True)
+    if not launch:
+        print('hint: warpdrive doctor --launch also starts each agent on the remote, as a move does, '
+              'to catch a prompt that would stop it')
     return 1 if bad else 0
 
 
@@ -3730,6 +3797,44 @@ def doctor_remote(cfg, remote, ms, check):
               f'on {remote.name}: CLAUDE_CONFIG_DIR=... claude auth login, or claude-token')
     check(not r['missing'], f'{remote.name} has every program your hooks and MCP servers run'
           + (f' (missing: {", ".join(r["missing"])})' if r['missing'] else ''), 'install them there', warn=True)
+    return r
+
+
+PROBE_DIR = STATE_REL + '/probe'  # one fixed folder, so pre-trusting it adds one entry, not one per run
+
+
+def probe_launch(cfg, remote, hc, versions, check):
+    """doctor --launch: start each agent installed on the remote as a fresh session, the way a move starts one,
+    and close it again. It never sends a prompt, so it costs no tokens."""
+    m = cfg['remote']['hc_machine']
+    folder = remote.expand(PROBE_DIR)
+    for agent, prog in (('claude-code', 'claude'), ('codex', 'codex')):
+        if agent not in cfg['agents'] or not versions.get(prog):
+            continue
+        a = cfg['accounts'][0]
+        args, t = ['launch', '--agent', agent, '--account', a['name']], None
+        if cfg['keep_remotes_awake']:  # as launch does: the wrapper is part of what must start
+            args.append('--keep-awake')
+        try:
+            rreal = remote.run(['realpath', folder]).strip()  # makes the folder too
+            if agent == 'claude-code':
+                remote.run(['trust', a['remote_json'], rreal])  # as place_session does for a move
+                args += ['--config-dir', a['remote_dir']]
+            info = hc.run(['--on', m, '--bg', '--name', 'wd-probe-' + prog, '--outlive-parent', '--no-parent',
+                           '--cwd', rreal, remote_cmd(args)])
+            t = qualify(m, info['address'])
+            wait_started(cfg, hc, t)
+            check(True, f'{prog} starts cleanly on {remote.name}')
+        except WdError as e:
+            screen = ''.join('\n      | ' + l for l in getattr(e, 'screen', '').splitlines())
+            check(False, f'{prog} starts cleanly on {remote.name} ({e}){screen}',
+                  f'ssh {remote.ssh}, run {prog} in {folder} and answer what it asks; a move stops there too')
+        finally:
+            if t:
+                try:
+                    kill_remote(hc, t)
+                except WdError as e:
+                    check(False, f'{t} closed after the {prog} check ({e})', f'hc kill {t}')
 
 
 def for_each_remote(cfg, only, fn):
@@ -4093,14 +4198,22 @@ def trust_codex_folder(path):
         pass
 
 
+def agent_argv(agent, sid=None):
+    """The agent's command line on the remote: resume sid, or with no sid a fresh session (doctor --launch)."""
+    if agent == 'codex':
+        # --dangerously-bypass-hook-trust: Codex 0.177's hooks flag lives on the shared app-server daemon,
+        # so '--disable hooks' would stop to ask to restart it for every client. This keeps hooks enabled
+        # (the remote's own plugin hooks) and only skips the trust review a headless start cannot answer.
+        # codex and codex resume both take it (codex --help and codex resume --help, 0.178).
+        return ['codex', 'resume', '--dangerously-bypass-hook-trust', sid] if sid else \
+            ['codex', '--dangerously-bypass-hook-trust']
+    return ['claude', '--resume', sid] if sid else ['claude']
+
+
 def r_launch(a):
-    # --dangerously-bypass-hook-trust: Codex 0.177's hooks flag lives on the shared app-server daemon,
-    # so '--disable hooks' would stop to ask to restart it for every client. This keeps hooks enabled
-    # (the remote's own plugin hooks) and only skips the trust review a resume here cannot answer.
     if a.agent == 'codex':
         trust_codex_folder(os.getcwd())  # so resume does not stop on Codex's folder-trust prompt
-    argv = (['codex', 'resume', '--dangerously-bypass-hook-trust', a.id] if a.agent == 'codex'
-            else ['claude', '--resume', a.id])
+    argv = agent_argv(a.agent, a.id)
     if a.prompt:
         argv.append(a.prompt)
     if a.keep_awake:
@@ -4212,6 +4325,9 @@ def r_doctor(a):
 # ---------------------------------------------------------------- command line
 
 def main(argv=None):
+    # A launching shell (a Codex or Herdr pane) may drop /usr/sbin, where lsof lives: append what is missing.
+    have = [d for d in os.environ.get('PATH', '').split(os.pathsep) if d]  # an empty entry would mean the cwd
+    os.environ['PATH'] = os.pathsep.join(have + [d for d in ('/usr/bin', '/bin', '/usr/sbin', '/sbin') if d not in have])
     started = time.time()  # the lid gate counts the time spent waiting for the lock too
     p = argparse.ArgumentParser(prog='warpdrive', description='Hand running coding agents to another machine and back.')
     p.add_argument('--version', action='version', version=VERSION)
@@ -4227,8 +4343,10 @@ def main(argv=None):
     sp.add_argument('--remote')
     sp.add_argument('--hc-machine')
     only = {'metavar': 'NAME', 'help': 'only this remote (default: every one)'}
-    sp = cmd('doctor', lambda a: doctor(load_config(), only=a.remote), 'check both sides, print fixes')
+    sp = cmd('doctor', lambda a: doctor(load_config(), only=a.remote, launch=a.launch), 'check both sides, print fixes')
     sp.add_argument('--remote', **only)
+    sp.add_argument('--launch', action='store_true',
+                    help='also start each agent on the remote for a few seconds to check nothing stops it')
     sp = cmd('setup-remote', lambda a: for_each_remote(load_config(), a.remote, setup_remote),
              'idempotent remote setup', lock=True)
     sp.add_argument('--remote', **only)
@@ -4305,7 +4423,7 @@ def main(argv=None):
     rcmd('setup', r_setup)
     rcmd('doctor', r_doctor)
     rcmd('checkpoint', r_checkpoint, ('--id', {'required': True}), ('repos', {'nargs': '+'}))
-    rcmd('launch', r_launch, ('--agent', {'required': True}), ('--id', {'required': True}),
+    rcmd('launch', r_launch, ('--agent', {'required': True}), ('--id', {}),
          ('--account', {'default': 'default'}), ('--config-dir', {}), ('--prompt', {}),
          ('--keep-awake', {'action': 'store_true'}))
 
