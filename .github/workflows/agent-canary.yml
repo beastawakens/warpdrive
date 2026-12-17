@@ -21,4 +21,5 @@ jobs:
       - name: Check the flags warpdrive relies on
         run: |
           codex resume --help | grep -e --dangerously-bypass-hook-trust
+          codex --help | grep -e --dangerously-bypass-hook-trust  # doctor --launch starts a fresh session
           claude --help | grep -e --resume

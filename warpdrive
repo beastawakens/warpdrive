@@ -35,7 +35,7 @@ import tty
 import urllib.request
 from concurrent.futures import ThreadPoolExecutor, wait as wait_all
 
-VERSION = '0.16.0'
+VERSION = '0.17.0'
 SCRIPT = os.path.realpath(__file__)
 # Path components (fnmatch patterns; a pattern with "/" matches consecutive components) the remote rebuilds.
 REGENERABLE = ['node_modules', '.venv', 'venv', '__pycache__', '.pytest_cache', '.mypy_cache',
@@ -1819,7 +1819,7 @@ def local_excludes(root):
 def report_dropped(root, dropped, what):
     """Say which files were left out for their size, as the remote cannot make them again; only log the rest
     (regenerable, or a repo of their own). Returns the paths of the ones said."""
-    big = [x for x in dropped if re.search(r' \(over (the )?\d+ MB( total)?\)$', x)]
+    big = [x for x in dropped if re.search(r' \(over (the )?[\d.]+ MB( total)?\)$', x)]
     if big:
         say(f'{root}: {what} not copied: {", ".join(big)}')
     rest = [x for x in dropped if x not in big]
@@ -3813,6 +3813,8 @@ def probe_launch(cfg, remote, hc, versions, check):
             continue
         a = cfg['accounts'][0]
         args, t = ['launch', '--agent', agent, '--account', a['name']], None
+        if cfg['keep_remotes_awake']:  # as launch does: the wrapper is part of what must start
+            args.append('--keep-awake')
         try:
             rreal = remote.run(['realpath', folder]).strip()  # makes the folder too
             if agent == 'claude-code':

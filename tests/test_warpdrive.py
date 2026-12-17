@@ -2118,6 +2118,10 @@ class EndToEndTests(Base):
         with self.assertRaisesRegex(wd.WdError, 'cannot tell which Codex rollout'):
             wd.resolve(self.cfg, self.hc, 't1')
 
+    def test_report_dropped_counts_size_drops_with_decimal_caps(self):
+        dropped = ['a.bin (over 0.5 MB)', 'b.bin (over 10 MB)', 'c (over the 150.5 MB total)', 'node_modules (regenerable)']
+        self.assertEqual(wd.report_dropped('/r', dropped, 'files'), ['/r/a.bin', '/r/b.bin', '/r/c'])
+
     def test_main_appends_missing_system_dirs_to_path(self):
         with mock.patch.dict(os.environ, {'PATH': '/opt/x:/bin'}):
             with self.assertRaises(SystemExit):
