@@ -4,6 +4,11 @@ All notable changes to warpdrive are in this file. The format follows [Keep a Ch
 
 ## [Unreleased]
 
+### Fixed
+
+- warpdrive adds `/usr/bin`, `/bin`, `/usr/sbin` and `/sbin` to the end of its PATH when the shell that started it lacks them, so tools such as `lsof` are found.
+- A missing tool now ends a command with `<tool>: not found on PATH` instead of a Python traceback.
+
 ## [0.16.0] - 2026-12-15
 
 ### Fixed
