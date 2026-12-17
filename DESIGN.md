@@ -242,9 +242,11 @@ the lid trigger is paused.
 copied at least 8 MB (ignored files and session files; smaller copies are mostly rsync start-up, so they keep
 the old record), and `sample`, `{bytes, seconds, at}` from setup-remote pushing 8 MB of incompressible data once
 with plain rsync, so the first lid gate to a remote has a real rate before any move. bytes/seconds is the
-remote's rate; it falls back to the sample, and to 0.5 MB/s (a DERP relay) before either. It is the last
-measurement whatever path the link took: one remote measured 0.55 MB/s over a relay and 43 MB/s direct, so after a
-fast move a lid close over a relay passes the gate and overruns sleep, and after a slow one a direct link is refused.
+remote's rate; it falls back to the sample, and to 0.5 MB/s (a DERP relay) before either. `rates` holds the
+last 3 such rates in bytes a second. One remote measured 0.55 MB/s over a relay and 43 MB/s direct, so the lid gate
+plans with the slowest of the 3: a lid close over a relay must not pass on a direct-link move's rate and overrun
+sleep. The cost is that after a slow move, a large lid move over a fast link is refused until 3 faster moves have
+replaced it. rsync compression follows the latest rate.
 seconds is
 the time in which at least one copy ran, so copies at once (sessions, repos) count their time once. The lid
 gate and rsync compression use it. `moves` holds the last 3 go runs to that remote in which every session moved

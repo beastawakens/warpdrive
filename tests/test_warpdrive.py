@@ -1318,6 +1318,23 @@ class PlacementTests(Base):
         self.assertEqual(json.loads(read(wd.rates_path()))['spark']['seconds'], 3)
         self.assertEqual(wd.rate('spark'), 30 << 20)  # 30 MB/s: fast enough to copy without -z
 
+    def test_the_lid_gate_plans_with_the_slowest_of_the_last_three_rates(self):
+        self.assertEqual(wd.gate_rate('spark'), wd.DEFAULT_RATE)  # nothing measured: as rate()
+        for mb in (1, 40, 40, 40):  # a relay move at 1 MB/s, then three on a direct link at 40
+            with mock.patch.object(wd, '_copying', dict(wd._copying, sent=mb * (10 << 20), spans=[(0, 10)])):
+                wd.record_rate('spark')
+            if mb == 1:
+                self.assertEqual(wd.gate_rate('spark'), 1 << 20)
+        self.assertEqual(len(json.loads(read(wd.rates_path()))['spark']['rates']), 3)
+        self.assertEqual(wd.gate_rate('spark'), 40 << 20)  # the relay move has aged out
+        with mock.patch.object(wd, '_copying', dict(wd._copying, sent=10 << 20, spans=[(0, 10)])):
+            wd.record_rate('spark')
+        self.assertEqual(wd.rate('spark'), 1 << 20)  # compression follows the latest
+        self.assertEqual(wd.gate_rate('spark'), 1 << 20)  # and one slow move holds the gate for the next two
+        with mock.patch.object(wd, '_copying', dict(wd._copying, sent=400 << 20, spans=[(0, 10)])):
+            wd.record_rate('spark')
+        self.assertEqual((wd.rate('spark'), wd.gate_rate('spark')), (40 << 20, 1 << 20))
+
     def test_small_copies_keep_the_last_rate(self):
         self.big_session(mb=0)
         self.assertEqual(wd.go(self.cfg, ['t1'], hc=self.hc), 0)
