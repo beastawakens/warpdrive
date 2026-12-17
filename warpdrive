@@ -2565,7 +2565,7 @@ def go(cfg, terminals=None, all_=False, trigger='manual', hc=None, states=None, 
         raise crash
     if ok:
         # A session that arrives without some of its files must not read as a clean success.
-        nc = list(dict.fromkeys(p for s in ok for p in s['not_copied']))
+        nc = list(dict.fromkeys(p for s in ok for p in s.get('not_copied', [])))
         dirs = sum(map(os.path.isdir, nc))
         left = ' and '.join(f'{n} {w}{"s" if n != 1 else ""}'
                             for n, w in ((dirs, 'folder'), (len(nc) - dirs, 'file')) if n)
