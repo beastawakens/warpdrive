@@ -115,6 +115,7 @@ string-mapping the local slug (cwd under a symlinked directory resolves elsewher
   "large_copy_mb": 100,
   "keep_remotes_awake": true,
   "space_remotes": {"gpu": ["spark"]},
+  "space_limits": {"data": {"max_plain_dir_mb": 2000, "max_ignored_file_mb": 50}},
   "checkpoint_every": 15
 }
 ```
@@ -149,6 +150,19 @@ the remote, the agent runs as before. It must be true or false.
 shares that space, those remotes are tried first; the rest of `remotes` follows, so a move still lands
 somewhere when none of the space's remotes are ready. A remote that already holds some of the batch's work
 still goes first of all. Spaces not listed, and moves that span several spaces, use the global order.
+
+`space_limits` maps a Herdr space name to its own `max_plain_dir_mb` and `max_ignored_file_mb`, so one
+large project does not force bigger limits on every other. Either key may be given alone; a key not given,
+a space not listed and a session with no space use the global value. Each value must be a number of
+megabytes above 0. The limits are the moved session's: its space decides whether its folder and its plain-dir
+files go (steps 3 and 5). A repo copies once for the whole batch (step 4), so it takes the largest value of
+each limit among the batch's sessions that use it: its one remote copy serves them all, and none should miss a
+file another may need. The numbers a repo went with are kept in repos.json and back asks the remote with those
+same numbers, so a config edit while it is away, or a session that failed to move, cannot make back skip
+edits to a file that went. A plain dir comes back with its session's space limits. A repo already away is not
+copied again when a session from a space with higher limits joins it: bring it back first. A message about
+something left behind for its size names the setting to raise, for example "raise max_ignored_file_mb, or
+set it per space under space_limits".
 
 `checkpoint_every` (default 15 minutes; 0 turns it off): see Checkpoints below. It must be a number, 0 or more.
 
@@ -351,7 +365,7 @@ that remote, its sessions stay there, and it exits 1.
      notebook_path, and `cd <path>` in Bash commands). Keep those that exist. Cap at
      `max_repos_per_session` (cwd repo first, then most-mentioned) and say what was dropped.
    - plain dir: if the cwd is not inside a git repo, is not the home directory and is not a
-     mapped root such as ~/src, and is smaller than `max_plain_dir_mb` (excluding ignored
+     mapped root such as ~/src, and is smaller than `max_plain_dir_mb` (the session's space limit; excluding ignored
      junk like node_modules, .venv, target, dist, build), sync it as a plain dir; if it is over, say so.
 4. Sync each repo (once per batch; skip repos whose owner is already remote: the remote copy
    is newer and must not be overwritten). If such a repo changed here since it went, the session stays

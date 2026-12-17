@@ -1103,6 +1103,21 @@ class ProgressTests(Base):
         self.assertEqual(wd.load_config()['space_remotes'], {'api': ['spark']})
         self.assertIs(wd.load_config()['keep_remotes_awake'], True)
 
+    def test_config_checks_space_limits(self):
+        cfgp = wd.config_path()
+        base = json.loads(read(cfgp))
+        for bad in (['api'], {'api': 2000}, {'api': {'max_plain_dir_mb': '2000'}}, {'api': {'max_plain_dir_mb': 0}},
+                    {'api': {'max_ignored_file_mb': True}}, {'api': {'max_repos_per_session': 20}}):
+            write(cfgp, json.dumps(dict(base, space_limits=bad)))
+            with self.assertRaisesRegex(wd.WdError, 'space_limits'):
+                wd.load_config()
+        write(cfgp, json.dumps(dict(base, space_limits={'api': {'max_ignored_file_mb': 50}})))
+        cfg = wd.load_config()
+        self.assertEqual(wd.limits_for(cfg, ['api'])['max_ignored_file_mb'], 50)
+        self.assertEqual(wd.limits_for(cfg, ['api'])['max_plain_dir_mb'], 200)  # not given: the global one
+        self.assertEqual(wd.limits_for(cfg, [None])['max_ignored_file_mb'], 1)
+        self.assertEqual(wd.limits_for(cfg, ['web', 'api'])['max_ignored_file_mb'], 50)  # shared: the largest
+
     def test_config_checks_checkpoint_every(self):
         cfgp = wd.config_path()
         base = json.loads(read(cfgp))
@@ -2256,6 +2271,42 @@ class EndToEndTests(Base):
         self.assertIn(f'not copied: {notes}', sys.stdout.getvalue())
         self.assertEqual(wd.back(self.cfg, [SID], hc=self.hc), 0)
         self.assertNotIn('not_copied', wd.load_session(SID))
+
+    def test_space_limits_let_a_bigger_folder_through_for_that_space_only(self):
+        notes, other = os.path.join(self.work, 'notes'), os.path.join(self.work, 'other')
+        for d in (notes, other):
+            for i in range(3):
+                write(os.path.join(d, f'part{i}.bin'), b'x' * 800_000)  # 2.4 MB in all, each under 1 MB
+        self.claude_session(notes, working=False)
+        self.claude_session(other, working=False, sid=self.SID2, term='t2')
+        self.hc.terms['t1']['where'], self.hc.terms['t2']['where'] = 'data / a', 'web / b'
+        self.cfg.update(max_plain_dir_mb=1, space_limits={'data': {'max_plain_dir_mb': 5}})
+        self.assertEqual(wd.go(self.cfg, ['t1', 't2'], hc=self.hc), 0)
+        self.assertEqual(sorted(os.listdir(self.mirror_of(notes))), ['part0.bin', 'part1.bin', 'part2.bin'])
+        self.assertFalse(os.path.exists(os.path.join(self.mirror_of(other), 'part0.bin')))
+        self.assertEqual(wd.load_session(SID)['not_copied'], [])
+        self.assertEqual(wd.load_session(self.SID2)['not_copied'], [other])
+        self.assertIn(f'{other} is over max_plain_dir_mb (1 MB); not copied; raise max_plain_dir_mb, or set it per '
+                      'space under space_limits', sys.stdout.getvalue())
+
+    def test_space_limits_let_a_bigger_ignored_file_through_and_back(self):
+        proj, web = self.make_repo('proj'), self.make_repo('web')
+        for r in (proj, web):
+            write(os.path.join(r, 'big.bin'), b'x' * 1_500_000)  # over the global max_ignored_file_mb (1)
+        self.claude_session(proj, working=False)
+        self.claude_session(web, working=False, sid=self.SID2, term='t2')
+        self.hc.terms['t1']['where'], self.hc.terms['t2']['where'] = 'data / a', 'web / b'
+        self.cfg['space_limits'] = {'data': {'max_ignored_file_mb': 2}}
+        self.assertEqual(wd.go(self.cfg, ['t1', 't2'], hc=self.hc), 0)
+        self.assertTrue(os.path.exists(os.path.join(self.mirror_of(proj), 'big.bin')))
+        self.assertFalse(os.path.exists(os.path.join(self.mirror_of(web), 'big.bin')))
+        self.assertEqual(wd.load_session(self.SID2)['not_copied'], [os.path.join(web, 'big.bin')])
+        self.assertIn(f'{web}: ignored files not copied: big.bin (over 1 MB); raise max_ignored_file_mb, or set it '
+                      'per space under space_limits', sys.stdout.getvalue())
+        # Back reads the remote with the limits the repo went with, so an edit to the big file comes home.
+        write(os.path.join(self.mirror_of(proj), 'big.bin'), b'y' * 1_500_000)
+        self.assertEqual(wd.back(self.cfg, [SID], hc=self.hc), 0)
+        self.assertEqual(read(os.path.join(proj, 'big.bin')), b'y' * 1_500_000)
 
     def test_go_counts_a_big_ignored_file_but_not_regenerable_ones(self):
         proj = self.make_repo('proj')

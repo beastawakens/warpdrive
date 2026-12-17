@@ -4,6 +4,14 @@ All notable changes to warpdrive are in this file. The format follows [Keep a Ch
 
 ## [Unreleased]
 
+### Added
+
+- `space_limits` in the config sets `max_plain_dir_mb` and `max_ignored_file_mb` for one Herdr space, for example `"space_limits": {"data": {"max_plain_dir_mb": 2000, "max_ignored_file_mb": 50}}`. A large project no longer forces bigger limits on everything else. Either key may be given alone; anything not set, and sessions with no space, use the global values. A repo shared by sessions from several spaces in one move takes the largest limit among them.
+
+### Changed
+
+- When a move leaves a folder or file behind for its size, the message now names the setting that would let it through, for example "raise max_ignored_file_mb, or set it per space under space_limits".
+
 ## [0.17.0] - 2026-12-17
 
 ### Added
