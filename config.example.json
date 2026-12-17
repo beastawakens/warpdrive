@@ -68,5 +68,11 @@
   "remote_space": "{space}",
   "stay_if_used_remotely": true,
   "hold_shows_status": false,
-  "large_copy_mb": 100
+  "large_copy_mb": 100,
+  "space_limits": {
+    "data": {
+      "max_plain_dir_mb": 2000,
+      "max_ignored_file_mb": 50
+    }
+  }
 }
