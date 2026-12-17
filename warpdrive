@@ -46,6 +46,9 @@ REGENERABLE = ['node_modules', '.venv', 'venv', '__pycache__', '.pytest_cache', 
 HOLD_START_WAIT = 5  # back: seconds to let the shell start the "warpdrive hold" that go typed
 EXIT_RETRY = 3  # lid open: the remote was not reachable; the menu bar app runs it again later
 NET_TIMEOUT = 900  # backstop for one ssh, rsync or git transfer; ServerAlive catches a dead link sooner
+# rsync exits a second try can fix: socket I/O (10), protocol stream (12), timeouts (30, 35), ssh lost the link (255).
+RSYNC_TRANSIENT = {10, 12, 30, 35, 255}
+RSYNC_RETRY_WAIT = 2  # seconds before that one retry
 LID_HOLD = 28  # seconds the app holds sleep for a lid command: keep equal to onPower in app/WarpDrive.swift
 # Lid gate, until a move to the remote is measured (rates.json "moves"): seconds for settle, plan and remote start
 # (launch, 1-2.4 s, runs in parallel); per session (finish_local runs one after another, 6.3-7.1 s); per repo or
@@ -509,10 +512,17 @@ class Remote:
         z = ['-z', f'--compress-level={COMPRESS_LEVEL}'] if self.compress else []
         # Errors name what was copied: the command cut at 120 characters never got past the ssh options.
         what = f'copying {no_creds(args[-2])} to {no_creds(args[-1])}'
-        try:
-            p = run(['rsync', *e, *z, *args], check=False, timeout=NET_TIMEOUT)
-        except WdError:
-            raise WdError(f'{what}: no answer after {NET_TIMEOUT} s')
+
+        def once():
+            try:
+                return run(['rsync', *e, *z, *args], check=False, timeout=NET_TIMEOUT)
+            except WdError:
+                raise WdError(f'{what}: no answer after {NET_TIMEOUT} s')
+        p = once()
+        if p.returncode in RSYNC_TRANSIENT:  # one dropped link must not roll back a whole move; a copy is safe to repeat
+            log(f'{what} failed (rsync exit {p.returncode}); trying once more in {RSYNC_RETRY_WAIT} s')
+            time.sleep(RSYNC_RETRY_WAIT)
+            p = once()
         if p.returncode != 0:
             lines = (p.stderr or p.stdout or '').strip().splitlines()
             raise WdError(f'{what} failed: {no_creds(lines[-1]) if lines else "exit %d" % p.returncode}')
@@ -1741,7 +1751,7 @@ def extract_paths(session_file, prefixes):
     return out
 
 
-def plain_dir_ok(cfg, d):
+def plain_dir_ok(cfg, d, skipped):
     pm = cfg['path_map']
     if d == expand('~') or any(d == l for l, _ in pm) or not map_path(d, pm) or not os.path.isdir(d):
         return False
@@ -1752,6 +1762,7 @@ def plain_dir_ok(cfg, d):
         total += os.lstat(os.path.join(d, rel)).st_size
         if total > cap:
             say(f'{d} is over max_plain_dir_mb ({cfg["max_plain_dir_mb"]} MB); not copied')
+            skipped.append(d)
             return False
     return True
 
@@ -1782,10 +1793,12 @@ def plan(cfg, s):
     repos = ([cwd_root] if cwd_root else []) + sorted((r for r in counts if r != cwd_root),
                                                       key=lambda r: (-counts[r], r))
     cap = cfg['max_repos_per_session']
+    s['not_copied'] = []  # what the session may need and will not find there: go's summary and status say so
     if len(repos) > cap:
-        log(f'{s["id"][:8]}: over max_repos_per_session, not syncing {", ".join(repos[cap:])}')
+        say(f'{s["id"][:8]}: over max_repos_per_session ({cap}); not syncing {", ".join(repos[cap:])}')
+        s['not_copied'] += repos[cap:]
     s['repos'] = repos[:cap]
-    s['plain_dirs'] = [cwd] if not cwd_top and plain_dir_ok(cfg, cwd) else []
+    s['plain_dirs'] = [cwd] if not cwd_top and plain_dir_ok(cfg, cwd, s['not_copied']) else []
 
 
 # ---------------------------------------------------------------- go 4-7
@@ -1800,6 +1813,18 @@ def local_excludes(root):
             with open(p, errors='surrogateescape') as f:
                 text += f'# from {p}\n' + f.read().rstrip('\n') + '\n'
     return text
+
+
+def report_dropped(root, dropped, what):
+    """Say which files were left out for their size, as the remote cannot make them again; only log the rest
+    (regenerable, or a repo of their own). Returns the paths of the ones said."""
+    big = [x for x in dropped if re.search(r' \(over (the )?\d+ MB( total)?\)$', x)]
+    if big:
+        say(f'{root}: {what} not copied: {", ".join(big)}')
+    rest = [x for x in dropped if x not in big]
+    if rest:
+        log(f'{root}: {what} not copied (regenerable, or a repo of their own): {", ".join(rest)}')
+    return [os.path.join(root, x.rsplit(' (over ', 1)[0]) for x in big]
 
 
 def ignored_payload(cfg):
@@ -1834,15 +1859,14 @@ def sync_repo(cfg, remote, hc, root):
     remote.run(['checkout', rpath, '--head', snap['head'] or '', '--branch', snap['branch'] or '',
                 '--worktree', snap['worktree'], '--index', snap['index']], local_excludes(root))
     files, dropped = ignored_manifest(root, cfg['regenerable'], cfg['max_ignored_file_mb'], cfg['max_plain_dir_mb'])
-    if dropped:
-        log(f'{root}: ignored files not copied (regenerable, too big, or a repo of their own): {", ".join(dropped)}')
+    big = report_dropped(root, dropped, 'ignored files')
     theirs = remote.json(['ignored', rpath], ignored_payload(cfg))['files']
     push_counted(cfg, remote, root, root, files, theirs, rpath)
     files = with_stale(files, theirs)
     deps = start_deps(cfg, hc, rpath) if cfg['install_deps'] else None
     lap(f'go: synced {root}', t0)
     return {'remote_path': rpath, 'baseline': snap, 'owner': 'remote', 'ignored': files,
-            'deps_terminal': deps}
+            'deps_terminal': deps, 'not_copied': big}
 
 
 def start_deps(cfg, hc, rpath):
@@ -1857,10 +1881,12 @@ def start_deps(cfg, hc, rpath):
     return qualify(m, info['address'])
 
 
-def sync_plain(cfg, remote, d):
+def sync_plain(cfg, remote, d, skipped=None):
+    """skipped: a list to add the files left out for their size to."""
     files, dropped = dir_manifest(d, cfg['regenerable'], cfg['max_ignored_file_mb'])
-    if dropped:
-        log(f'{d}: not copied (too big, or a repo of their own): {", ".join(dropped)}')
+    big = report_dropped(d, dropped, 'files')
+    if skipped is not None:
+        skipped += big
     rd = map_path(d, cfg['path_map'])
     remote.run(['mkdir', rd])
     theirs = remote.json(['manifest', rd], ignored_payload(cfg))['files']
@@ -2325,6 +2351,7 @@ def go(cfg, terminals=None, all_=False, trigger='manual', hc=None, states=None, 
     def stays(s, e):
         s['owner'], s['remote_terminal'] = 'local', None
         event(s, f'handover failed: {e}')
+        s.pop('not_copied', None)  # status shows it only for a session away
         save_session(s)
         notify(cfg, f'{s["id"][:8]} stays here: {e}')
     if trigger == 'lid' and sessions:
@@ -2391,8 +2418,14 @@ def go(cfg, terminals=None, all_=False, trigger='manual', hc=None, states=None, 
         try:
             moved = [r for r in s['repos'] if held_remotely(r) and not same_state(r, snapshot(r), repos[r]['baseline'])]
             if moved:
-                raise WdError(f'{moved[0]} changed here while another session still has it on {name}; '
-                              'bring that session back first')
+                held = [x for x in map(load_session, repos[moved[0]].get('sessions', []))
+                        if x and x.get('owner') == 'remote']
+                who = ', '.join(f'{x["id"][:8]} ({x.get("agent")}' + (f', space {x["space"]}' if x.get('space') else '')
+                                + ')' for x in held)
+                one = len(held) == 1
+                raise WdError(f'{moved[0]} changed here while session{"" if one else "s"} {who} still '
+                              f'{"has" if one else "have"} it on {name}; bring {"it" if one else "them"} back first: '
+                              f'warpdrive back {" ".join(x["id"][:8] for x in held)}')
         except Exception as e:
             failed.append((s, e))
             sessions.remove(s)
@@ -2419,7 +2452,8 @@ def go(cfg, terminals=None, all_=False, trigger='manual', hc=None, states=None, 
         if bad:
             raise WdError(f'{bad[0]}: {repo_err[bad[0]]}')
         t = time.time()
-        s['plain_manifests'] = {d: sync_plain(cfg, remote, d) for d in s['plain_dirs']}
+        s['not_copied'] += [p for r in s['repos'] if r in synced for p in synced[r]['not_copied']]
+        s['plain_manifests'] = {d: sync_plain(cfg, remote, d, s['not_copied']) for d in s['plain_dirs']}
         place_session(cfg, remote, s)
         s['deps_terminals'] = [synced[r]['deps_terminal'] for r in s['repos']
                                if r in synced and synced[r].get('deps_terminal')]
@@ -2454,6 +2488,7 @@ def go(cfg, terminals=None, all_=False, trigger='manual', hc=None, states=None, 
                 users |= set(entry.get('sessions', []))
             out[r] = dict(entry, owner='remote', sessions=sorted(users))
             out[r].pop('deps_terminal', None)
+            out[r].pop('not_copied', None)
         return out
 
     # repos.json goes to disk before any local agent stops: back needs it to bring the work home.
@@ -2533,8 +2568,14 @@ def go(cfg, terminals=None, all_=False, trigger='manual', hc=None, states=None, 
     if crash:
         raise crash
     if ok:
+        # A session that arrives without some of its files must not read as a clean success.
+        nc = list(dict.fromkeys(p for s in ok for p in s.get('not_copied', [])))
+        dirs = sum(map(os.path.isdir, nc))
+        left = ' and '.join(f'{n} {w}{"s" if n != 1 else ""}'
+                            for n, w in ((dirs, 'folder'), (len(nc) - dirs, 'file')) if n)
         notify(cfg, f'Moved {len(ok)} session{"s" if len(ok) != 1 else ""} to {name}'
-                    + (f' ({", ".join(n for n, _ in skipped_remotes)} not ready)' if skipped_remotes else ''))
+                    + (f' ({", ".join(n for n, _ in skipped_remotes)} not ready)' if skipped_remotes else '')
+                    + (f'; {left} not copied (see warpdrive status)' if left else ''))
     return 1 if failed or (skipped and not all_) else 0
 
 
@@ -2892,6 +2933,7 @@ def back_from(cfg, sessions, trigger, hc):
             fail(s, e)
             continue
         s.update(owner='local', returned_at=now_iso())  # 5
+        s.pop('not_copied', None)
         if s.pop('remote_was_working', False):
             s['resume_prompt'] = (f'warpdrive brought this session back from {name} to {local_name()} while you '
                                   'were working. Files and git state are as you left them. Carry on where you left off.')
@@ -3123,6 +3165,8 @@ def status(cfg, as_json):
         print(f'{s["id"][:8]}  {s["agent"]:<11} {s.get("owner", "?"):<6} {remote_name(cfg, s):<10} '
               f'{s.get("local_terminal") or "-":<6} '
               f'{s.get("remote_terminal") or "-":<12} {s.get("local_cwd")}')
+        if s.get('owner') == 'remote' and s.get('not_copied'):
+            print(f'          not copied: {", ".join(s["not_copied"])}')
     return 0
 
 

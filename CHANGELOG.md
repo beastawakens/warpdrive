@@ -8,6 +8,12 @@ All notable changes to warpdrive are in this file. The format follows [Keep a Ch
 
 - warpdrive adds `/usr/bin`, `/bin`, `/usr/sbin` and `/sbin` to the end of its PATH when the shell that started it lacks them, so tools such as `lsof` are found.
 - A missing tool now ends a command with `<tool>: not found on PATH` instead of a Python traceback.
+- A copy that loses its connection part-way, such as rsync's "unexpected end of file" or an ssh connect timeout, is tried once more after 2 seconds instead of rolling the whole move back. Errors a second try cannot fix, such as a missing file, still fail at once.
+
+### Changed
+
+- A move that leaves something behind no longer reads as a plain success. When a folder is over `max_plain_dir_mb`, an ignored file is over `max_ignored_file_mb`, or a session uses more repos than `max_repos_per_session`, the last line and the desktop notification end with, for example, "1 folder not copied (see warpdrive status)". `warpdrive status` lists what was left behind while the session is away, and `status --json` has it in a new `not_copied` field. Regenerable folders such as `node_modules` still go unmentioned.
+- When a move stops because a repo changed on the Mac while another session still has it on the remote, the message now names that session (short id, agent and Herdr space) and gives the command that brings it back, such as `warpdrive back 1a2b3c4d`.
 
 ## [0.16.0] - 2026-12-15
 

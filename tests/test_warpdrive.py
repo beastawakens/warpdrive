@@ -209,6 +209,9 @@ class Base(unittest.TestCase):
         p = mock.patch.object(wd, 'HOLD_START_WAIT', 0)  # no hold ever starts here: waiting for one only costs time
         p.start()
         self.addCleanup(p.stop)
+        p = mock.patch.object(wd, 'RSYNC_RETRY_WAIT', 0)
+        p.start()
+        self.addCleanup(p.stop)
         cfg = {'remote': {'name': 'spark', 'ssh': 'local', 'hc_machine': 'spark', 'local_home': self.rhome},
                'path_map': [[self.work, self.mirror]],
                'accounts': [{'name': 'default', 'local_dir': '~/.claude', 'local_json': '~/.claude.json'},
@@ -2172,10 +2175,40 @@ class EndToEndTests(Base):
         self.claude_session(proj, working=False)
         self.assertEqual(wd.go(self.cfg, ['t1'], hc=self.hc), 0)
         write(os.path.join(proj, 'a.txt'), 'edited here meanwhile\n')
+        wd.save_session(dict(wd.load_session(SID), space='main'))
         agent2, _ = self.claude_session(proj, working=False, sid=self.SID2, term='t2')
         self.assertEqual(wd.go(self.cfg, ['t2'], hc=self.hc), 1)
-        self.assertEqual(wd.load_session(self.SID2)['owner'], 'local')
+        s = wd.load_session(self.SID2)
+        self.assertEqual(s['owner'], 'local')
+        self.assertIn(f'{proj} changed here while session {SID[:8]} (claude-code, space main) still has it on spark; '
+                      f'bring it back first: warpdrive back {SID[:8]}', s['history'][-1]['event'])
         self.assertIsNone(agent2.poll())
+
+    def test_go_says_a_folder_over_max_plain_dir_mb_was_not_copied(self):
+        notes = os.path.join(self.work, 'notes')
+        write(os.path.join(notes, 'data.bin'), b'x' * (2 << 20))
+        self.claude_session(notes, working=False)
+        self.cfg['max_plain_dir_mb'] = 1
+        self.assertEqual(wd.go(self.cfg, ['t1'], hc=self.hc), 0)
+        self.assertIn('Moved 1 session to spark; 1 folder not copied (see warpdrive status)', sys.stdout.getvalue())
+        self.assertEqual(wd.load_session(SID)['not_copied'], [notes])
+        wd.status(self.cfg, False)
+        self.assertIn(f'not copied: {notes}', sys.stdout.getvalue())
+        self.assertEqual(wd.back(self.cfg, [SID], hc=self.hc), 0)
+        self.assertNotIn('not_copied', wd.load_session(SID))
+
+    def test_go_counts_a_big_ignored_file_but_not_regenerable_ones(self):
+        proj = self.make_repo('proj')
+        write(os.path.join(proj, 'big.bin'), b'x' * (1024 * 1024 + 1))
+        write(os.path.join(proj, 'node_modules/dep/index.js'), 'regenerable\n')
+        self.claude_session(proj, working=False)
+        self.assertEqual(wd.go(self.cfg, ['t1'], hc=self.hc), 0)
+        out = sys.stdout.getvalue()
+        self.assertIn(f'{proj}: ignored files not copied: big.bin (over 1 MB)', out)
+        self.assertNotIn('node_modules', out)
+        self.assertIn('Moved 1 session to spark; 1 file not copied (see warpdrive status)', out)
+        self.assertEqual(wd.load_session(SID)['not_copied'], [os.path.join(proj, 'big.bin')])
+        self.assertNotIn('not_copied', wd.load_repos()[proj])
 
     def test_go_and_back_update_the_remote_first(self):
         proj = self.make_repo('proj')
@@ -3267,6 +3300,27 @@ class TrustTests(Base):
         with mock.patch.dict(os.environ, {'PATH': self.tmp}):
             with self.assertRaisesRegex(wd.HcError, 'hc not found'):
                 wd.Hc().get('t1')
+
+    def rsync_exits(self, *codes):
+        """Remote.rsync with rsync exiting with codes in turn; returns the rsync calls."""
+        calls = []
+
+        def run(cmd, **kw):
+            calls.append(cmd)
+            return subprocess.CompletedProcess(cmd, codes[len(calls) - 1], '', 'rsync: connection unexpectedly closed')
+        with mock.patch.object(wd, 'run', run):
+            self.remote.rsync(['-t', 'src', 'dst'])
+        return calls
+
+    def test_rsync_retries_once_when_the_link_drops(self):
+        self.assertEqual(len(self.rsync_exits(12, 0)), 2)
+        self.assertIn('trying once more', read(os.path.join(wd.state_dir(), 'warpdrive.log')).decode())
+        with self.assertRaisesRegex(wd.WdError, 'copying src to dst failed: rsync: connection unexpectedly closed'):
+            self.rsync_exits(255, 255)  # only once
+
+    def test_rsync_does_not_retry_what_a_retry_cannot_fix(self):
+        with self.assertRaisesRegex(wd.WdError, 'copying src to dst failed'):
+            self.rsync_exits(23, 0)  # partial transfer: a missing or unreadable file fails again
 
     def test_rsync_paths_with_spaces_and_quotes(self):
         bin_dir = os.path.join(self.tmp, 'bin')
