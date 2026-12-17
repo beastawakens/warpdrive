@@ -203,6 +203,10 @@ def run(cmd, cwd=None, env=None, input=None, check=True, timeout=None):
         p = subprocess.run(cmd, cwd=cwd, env=full_env, capture_output=True, text=True, timeout=timeout, **extra)
     except subprocess.TimeoutExpired:
         raise WdError(f'{shown}: no answer after {timeout} s')
+    except FileNotFoundError as e:
+        if e.filename != cmd[0]:  # a missing cwd also lands here
+            raise
+        raise WdError(f'{cmd[0]}: not found on PATH')
     if check and p.returncode != 0:
         lines = (p.stderr or p.stdout or '').strip().splitlines()
         raise WdError(f'{shown}: {no_creds(lines[-1]) if lines else "exit %d" % p.returncode}')
@@ -1657,7 +1661,7 @@ def resolve_codex(info):
     for p in [pid] + descendants(pid):
         try:
             out = run(['lsof', '-p', str(p), '-Fn'], check=False).stdout
-        except OSError:
+        except WdError:
             break  # no lsof on this shell's PATH; the daemon/mtime/index path below still resolves it
         for line in out.splitlines():
             if line.startswith(prefixes) and UUID_RX.search(line) and '/rollout-' in line:
@@ -4212,6 +4216,9 @@ def r_doctor(a):
 # ---------------------------------------------------------------- command line
 
 def main(argv=None):
+    # A launching shell (a Codex or Herdr pane) may drop /usr/sbin, where lsof lives: append what is missing.
+    have = [d for d in os.environ.get('PATH', '').split(os.pathsep) if d]  # an empty entry would mean the cwd
+    os.environ['PATH'] = os.pathsep.join(have + [d for d in ('/usr/bin', '/bin', '/usr/sbin', '/sbin') if d not in have])
     started = time.time()  # the lid gate counts the time spent waiting for the lock too
     p = argparse.ArgumentParser(prog='warpdrive', description='Hand running coding agents to another machine and back.')
     p.add_argument('--version', action='version', version=VERSION)

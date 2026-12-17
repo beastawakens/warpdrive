@@ -2059,6 +2059,16 @@ class EndToEndTests(Base):
         with self.assertRaisesRegex(wd.WdError, 'cannot tell which Codex rollout'):
             wd.resolve(self.cfg, self.hc, 't1')
 
+    def test_main_appends_missing_system_dirs_to_path(self):
+        with mock.patch.dict(os.environ, {'PATH': '/opt/x:/bin'}):
+            with self.assertRaises(SystemExit):
+                wd.main(['--version'])
+            self.assertEqual(os.environ['PATH'], '/opt/x:/bin:/usr/bin:/usr/sbin:/sbin')
+
+    def test_run_names_a_missing_tool_instead_of_a_traceback(self):
+        with self.assertRaisesRegex(wd.WdError, 'no-such-tool-xyz: not found on PATH'):
+            wd.run(['no-such-tool-xyz'])
+
     def test_codex_resolves_when_lsof_is_not_on_path(self):
         # The shell that launched the move may lack /usr/sbin; a missing lsof must not crash resolve.
         proj = self.make_repo('proj')
@@ -2068,14 +2078,14 @@ class EndToEndTests(Base):
         write(roll, json.dumps({'type': 'session_meta', 'payload': {'id': CODEX_ID, 'cwd': proj}}) + '\n')
         self.hc.add('t1', pid=999999, foreground={'pid': agent.pid, 'cwd': proj}, cwd=proj,
                     status={'app': 'codex', 'state': 'idle'})
-        real_run = wd.run
+        real_sub = subprocess.run
 
         def no_lsof(cmd, *a, **k):
             if cmd and cmd[0] == 'lsof':
                 raise FileNotFoundError(2, 'No such file or directory', 'lsof')
-            return real_run(cmd, *a, **k)
+            return real_sub(cmd, *a, **k)
 
-        with mock.patch.object(wd, 'run', side_effect=no_lsof):
+        with mock.patch.object(subprocess, 'run', side_effect=no_lsof):
             s = wd.resolve(self.cfg, self.hc, 't1')
         self.assertEqual(s['id'], CODEX_ID)
         self.assertEqual(s['local_session_file'], roll)
