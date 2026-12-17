@@ -54,6 +54,7 @@ LID_HOLD = 28  # seconds the app holds sleep for a lid command: keep equal to on
 # (launch, 1-2.4 s, runs in parallel); per session (finish_local runs one after another, 6.3-7.1 s); per repo or
 # folder the batch runs in, or ran in on its last move. Guesses from relay moves on 1 and 2 Dec.
 GATE_START, GATE_SESSION, GATE_PLACE = 5, 7, 3
+START_WAIT = 15  # seconds a remote agent has to show it is running after launch
 SETTLE_MAX = 5.0  # seconds go waits at most for an interrupted agent's session file to stop growing
 # shortcut: a DERP relay's rate (0.57 MB/s measured) until a move or back to that remote is measured; a fast
 # remote's first lid move may stay here for it, so measure at install time if that bites.
@@ -2092,7 +2093,15 @@ def launch(cfg, hc, s, deps):
                    '--cwd', s['remote_cwd'], *labels, remote_cmd(args)])
     t = qualify(m, info['address'])
     s['remote_terminal'] = t
-    deadline = time.time() + 15
+    wait_started(cfg, hc, t)
+    if cfg['checkpoint_every'] > 0:
+        start_checkpoint(cfg, hc, s)
+
+
+def wait_started(cfg, hc, t):
+    """Wait for the agent just started in t to come up; start_failed if it ends, errs or stops at a dialog.
+    The caller removes t on failure."""
+    deadline = time.time() + START_WAIT
     while True:
         info = hc.get(t)
         if not info or info.get('state') != 'live':
@@ -2105,10 +2114,8 @@ def launch(cfg, hc, s, deps):
         if st.get('app') in cfg['agents'] and st.get('state') in ('idle', 'working', 'done'):
             break
         if time.time() > deadline:
-            start_failed(hc, t, 'showed no running agent within 15 s')
+            start_failed(hc, t, f'showed no running agent within {START_WAIT} s')
         time.sleep(0.5)
-    if cfg['checkpoint_every'] > 0:
-        start_checkpoint(cfg, hc, s)
 
 
 def start_checkpoint(cfg, hc, s):
@@ -2141,14 +2148,18 @@ def stop_checkpoint(hc, s):
 
 def start_failed(hc, t, why):
     """Log the screen of a remote agent that did not start: the rollback removes its terminal."""
+    screen = ''
     try:
         lines = [l.rstrip() for l in hc.read(t).splitlines() if l.strip()]
-        log(f'{t} {why}; its screen:\n' + '\n'.join(lines[-30:]))
+        screen = '\n'.join(lines[-30:])
+        log(f'{t} {why}; its screen:\n' + screen)
         where = 'its screen is in the warpdrive log'
     except WdError as e:
         log(f'{t} {why}; could not read its screen: {e}')
         where = 'see the warpdrive log'
-    raise WdError(f'{t} {why}; {where}')
+    err = WdError(f'{t} {why}; {where}')
+    err.screen = screen  # doctor --launch prints it
+    raise err
 
 
 def finish_local(hc, s):
@@ -3709,7 +3720,7 @@ def config_programs(cfg):
     return sorted(progs)
 
 
-def doctor(cfg, hc=None, only=None):
+def doctor(cfg, hc=None, only=None, launch=False):
     hc = hc or HC
     bad = 0
 
@@ -3731,7 +3742,12 @@ def doctor(cfg, hc=None, only=None):
     for v, remote in zip(views, remotes):
         if len(views) > 1:
             print(f'== {remote.name}')
-        doctor_remote(v, remote, ms, check)
+        r = doctor_remote(v, remote, ms, check)
+        if launch and r and r['version'] == VERSION:  # an older remote launch cannot start a fresh session
+            probe_launch(v, remote, hc, r['versions'], check)
+        elif launch and r:
+            check(False, f'{remote.name} can run the launch check (its warpdrive is {r["version"]}, not {VERSION})',
+                  'warpdrive setup-remote', warn=True)
     if sys.platform == 'darwin' and not all(r.local for r in remotes):
         lw = expand('~/Applications/WarpDrive.app/Contents/MacOS/WarpDrive')
         p = run([lw, '--print'], check=False) if os.access(lw, os.X_OK) else None
@@ -3741,6 +3757,9 @@ def doctor(cfg, hc=None, only=None):
     stale = herdr_mod_stale()
     if stale is not None:  # only once someone installed it
         check(not stale, 'Herdr mod matches this warpdrive', 'warpdrive herdr-mod install', warn=True)
+    if not launch:
+        print('hint: warpdrive doctor --launch also starts each agent on the remote, as a move does, '
+              'to catch a prompt that would stop it')
     return 1 if bad else 0
 
 
@@ -3778,6 +3797,42 @@ def doctor_remote(cfg, remote, ms, check):
               f'on {remote.name}: CLAUDE_CONFIG_DIR=... claude auth login, or claude-token')
     check(not r['missing'], f'{remote.name} has every program your hooks and MCP servers run'
           + (f' (missing: {", ".join(r["missing"])})' if r['missing'] else ''), 'install them there', warn=True)
+    return r
+
+
+PROBE_DIR = STATE_REL + '/probe'  # one fixed folder, so pre-trusting it adds one entry, not one per run
+
+
+def probe_launch(cfg, remote, hc, versions, check):
+    """doctor --launch: start each agent installed on the remote as a fresh session, the way a move starts one,
+    and close it again. It never sends a prompt, so it costs no tokens."""
+    m = cfg['remote']['hc_machine']
+    folder = remote.expand(PROBE_DIR)
+    for agent, prog in (('claude-code', 'claude'), ('codex', 'codex')):
+        if agent not in cfg['agents'] or not versions.get(prog):
+            continue
+        a = cfg['accounts'][0]
+        args, t = ['launch', '--agent', agent, '--account', a['name']], None
+        try:
+            rreal = remote.run(['realpath', folder]).strip()  # makes the folder too
+            if agent == 'claude-code':
+                remote.run(['trust', a['remote_json'], rreal])  # as place_session does for a move
+                args += ['--config-dir', a['remote_dir']]
+            info = hc.run(['--on', m, '--bg', '--name', 'wd-probe-' + prog, '--outlive-parent', '--no-parent',
+                           '--cwd', rreal, remote_cmd(args)])
+            t = qualify(m, info['address'])
+            wait_started(cfg, hc, t)
+            check(True, f'{prog} starts cleanly on {remote.name}')
+        except WdError as e:
+            screen = ''.join('\n      | ' + l for l in getattr(e, 'screen', '').splitlines())
+            check(False, f'{prog} starts cleanly on {remote.name} ({e}){screen}',
+                  f'ssh {remote.ssh}, run {prog} in {folder} and answer what it asks; a move stops there too')
+        finally:
+            if t:
+                try:
+                    kill_remote(hc, t)
+                except WdError as e:
+                    check(False, f'{t} closed after the {prog} check ({e})', f'hc kill {t}')
 
 
 def for_each_remote(cfg, only, fn):
@@ -4141,14 +4196,22 @@ def trust_codex_folder(path):
         pass
 
 
+def agent_argv(agent, sid=None):
+    """The agent's command line on the remote: resume sid, or with no sid a fresh session (doctor --launch)."""
+    if agent == 'codex':
+        # --dangerously-bypass-hook-trust: Codex 0.177's hooks flag lives on the shared app-server daemon,
+        # so '--disable hooks' would stop to ask to restart it for every client. This keeps hooks enabled
+        # (the remote's own plugin hooks) and only skips the trust review a headless start cannot answer.
+        # codex and codex resume both take it (codex --help and codex resume --help, 0.178).
+        return ['codex', 'resume', '--dangerously-bypass-hook-trust', sid] if sid else \
+            ['codex', '--dangerously-bypass-hook-trust']
+    return ['claude', '--resume', sid] if sid else ['claude']
+
+
 def r_launch(a):
-    # --dangerously-bypass-hook-trust: Codex 0.177's hooks flag lives on the shared app-server daemon,
-    # so '--disable hooks' would stop to ask to restart it for every client. This keeps hooks enabled
-    # (the remote's own plugin hooks) and only skips the trust review a resume here cannot answer.
     if a.agent == 'codex':
         trust_codex_folder(os.getcwd())  # so resume does not stop on Codex's folder-trust prompt
-    argv = (['codex', 'resume', '--dangerously-bypass-hook-trust', a.id] if a.agent == 'codex'
-            else ['claude', '--resume', a.id])
+    argv = agent_argv(a.agent, a.id)
     if a.prompt:
         argv.append(a.prompt)
     if a.keep_awake:
@@ -4278,8 +4341,10 @@ def main(argv=None):
     sp.add_argument('--remote')
     sp.add_argument('--hc-machine')
     only = {'metavar': 'NAME', 'help': 'only this remote (default: every one)'}
-    sp = cmd('doctor', lambda a: doctor(load_config(), only=a.remote), 'check both sides, print fixes')
+    sp = cmd('doctor', lambda a: doctor(load_config(), only=a.remote, launch=a.launch), 'check both sides, print fixes')
     sp.add_argument('--remote', **only)
+    sp.add_argument('--launch', action='store_true',
+                    help='also start each agent on the remote for a few seconds to check nothing stops it')
     sp = cmd('setup-remote', lambda a: for_each_remote(load_config(), a.remote, setup_remote),
              'idempotent remote setup', lock=True)
     sp.add_argument('--remote', **only)
@@ -4356,7 +4421,7 @@ def main(argv=None):
     rcmd('setup', r_setup)
     rcmd('doctor', r_doctor)
     rcmd('checkpoint', r_checkpoint, ('--id', {'required': True}), ('repos', {'nargs': '+'}))
-    rcmd('launch', r_launch, ('--agent', {'required': True}), ('--id', {'required': True}),
+    rcmd('launch', r_launch, ('--agent', {'required': True}), ('--id', {}),
          ('--account', {'default': 'default'}), ('--config-dir', {}), ('--prompt', {}),
          ('--keep-awake', {'action': 'store_true'}))
 

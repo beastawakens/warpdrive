@@ -167,7 +167,7 @@ List each Claude account in `accounts`. If you keep a setup token in the Keychai
 | Command | What it does |
 | --- | --- |
 | `warpdrive init [--remote SSH] [--hc-machine NAME]` | Writes a starter config, then runs doctor |
-| `warpdrive doctor [--remote NAME]` | Checks the Mac and each remote and prints a fix for each problem |
+| `warpdrive doctor [--remote NAME] [--launch]` | Checks the Mac and each remote and prints a fix for each problem. `--launch` also starts each agent on each remote for a few seconds, as a move does, to catch a prompt that would stop a move |
 | `warpdrive setup-remote [--remote NAME]` | Installs warpdrive on each remote and sets up folders, shell aliases, env.sh and tokens |
 | `warpdrive sync-config [--account NAME] [--remote NAME]` | Copies agent settings, hooks, skills, commands, memory and one-off consents to each remote, and has it install the same plugins from their marketplaces |
 | `warpdrive go [--all \| --space NAME \| TERMINAL...] [--to NAME]` | Hands sessions over to the first remote that is ready, or the one `--to` names. `--space` takes every agent terminal in that Herdr space |
