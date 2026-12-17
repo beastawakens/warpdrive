@@ -34,8 +34,10 @@ It needs `gh` logged in with push access to the tap.
 1. On GitHub, create a fine-grained personal access token. Give it only the `beastawakens/homebrew-tap` repository and the Contents permission, read and write.
 2. In the warpdrive repository, go to Settings, Secrets and variables, Actions, and add a secret named `TAP_TOKEN` with that token.
 
-## Install page
+## Agent canary
 
 A weekly canary workflow (`agent-canary.yml`) installs the latest Codex and Claude Code and fails when they drop a flag warpdrive launches them with.
+
+## Install page
 
 Pushes to `main` that touch `site/` or `scripts/get.sh` deploy the site to GitHub Pages. The workflow copies `scripts/get.sh` to `install.sh`, which is the file behind the `curl` one-liner. Pages must be set to deploy from GitHub Actions (Settings, Pages).

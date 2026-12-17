@@ -4217,7 +4217,7 @@ def r_doctor(a):
 
 def main(argv=None):
     # A launching shell (a Codex or Herdr pane) may drop /usr/sbin, where lsof lives: append what is missing.
-    have = os.environ.get('PATH', '').split(os.pathsep)
+    have = [d for d in os.environ.get('PATH', '').split(os.pathsep) if d]  # an empty entry would mean the cwd
     os.environ['PATH'] = os.pathsep.join(have + [d for d in ('/usr/bin', '/bin', '/usr/sbin', '/sbin') if d not in have])
     started = time.time()  # the lid gate counts the time spent waiting for the lock too
     p = argparse.ArgumentParser(prog='warpdrive', description='Hand running coding agents to another machine and back.')
