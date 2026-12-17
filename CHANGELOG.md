@@ -4,6 +4,10 @@ All notable changes to warpdrive are in this file. The format follows [Keep a Ch
 
 ## [Unreleased]
 
+### Added
+
+- The menu bar app shows what a move left behind. An away session with folders, files or repos not copied ends its menu line with "· 2 not copied", and its submenu lists the paths. `warpdrive list --json` has them in a new `not_copied` field on each `away` entry.
+
 ## [0.17.0] - 2026-12-17
 
 ### Added

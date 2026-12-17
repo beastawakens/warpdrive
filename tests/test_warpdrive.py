@@ -1954,13 +1954,22 @@ class EndToEndTests(Base):
         self.assertEqual(out['away'], [{
             'id': SID, 'agent': 'claude-code', 'account': 'default', 'space': 'daily', 'tab': 'infosec',
             'local_terminal': 't1', 'remote_terminal': rt, 'remote_status': 'idle',
-            'handed_at': wd.load_session(SID)['handed_at'], 'trigger': 'manual', 'cwd': proj, 'remote': 'spark'}])
+            'handed_at': wd.load_session(SID)['handed_at'], 'trigger': 'manual', 'cwd': proj, 'remote': 'spark',
+            'not_copied': []}])
         # t1 still shows claude-code in the fake, but its session is away; t3 runs no agent; t4 is ours
         self.assertEqual(out['here'], [{'space': 'daily', 'tab': 'pr-jump', 'terminal': 't2', 'agent': 'claude-code',
                                         'status': 'idle', 'cwd': proj}])
         self.assertIsNone(out['hc_error'])
         self.hc.terms[rt]['state'] = 'finished'
         self.assertIsNone(wd.listing(self.cfg, hc=self.hc)['away'][0]['remote_status'])
+
+    def test_list_gives_what_an_away_session_left_behind(self):
+        notes = os.path.join(self.work, 'notes')
+        write(os.path.join(notes, 'data.bin'), b'x' * (2 << 20))
+        self.claude_session(notes, working=False)
+        self.cfg['max_plain_dir_mb'] = 1
+        self.assertEqual(wd.go(self.cfg, ['t1'], hc=self.hc), 0)
+        self.assertEqual(wd.listing(self.cfg, hc=self.hc)['away'][0]['not_copied'], [notes])
 
     def test_list_without_hc_or_with_a_bad_session_file(self):
         proj = self.make_repo('proj')

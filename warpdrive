@@ -3153,7 +3153,7 @@ def listing(cfg, hc=None):
              'remote_terminal': s.get('remote_terminal'),
              'remote_status': (by_addr.get(s.get('remote_terminal')) or {}).get('status'),
              'handed_at': s.get('handed_at'), 'trigger': s.get('trigger'), 'cwd': s.get('local_cwd'),
-             'remote': remote_name(cfg, s)}
+             'remote': remote_name(cfg, s), 'not_copied': s.get('not_copied', [])}
             for s in rows if s.get('owner') == 'remote']
     here = [dict(zip(('space', 'tab'), split_where(t.get('where'))), terminal=t['address'], agent=t.get('agent'),
                  status=t.get('status'), cwd=t.get('cwd'))

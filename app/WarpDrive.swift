@@ -66,7 +66,7 @@ func lastLines(_ s: String, _ n: Int = 1) -> String {
 
 // ---- Data from `warpdrive list --json` and `warpdrive history --json` (shapes: DESIGN.md)
 
-struct Away { var id = "", space = "", tab = "", local = "", remote = "", status = "", machine = ""; var handed: Date? }   // remote: its terminal; machine: the remote's name
+struct Away { var id = "", space = "", tab = "", local = "", remote = "", status = "", machine = ""; var handed: Date?; var notCopied: [String] = [] }   // remote: its terminal; machine: the remote's name
 struct Term { var id = "", tab = "", status = "" }
 struct Space { var name = ""; var terminals: [Term] = [] }
 struct Event { var at: Date?; var event = "", space = "", tab = "" }
@@ -101,7 +101,7 @@ func parse(list: Any?, history: Any?, update: Any? = nil) -> Snapshot {
         for a in l["away"] as? [[String: Any]] ?? [] {
             s.away.append(Away(id: str(a, "id"), space: str(a, "space"), tab: str(a, "tab"), local: str(a, "local_terminal"), remote: str(a, "remote_terminal"),
                                status: str(a, "remote_status"), machine: str(a, "remote"),
-                               handed: wdTime.date(from: str(a, "handed_at"))))
+                               handed: wdTime.date(from: str(a, "handed_at")), notCopied: a["not_copied"] as? [String] ?? []))
         }
         for i in s.away.indices where s.away[i].machine.isEmpty { s.away[i].machine = s.remotes[0] }
         for t in l["here"] as? [[String: Any]] ?? [] {   // flat list; group by space, keeping herdr's order
@@ -228,9 +228,11 @@ func buildMenu(_ s: Snapshot, busy: String?) -> [Item] {
         for a in s.away where a.machine == machine {
             // Sessions handed over before space and tab were recorded have neither.
             let name = !a.space.isEmpty ? "\(a.space) / \(a.tab)" : !a.local.isEmpty ? a.local : String(a.id.prefix(8))
-            m.append(Item(title: ([name] + (a.status.isEmpty ? [] : [a.status])).joined(separator: "  ") + " · \(minutes(a.handed))", children: [
+            let left = a.notCopied.isEmpty ? "" : " · \(a.notCopied.count) not copied"   // warpdrive status lists them too
+            m.append(Item(title: ([name] + (a.status.isEmpty ? [] : [a.status])).joined(separator: "  ") + " · \(minutes(a.handed))" + left, children: [
                 Item(title: "Bring back", enabled: idle, action: .run(label: "bring back \(name)", args: ["back", a.id])),
-                Item(title: "Show in herdr", enabled: !a.remote.isEmpty, action: .showHerdr(terminal: a.remote))]))
+                Item(title: "Show in herdr", enabled: !a.remote.isEmpty, action: .showHerdr(terminal: a.remote))]
+                + (a.notCopied.isEmpty ? [] : [.sep, .header("Not copied")] + a.notCopied.map { Item(title: $0, enabled: false) })))
         }
     }
     m.append(Item(title: "Bring all back", enabled: idle && !s.away.isEmpty, action: .run(label: "bring all back", args: ["back", "--all"])))
