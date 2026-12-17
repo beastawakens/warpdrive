@@ -190,7 +190,8 @@ warpdrive history [--json] [--limit N]               recent session events, newe
 warpdrive pause | resume                             turn the lid trigger off or on
 warpdrive hold ID                                    runs in a local pane while the remote owns ID
 warpdrive lid closed|open [--external-display]       called by the WarpDrive app; applies config rules
-warpdrive update [--check] [--json] [--yes]          update to the latest release (below)
+warpdrive update [--check] [--json] [--yes] [--no-launch-check]
+                                                     update to the latest release (below)
 warpdrive herdr-mod install|uninstall                copy the Herdr app mod into place, or remove it
 warpdrive remote <subcommand> ...                    runs ON the remote (same script installed there)
 ```
@@ -243,6 +244,10 @@ lid gate uses the median of each, so one quick move does not decide; of 2 it use
 agreed on at the last transfer, and owner (remote while any remote-owned session uses it).
 It has no remote field: the remote holding a repo is the remote of its remote-owned sessions, and
 a second record of the same fact would need migrating.
+
+`~/.local/state/warpdrive/launch.json`: per remote name, `{versions, warpdrive, at}` of the last clean launch
+check (doctor below): the remote's claude and codex versions as its doctor reported them, and this warpdrive's.
+A failed check removes the remote's entry.
 
 `~/.local/state/warpdrive/progress.json` exists only while go or back runs: `{pid, lines}`, where
 lines say what it is doing for the menu bar app, the step first ("Resolving sessions", "Choosing a
@@ -810,7 +815,7 @@ remote lacks.
 
 ## update
 
-`warpdrive update [--check] [--json] [--yes]` updates warpdrive from its GitHub releases.
+`warpdrive update [--check] [--json] [--yes] [--no-launch-check]` updates warpdrive from its GitHub releases.
 
 1. Read `https://api.github.com/repos/beastawakens/warpdrive/releases/latest` (10 s timeout,
    no token). Drafts, pre-releases and tags that are not strict `vX.Y.Z` count as no release.
@@ -842,6 +847,14 @@ remote lacks.
    variable (an update from a terminal), when `launchctl print gui/UID/dev.warpdrive.app` finds
    the job, run `launchctl kickstart -k` on it, so the old app does not keep running.
 8. Print `updated warpdrive X to Y`.
+9. Unless `--no-launch-check` is given or the app ran the update, run the launch check on each remote
+   step 6 updated: `doctor --launch --remote NAME` with this Python and the new script from the temp
+   dir, since this process is still the old code and the probe must match the remote's new copy.
+   Without the lock, so a lid close need not wait. Print its lines. When it exits non-zero or does not
+   finish in 10 minutes, print a line that says the update is installed and to run
+   `warpdrive doctor --launch --remote NAME` once fixed; update still exits 0. The app's update skips
+   it: the app throws the output away on success, and a lid close waits while the app's update runs.
+   The next plain doctor runs it instead, because warpdrive's version changed (doctor, below).
 
 ## doctor
 
@@ -852,7 +865,11 @@ works non-interactively; remote warpdrive version equals local; mapped home writ
 remote claude/codex versions vs local (warn on skew); each remote account logged in
 (`claude auth status` with CLAUDE_CONFIG_DIR) and which email; lid sensor readable;
 launchd agent loaded; missing remote programs; an installed Herdr mod that differs from this script's (a warning).
-Plain doctor ends with a one-line hint that `--launch` exists.
+Plain doctor runs the launch check below on a remote whose warpdrive matches when there has been no clean
+check yet, or when the remote's claude or codex version or this warpdrive's version differs from the last
+clean check in `launch.json`; new start-up prompts come with new versions, and Claude Code updates itself.
+Otherwise it prints a one-line note with the time the check last passed. A clean check (no FAIL line from it)
+records the versions; a failed one removes the record, so the next doctor checks again.
 
 `doctor --launch` also starts each agent in `agents` that is installed on a remote whose warpdrive
 matches this one, the way a move does (go step 7), and reports "starts cleanly" or why not, with the
@@ -861,8 +878,9 @@ screen. It runs `warpdrive remote launch` with no `--id`, so `claude` or
 `~/.local/state/warpdrive/probe` on the remote, which it pre-trusts like a move: Claude's trust dialog
 in the first account's json, Codex's folder trust in its config.toml. Claude uses the first account. It
 waits for the agent exactly as a move does, sends no prompt (no tokens used), and always kills and removes
-the terminal, also on failure or Ctrl-C. Opt-in, because it opens a terminal on the remote for a few
-seconds; it catches a new start-up prompt before a real move rolls back on it.
+the terminal, also on failure or Ctrl-C. It opens a terminal on the remote for a few seconds, so plain
+doctor runs it only when a version changed; it catches a new start-up prompt before a real move rolls back
+on it.
 
 ## Safety rules
 

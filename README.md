@@ -96,6 +96,8 @@ warpdrive update           # download, check and install
 
 `warpdrive update` downloads the latest release from GitHub and checks it against the release's `SHA256SUMS` file. It refuses a download that does not match, a new script that does not run on your Python, and any older version. It downloads and builds before it takes warpdrive's lock, so a lid close does not wait for it. The app then restarts into the new version, whether you updated from the menu or the terminal. It also copies the new version to each remote it can reach. If that fails for one, `go` and `back` copy it before they next use the remote, because they check that the remote runs the same version as the Mac.
 
+After an update from the terminal, `warpdrive update` runs the launch check (`warpdrive doctor --launch`) on each remote it updated, so a new start-up prompt shows up now rather than in a move. A failed check does not undo the update: it prints what stopped the agent and the command to run again once you have fixed it. `--no-launch-check` skips it. An update from the menu skips it too, and the next `warpdrive doctor` runs it instead.
+
 A Homebrew install updates with `brew upgrade warpdrive`, and a git checkout with `git pull`. `warpdrive update` tells you which to use. [RELEASING.md](RELEASING.md) explains how to cut a release.
 
 ### A DGX Spark or other Linux machine where you have sudo
@@ -167,13 +169,13 @@ List each Claude account in `accounts`. If you keep a setup token in the Keychai
 | Command | What it does |
 | --- | --- |
 | `warpdrive init [--remote SSH] [--hc-machine NAME]` | Writes a starter config, then runs doctor |
-| `warpdrive doctor [--remote NAME] [--launch]` | Checks the Mac and each remote and prints a fix for each problem. `--launch` also starts each agent on each remote for a few seconds, as a move does, to catch a prompt that would stop a move |
+| `warpdrive doctor [--remote NAME] [--launch]` | Checks the Mac and each remote and prints a fix for each problem. `--launch` also starts each agent on each remote for a few seconds, as a move does, to catch a prompt that would stop a move. Plain doctor does this too when Claude, Codex or warpdrive has a new version since the last check that passed |
 | `warpdrive setup-remote [--remote NAME]` | Installs warpdrive on each remote and sets up folders, shell aliases, env.sh and tokens |
 | `warpdrive sync-config [--account NAME] [--remote NAME]` | Copies agent settings, hooks, skills, commands, memory and one-off consents to each remote, and has it install the same plugins from their marketplaces |
 | `warpdrive go [--all \| --space NAME \| TERMINAL...] [--to NAME]` | Hands sessions over to the first remote that is ready, or the one `--to` names. `--space` takes every agent terminal in that Herdr space |
 | `warpdrive back [--all \| ID...]` | Brings sessions back |
 | `warpdrive herdr-mod install\|uninstall` | Copies the Herdr app mod to `~/.config/herdr-app/mods/warpdrive/` and checks it, or removes it |
-| `warpdrive update [--check] [--json] [--yes]` | Checks for a newer release and installs it. `--check` only reports |
+| `warpdrive update [--check] [--json] [--yes] [--no-launch-check]` | Checks for a newer release and installs it, then runs `doctor --launch` on each remote it updated. `--check` only reports |
 | `warpdrive status [--json]` | Shows which machine owns each session, its remote, and any folders or files a move left behind because they were too big |
 | `warpdrive list --json` | Prints the remotes, the sessions on them and the agent terminals that could go, as JSON |
 | `warpdrive history --json [--limit N]` | Prints recent handovers and returns as JSON, newest first (50 unless you give `--limit`) |
