@@ -3697,6 +3697,9 @@ def doctor(cfg, hc=None, only=None, launch=False):
         r = doctor_remote(v, remote, ms, check)
         if launch and r and r['version'] == VERSION:  # an older remote launch cannot start a fresh session
             probe_launch(v, remote, hc, r['versions'], check)
+        elif launch and r:
+            check(False, f'{remote.name} can run the launch check (its warpdrive is {r["version"]}, not {VERSION})',
+                  'warpdrive setup-remote', warn=True)
     if sys.platform == 'darwin' and not all(r.local for r in remotes):
         lw = expand('~/Applications/WarpDrive.app/Contents/MacOS/WarpDrive')
         p = run([lw, '--print'], check=False) if os.access(lw, os.X_OK) else None
