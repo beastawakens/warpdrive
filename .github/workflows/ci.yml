@@ -15,8 +15,10 @@ jobs:
           # 3.9 comes from macOS system Python (the macos job): runner images no longer ship 3.9.
           - {os: ubuntu-latest, python: "3.10"}
           - {os: ubuntu-latest, python: "3.12"}
-    # The macOS job exists to run the tests on the system Python 3.9 that Macs ship.
-    runs-on: ${{ matrix.os }}
+    # The macOS job exists to run the tests on the system Python 3.9 that Macs ship. It runs on the owner's Mac
+    # (self-hosted runner labelled warpdrive-mac): GitHub's hosted macOS runners failed to pick the job up on 3 of
+    # 4 tries in a day. Pull requests from forks never run there, so code from outside cannot; they use a hosted one.
+    runs-on: ${{ matrix.os == 'macos-latest' && !github.event.pull_request.head.repo.fork && fromJSON('["self-hosted", "warpdrive-mac"]') || matrix.os }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
