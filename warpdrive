@@ -3461,7 +3461,7 @@ def restart_app():
             say(f'could not restart WarpDrive; quit it and run: launchctl kickstart -k {job}')
 
 
-def update(check=False, as_json=False, yes=False):
+def update(check=False, as_json=False, yes=False, launch_check=True):
     latest, assets = latest_release()
     how = install_kind()
     info = {'current': VERSION, 'latest': latest, 'how': how,
@@ -3506,6 +3506,7 @@ def update(check=False, as_json=False, yes=False):
             run(['sh', os.path.join(top, 'app/build.sh')], cwd=top, timeout=600)
         except WdError as e:
             raise WdError(f'WarpDrive.app did not build ({e}); nothing was installed')
+        updated = []
         with locked():  # never mid-handover: go and back hold this lock
             # Files and the app bundle only: reloading launchd would kill the app that may be running us.
             run(['sh', os.path.join(top, 'install.sh'), '--no-build'], cwd=top, env={'WARPDRIVE_NO_RELOAD': '1'},
@@ -3520,12 +3521,36 @@ def update(check=False, as_json=False, yes=False):
                 for v, _, e in res:
                     if e:
                         say(f'{v["remote"]["name"]} was not updated ({e}); go and back update it before they use it')
+                    else:
+                        updated.append(v['remote']['name'])
             if not os.environ.get('WARPDRIVE_FROM_APP'):
                 restart_app()  # the app restarts itself after its own update (exit 75)
-    say(f'updated warpdrive {VERSION} to {latest}')
+        say(f'updated warpdrive {VERSION} to {latest}')
+        # The app throws this output away on success and a lid close waits while its update runs, so only a
+        # terminal update checks; the next plain doctor checks after the app's (warpdrive's version changed).
+        if launch_check and not os.environ.get('WARPDRIVE_FROM_APP'):
+            for name in updated:
+                update_launch_check(os.path.join(top, 'warpdrive'), name)
     if as_json:
         print(json.dumps(dict(info, updated=True)))
     return 0
+
+
+def update_launch_check(script, name):
+    """After an update: doctor --launch on remote name, run by the new script, since this process is still the old
+    code. Outside the lock, so a lid close need not wait for it. It reports and never fails the update."""
+    say(f'checking that the agents start on {name} (warpdrive doctor --launch)')
+    try:
+        p = run([sys.executable, script, 'doctor', '--launch', '--remote', name], check=False, timeout=600)
+        for line in (p.stdout + p.stderr).splitlines():
+            say(line)
+        ok = p.returncode == 0
+    except WdError as e:
+        say(f'the check on {name} did not finish ({e})')
+        ok = False
+    if not ok:
+        say(f'the update is installed, but {name} needs attention; fix what the check says, '
+            f'then run: warpdrive doctor --launch --remote {name}')
 
 
 def setup_remote(cfg):
@@ -3769,9 +3794,22 @@ def doctor(cfg, hc=None, only=None, launch=False):
         if len(views) > 1:
             print(f'== {remote.name}')
         r = doctor_remote(v, remote, ms, check)
-        if launch and r and r['version'] == VERSION:  # an older remote launch cannot start a fresh session
+        if not r:
+            continue
+        last = last_launch(remote.name)
+        # New prompts come with new versions (Claude Code updates itself), so plain doctor checks when one changed.
+        due = launch or not last or last.get('versions') != r['versions'] or last.get('warpdrive') != VERSION
+        if not due:
+            print(f'note: the launch check last passed on {remote.name} at {last.get("at")}, with these versions; '
+                  'warpdrive doctor --launch runs it again')
+        elif r['version'] == VERSION:  # an older remote launch cannot start a fresh session
+            if not launch:
+                why = 'versions changed since the launch check last passed' if last else 'no launch check yet'
+                print(f'note: {why} on {remote.name}, so doctor runs it')
+            before = bad
             probe_launch(v, remote, hc, r['versions'], check)
-        elif launch and r:
+            record_launch(remote.name, r['versions'] if bad == before else None)
+        else:
             check(False, f'{remote.name} can run the launch check (its warpdrive is {r["version"]}, not {VERSION})',
                   'warpdrive setup-remote', warn=True)
     if sys.platform == 'darwin' and not all(r.local for r in remotes):
@@ -3783,10 +3821,35 @@ def doctor(cfg, hc=None, only=None, launch=False):
     stale = herdr_mod_stale()
     if stale is not None:  # only once someone installed it
         check(not stale, 'Herdr mod matches this warpdrive', 'warpdrive herdr-mod install', warn=True)
-    if not launch:
-        print('hint: warpdrive doctor --launch also starts each agent on the remote, as a move does, '
-              'to catch a prompt that would stop it')
     return 1 if bad else 0
+
+
+def launch_path():
+    return os.path.join(state_dir(), 'launch.json')
+
+
+def last_launch(name):
+    """The last clean launch check of remote name ({versions, warpdrive, at}), or None."""
+    with contextlib.suppress(OSError, ValueError, AttributeError):
+        r = (read_json(launch_path()) or {}).get(name)
+        return r if isinstance(r, dict) else None
+    return None
+
+
+def record_launch(name, versions):
+    """After a launch check: keep the agent versions it passed with, or with None forget the last pass, so a failed
+    check runs again."""
+    try:
+        recs = read_json(launch_path()) or {}
+        recs = recs if isinstance(recs, dict) else {}
+    except (OSError, ValueError):
+        recs = {}
+    if versions is None:
+        recs.pop(name, None)
+    else:
+        recs[name] = {'versions': versions, 'warpdrive': VERSION, 'at': now_iso()}
+    with contextlib.suppress(OSError):  # a full disk only means the next doctor checks again
+        write_json(launch_path(), recs)
 
 
 def doctor_remote(cfg, remote, ms, check):
@@ -4398,10 +4461,13 @@ def main(argv=None):
     sp = cmd('history', lambda a: print(json.dumps(history(a.limit))), 'recent session events, newest first, as JSON')
     sp.add_argument('--json', action='store_true', help='the default and only format')
     sp.add_argument('--limit', type=int, default=50)
-    sp = cmd('update', lambda a: update(a.check, a.json, a.yes), 'update warpdrive to the latest release')
+    sp = cmd('update', lambda a: update(a.check, a.json, a.yes, not a.no_launch_check),
+             'update warpdrive to the latest release')
     sp.add_argument('--check', action='store_true', help='only say whether an update is available')
     sp.add_argument('--json', action='store_true', help='print the report as JSON')
     sp.add_argument('--yes', action='store_true', help='do not ask first')
+    sp.add_argument('--no-launch-check', action='store_true',
+                    help='do not run doctor --launch on the updated remotes afterwards')
     sp = cmd('herdr-mod', lambda a: herdr_mod(a.action), 'install or remove the Herdr app mod')
     sp.add_argument('action', choices=['install', 'uninstall'])
     cmd('pause', lambda a: pause(True), 'turn the lid trigger off')

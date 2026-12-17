@@ -1696,15 +1696,35 @@ class EndToEndTests(Base):
         self.assertEqual(self.hc.terms, {})
         self.assertEqual([c[1] for c in self.hc.calls if c[0] == 'run'][1:], [], 'codex never starts')
 
-    def test_doctor_probes_launch_only_when_asked_and_hints_at_it_otherwise(self):
-        r = {'version': wd.VERSION, 'versions': {'claude': '1.0'}}
+    def test_plain_doctor_probes_launch_only_when_versions_changed_since_the_last_clean_check(self):
+        r = {'version': wd.VERSION, 'versions': {'claude': '1.0', 'codex': None}}
+        fail = lambda cfg, remote, hc, versions, check: check(False, 'claude starts cleanly on spark')
         with mock.patch.object(wd, 'doctor_remote', return_value=r), mock.patch.object(wd, 'probe_launch') as probe:
-            wd.doctor(self.cfg, hc=self.hc)
-            self.assertFalse(probe.called)
-            self.assertIn('hint: warpdrive doctor --launch', sys.stdout.getvalue())
-            wd.doctor(self.cfg, hc=self.hc, launch=True)
-            self.assertEqual(probe.call_args[0][3], {'claude': '1.0'})
-        self.assertEqual(sys.stdout.getvalue().count('hint:'), 1)
+            wd.doctor(self.cfg, hc=self.hc)  # never checked: it checks
+            self.assertEqual(probe.call_count, 1)
+            self.assertIn('no launch check yet on spark, so doctor runs it', sys.stdout.getvalue())
+            rec = json.loads(read(os.path.join(wd.state_dir(), 'launch.json')))['spark']
+            self.assertEqual((rec['versions'], rec['warpdrive']), (r['versions'], wd.VERSION))
+            wd.doctor(self.cfg, hc=self.hc)  # nothing changed: a note, no check
+            self.assertEqual(probe.call_count, 1)
+            self.assertIn(f'the launch check last passed on spark at {rec["at"]}', sys.stdout.getvalue())
+            wd.doctor(self.cfg, hc=self.hc, launch=True)  # asked: it checks anyway
+            self.assertEqual(probe.call_count, 2)
+            r['versions'] = {'claude': '1.1', 'codex': None}  # Claude Code updated itself
+            probe.side_effect = fail
+            self.assertEqual(wd.doctor(self.cfg, hc=self.hc), 1)
+            self.assertEqual(probe.call_count, 3)
+            self.assertIn('versions changed since the launch check last passed', sys.stdout.getvalue())
+            self.assertNotIn('spark', json.loads(read(os.path.join(wd.state_dir(), 'launch.json'))))
+            wd.doctor(self.cfg, hc=self.hc)  # a failed check is not a pass: it checks again
+            self.assertEqual(probe.call_count, 4)
+            with mock.patch.object(wd, 'VERSION', '9.9.9'):  # a new warpdrive can bring a new prompt too
+                r['version'] = '9.9.9'
+                probe.side_effect = None
+                wd.doctor(self.cfg, hc=self.hc)
+                wd.doctor(self.cfg, hc=self.hc)
+                self.assertEqual(probe.call_count, 5)
+        self.assertNotIn('hint:', sys.stdout.getvalue())
 
     def test_dvc_cache_is_skipped_unless_tracked_files_link_into_it(self):
         repo = self.make_repo('dvc')
@@ -2820,7 +2840,8 @@ class MultiRemoteTests(Base):
 
     def test_doctor_checks_every_remote_and_fails_on_a_broken_one(self):
         self.broken = {('spark', 'doctor')}
-        with mock.patch.object(wd.shutil, 'which', return_value=None):  # never the real claude or codex
+        # never the real claude, codex or hc
+        with mock.patch.object(wd.shutil, 'which', return_value=None), mock.patch.object(wd, 'probe_launch'):
             self.assertEqual(wd.main(['doctor']), 1)
             out = sys.stdout.getvalue()
             self.assertIn('== spark', out)
@@ -3531,7 +3552,17 @@ class UpdateTests(Base):
 
     @staticmethod
     def script(version):
-        return f'#!/usr/bin/env python3\nprint("{version}")\n'
+        # doctor records how it was run, and fails when ~/doctor-fails exists.
+        return (f'#!/usr/bin/env python3\nimport os, sys\nif sys.argv[1:2] == ["doctor"]:\n'
+                f'    open(os.path.expanduser("~/doctor-ran"), "a").write(" ".join(sys.argv[1:]) + "\\n")\n'
+                f'    fails = os.path.exists(os.path.expanduser("~/doctor-fails"))\n'
+                f'    print(("FAIL  " if fails else "ok    ") + "claude starts cleanly on " + sys.argv[-1])\n'
+                f'    sys.exit(fails)\n'
+                f'print("{version}")\n')
+
+    def doctor_ran(self):
+        p = os.path.join(self.lhome, 'doctor-ran')
+        return read(p).decode() if os.path.exists(p) else ''
 
     def check(self):
         sys.stdout.truncate(0)
@@ -3584,6 +3615,29 @@ class UpdateTests(Base):
         job = f'gui/{os.getuid()}/dev.warpdrive.app'
         self.assertEqual(self.launchctl(), f'print {job}\nkickstart -k {job}\n')
 
+    def test_update_runs_the_launch_check_from_the_new_script_and_survives_its_failure(self):
+        self.release(self.newer)
+        self.assertEqual(wd.main(['update', '--yes']), 0)
+        # The fake new script answered, not this process: the old code cannot match the remote's new copy.
+        self.assertEqual(self.doctor_ran(), 'doctor --launch --remote spark\n')
+        self.assertIn('ok    claude starts cleanly on spark', sys.stdout.getvalue())
+        self.assertNotIn('needs attention', sys.stdout.getvalue())
+        write(os.path.join(self.lhome, 'doctor-fails'), '')
+        self.release(f'{wd.semver(wd.VERSION)[0] + 2}.0.0')
+        self.assertEqual(wd.main(['update', '--yes']), 0)
+        out = sys.stdout.getvalue()
+        self.assertIn('FAIL  claude starts cleanly on spark', out)
+        self.assertIn('then run: warpdrive doctor --launch --remote spark', out)
+        self.assertEqual(read(self.rbin), self.script(f'{wd.semver(wd.VERSION)[0] + 2}.0.0').encode())  # kept
+
+    def test_update_skips_the_launch_check_when_asked_and_from_the_app(self):
+        self.release(self.newer)
+        self.assertEqual(wd.main(['update', '--yes', '--no-launch-check']), 0)
+        with mock.patch.dict(os.environ, {'WARPDRIVE_FROM_APP': '1'}):
+            self.assertEqual(wd.main(['update', '--yes']), 0)
+        self.assertTrue(os.path.exists(self.ran))
+        self.assertEqual(self.doctor_ran(), '')
+
     def test_update_reaches_every_reachable_remote(self):
         self.two_remotes()
         self.release(self.newer)
@@ -3598,6 +3652,7 @@ class UpdateTests(Base):
         self.assertEqual(read(os.path.join(self.rhome2, '.local/bin/warpdrive')), self.script(self.newer).encode())
         self.assertFalse(os.path.exists(self.rbin))
         self.assertIn('spark was not updated', sys.stdout.getvalue())
+        self.assertEqual(self.doctor_ran(), 'doctor --launch --remote mini\n')  # only the remote that took it
 
     def test_the_app_restarts_itself_after_its_own_update(self):
         self.release(self.newer)
