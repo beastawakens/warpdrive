@@ -4,6 +4,10 @@ All notable changes to warpdrive are in this file. The format follows [Keep a Ch
 
 ## [Unreleased]
 
+### Changed
+
+- When a lid close keeps sessions on the Mac because the copy would not finish before sleep, the notification now says how long the copy would take and how long was left, and suggests moving by hand, for example "reviews stays here: copying about 313 MB to spark would take about 11 min, but the Mac sleeps in 27 s; move it by hand before closing the lid". A move from the menu or the command line is never held back this way.
+
 ## [0.17.0] - 2026-12-17
 
 ### Added
