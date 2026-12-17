@@ -4,6 +4,10 @@ All notable changes to warpdrive are in this file. The format follows [Keep a Ch
 
 ## [Unreleased]
 
+### Fixed
+
+- A copy that loses its connection part-way, such as rsync's "unexpected end of file" or an ssh connect timeout, is tried once more after 2 seconds instead of rolling the whole move back. Errors a second try cannot fix, such as a missing file, still fail at once.
+
 ### Changed
 
 - When a move stops because a repo changed on the Mac while another session still has it on the remote, the message now names that session (short id, agent and Herdr space) and gives the command that brings it back, such as `warpdrive back 1a2b3c4d`.

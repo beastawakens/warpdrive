@@ -461,6 +461,9 @@ never for a local-folder remote. Over a relay (about 0.6 MB/s) it copies 2-3.5 t
 link (61 MB/s) rsync -z is CPU-bound at about 25 MB/s, so a fast remote copies without it once a move has
 measured it. Level 3 keeps about 85% of level 6's saving at twice its speed. A failed rsync names what it was
 copying ("copying <source> to <destination> failed: <rsync's last line>"), never the command cut short.
+An rsync that fails on the link (exit 10 socket I/O, 12 protocol stream, 30 or 35 timeout, 255 ssh) runs
+once more after RSYNC_RETRY_WAIT (2 s) and the log says so; any other exit, a second failure, or no answer
+within NET_TIMEOUT fails at once. Other ssh calls are not retried.
 
 Speed matters (the lid is closing): resolve and interrupt all sessions first, then sync repos
 in parallel (threads), then place and start sessions in parallel. Target under 10 s for a few

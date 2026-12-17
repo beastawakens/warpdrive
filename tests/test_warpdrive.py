@@ -209,6 +209,9 @@ class Base(unittest.TestCase):
         p = mock.patch.object(wd, 'HOLD_START_WAIT', 0)  # no hold ever starts here: waiting for one only costs time
         p.start()
         self.addCleanup(p.stop)
+        p = mock.patch.object(wd, 'RSYNC_RETRY_WAIT', 0)
+        p.start()
+        self.addCleanup(p.stop)
         cfg = {'remote': {'name': 'spark', 'ssh': 'local', 'hc_machine': 'spark', 'local_home': self.rhome},
                'path_map': [[self.work, self.mirror]],
                'accounts': [{'name': 'default', 'local_dir': '~/.claude', 'local_json': '~/.claude.json'},
@@ -3261,6 +3264,27 @@ class TrustTests(Base):
         with mock.patch.dict(os.environ, {'PATH': self.tmp}):
             with self.assertRaisesRegex(wd.HcError, 'hc not found'):
                 wd.Hc().get('t1')
+
+    def rsync_exits(self, *codes):
+        """Remote.rsync with rsync exiting with codes in turn; returns the rsync calls."""
+        calls = []
+
+        def run(cmd, **kw):
+            calls.append(cmd)
+            return subprocess.CompletedProcess(cmd, codes[len(calls) - 1], '', 'rsync: connection unexpectedly closed')
+        with mock.patch.object(wd, 'run', run):
+            self.remote.rsync(['-t', 'src', 'dst'])
+        return calls
+
+    def test_rsync_retries_once_when_the_link_drops(self):
+        self.assertEqual(len(self.rsync_exits(12, 0)), 2)
+        self.assertIn('trying once more', read(os.path.join(wd.state_dir(), 'warpdrive.log')).decode())
+        with self.assertRaisesRegex(wd.WdError, 'copying src to dst failed: rsync: connection unexpectedly closed'):
+            self.rsync_exits(255, 255)  # only once
+
+    def test_rsync_does_not_retry_what_a_retry_cannot_fix(self):
+        with self.assertRaisesRegex(wd.WdError, 'copying src to dst failed'):
+            self.rsync_exits(23, 0)  # partial transfer: a missing or unreadable file fails again
 
     def test_rsync_paths_with_spaces_and_quotes(self):
         bin_dir = os.path.join(self.tmp, 'bin')

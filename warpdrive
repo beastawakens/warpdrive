@@ -46,6 +46,9 @@ REGENERABLE = ['node_modules', '.venv', 'venv', '__pycache__', '.pytest_cache', 
 HOLD_START_WAIT = 5  # back: seconds to let the shell start the "warpdrive hold" that go typed
 EXIT_RETRY = 3  # lid open: the remote was not reachable; the menu bar app runs it again later
 NET_TIMEOUT = 900  # backstop for one ssh, rsync or git transfer; ServerAlive catches a dead link sooner
+# rsync exits a second try can fix: socket I/O (10), protocol stream (12), timeouts (30, 35), ssh lost the link (255).
+RSYNC_TRANSIENT = {10, 12, 30, 35, 255}
+RSYNC_RETRY_WAIT = 2  # seconds before that one retry
 LID_HOLD = 28  # seconds the app holds sleep for a lid command: keep equal to onPower in app/WarpDrive.swift
 # Lid gate, until a move to the remote is measured (rates.json "moves"): seconds for settle, plan and remote start
 # (launch, 1-2.4 s, runs in parallel); per session (finish_local runs one after another, 6.3-7.1 s); per repo or
@@ -505,10 +508,17 @@ class Remote:
         z = ['-z', f'--compress-level={COMPRESS_LEVEL}'] if self.compress else []
         # Errors name what was copied: the command cut at 120 characters never got past the ssh options.
         what = f'copying {no_creds(args[-2])} to {no_creds(args[-1])}'
-        try:
-            p = run(['rsync', *e, *z, *args], check=False, timeout=NET_TIMEOUT)
-        except WdError:
-            raise WdError(f'{what}: no answer after {NET_TIMEOUT} s')
+
+        def once():
+            try:
+                return run(['rsync', *e, *z, *args], check=False, timeout=NET_TIMEOUT)
+            except WdError:
+                raise WdError(f'{what}: no answer after {NET_TIMEOUT} s')
+        p = once()
+        if p.returncode in RSYNC_TRANSIENT:  # one dropped link must not roll back a whole move; a copy is safe to repeat
+            log(f'{what} failed (rsync exit {p.returncode}); trying once more in {RSYNC_RETRY_WAIT} s')
+            time.sleep(RSYNC_RETRY_WAIT)
+            p = once()
         if p.returncode != 0:
             lines = (p.stderr or p.stdout or '').strip().splitlines()
             raise WdError(f'{what} failed: {no_creds(lines[-1]) if lines else "exit %d" % p.returncode}')
