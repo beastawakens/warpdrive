@@ -12,6 +12,7 @@ All notable changes to warpdrive are in this file. The format follows [Keep a Ch
 
 ### Changed
 
+- The lid-close gate plans with the slowest of the last three measured transfer rates, not the latest. The same remote can be reached directly one day and over a slow relay the next, and a lid close on the slow path used to pass on the fast move's rate, which would start a copy that could not finish before sleep. After a slow move, a large lid move over a fast link is refused until three faster moves have replaced it; move it by hand in the meantime.
 - When a move leaves a folder or file behind for its size, the message now names the setting that would let it through, for example "raise max_ignored_file_mb, or set it per space under space_limits".
 - `warpdrive update` from the terminal now runs the launch check (`doctor --launch`) on each remote it updated and prints the result. A failed check does not undo the update: it says what stopped the agent and to run `warpdrive doctor --launch` once it is fixed. `--no-launch-check` skips it.
 - Plain `warpdrive doctor` runs the launch check on a remote by itself when it has never passed there, or when Claude, Codex or warpdrive has changed version since it last passed. Otherwise it says when the check last passed, in place of the hint about `--launch`. warpdrive keeps what each clean check saw in `~/.local/state/warpdrive/launch.json`.

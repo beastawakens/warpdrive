@@ -57,9 +57,8 @@ GATE_START, GATE_SESSION, GATE_PLACE = 5, 7, 3
 START_WAIT = 15  # seconds a remote agent has to show it is running after launch
 SETTLE_MAX = 5.0  # seconds go waits at most for an interrupted agent's session file to stop growing
 # A DERP relay's rate (0.57 MB/s measured) until setup-remote samples the remote or a move or back measures it.
-# shortcut: the last measurement wins, and one remote ran at 0.55 MB/s over a relay and 43 MB/s direct 9 days apart,
-# so a lid close on a slower path than the last move passes the gate and overruns sleep; keep the slowest recent
-# rate for the gate if that bites.
+# One remote ran at 0.55 MB/s over a relay and 43 MB/s direct 9 days apart, so the lid gate plans with the slowest
+# of the last 3 measured rates (gate_rate); compression still follows the latest (rate).
 DEFAULT_RATE = 0.5 * (1 << 20)
 RATE_MIN = 8 << 20  # bytes a move must copy before its rate is recorded: rsync start-up swamps smaller copies
 SAMPLE_BYTES = 8 << 20  # setup pushes this much incompressible data once to measure a new remote's rate
@@ -651,6 +650,16 @@ def rate(name):
     return DEFAULT_RATE
 
 
+def gate_rate(name):
+    """Bytes a second the lid gate plans with: the slowest of the last 3 measured, since a lid close over a slower
+    path than the last move would pass on that move's rate and overrun sleep. rate() before there are any."""
+    with contextlib.suppress(OSError, ValueError, KeyError, TypeError, AttributeError):
+        rs = [float(x) for x in read_json(rates_path())[name]['rates'] if x > 0]
+        if rs:
+            return min(rs)
+    return rate(name)
+
+
 def overheads(name):
     """(seconds a batch spends on work other than copying, seconds per session) that the last moves to remote name
     measured, or None before any. The median of up to 3, so one quick move does not decide."""
@@ -677,6 +686,7 @@ def record_rate(name, move=None):
     r = rates.get(name) if isinstance(rates.get(name), dict) else {}
     if fast:
         r.update(bytes=sent, seconds=secs, at=now_iso())
+        r['rates'] = (r.get('rates') if isinstance(r.get('rates'), list) else [])[-2:] + [sent / secs]
     if move:
         old = r.get('moves') if isinstance(r.get('moves'), list) else []
         r['moves'] = old[-2:] + [move]
@@ -1986,7 +1996,7 @@ def lid_fits(cfg, remote, sessions, last, places, started):
         # the recorded repos if big batches overrun.
         working = any(s['was_working'] for s in sessions)  # the measured overhead leaves out settle
         fixed = min(fixed, o[0] + o[1] * len(sessions) + (SETTLE_MAX if working else 0))
-    need = fixed + n / rate(remote.name)
+    need = fixed + n / gate_rate(remote.name)
     left = LID_HOLD - (time.time() - started)
     return need <= left, n, need, left
 
