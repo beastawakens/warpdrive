@@ -352,7 +352,10 @@ that remote, its sessions stay there, and it exits 1.
      mapped root such as ~/src, and is smaller than `max_plain_dir_mb` (excluding ignored
      junk like node_modules, .venv, target, dist, build), sync it as a plain dir.
 4. Sync each repo (once per batch; skip repos whose owner is already remote: the remote copy
-   is newer and must not be overwritten):
+   is newer and must not be overwritten). If such a repo changed here since it went, the session stays
+   here: "<repo> changed here while session <id8> (<agent>, space <space>) still has it on <remote>; bring
+   it back first: warpdrive back <id8>", naming every session away with that repo and one back command
+   for all of them:
    a. Local snapshot WITHOUT touching the local index or working tree:
       copy .git/index to a temp file, `GIT_INDEX_FILE=tmp git add -A`,
       `git write-tree` -> worktree tree, `git commit-tree tree -p HEAD` (no parent if unborn)

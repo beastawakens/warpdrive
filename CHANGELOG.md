@@ -4,6 +4,10 @@ All notable changes to warpdrive are in this file. The format follows [Keep a Ch
 
 ## [Unreleased]
 
+### Changed
+
+- When a move stops because a repo changed on the Mac while another session still has it on the remote, the message now names that session (short id, agent and Herdr space) and gives the command that brings it back, such as `warpdrive back 1a2b3c4d`.
+
 ## [0.16.0] - 2026-12-15
 
 ### Fixed

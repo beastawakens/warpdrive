@@ -2162,9 +2162,13 @@ class EndToEndTests(Base):
         self.claude_session(proj, working=False)
         self.assertEqual(wd.go(self.cfg, ['t1'], hc=self.hc), 0)
         write(os.path.join(proj, 'a.txt'), 'edited here meanwhile\n')
+        wd.save_session(dict(wd.load_session(SID), space='main'))
         agent2, _ = self.claude_session(proj, working=False, sid=self.SID2, term='t2')
         self.assertEqual(wd.go(self.cfg, ['t2'], hc=self.hc), 1)
-        self.assertEqual(wd.load_session(self.SID2)['owner'], 'local')
+        s = wd.load_session(self.SID2)
+        self.assertEqual(s['owner'], 'local')
+        self.assertIn(f'{proj} changed here while session {SID[:8]} (claude-code, space main) still has it on spark; '
+                      f'bring it back first: warpdrive back {SID[:8]}', s['history'][-1]['event'])
         self.assertIsNone(agent2.poll())
 
     def test_go_and_back_update_the_remote_first(self):

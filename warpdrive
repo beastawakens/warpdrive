@@ -2387,8 +2387,14 @@ def go(cfg, terminals=None, all_=False, trigger='manual', hc=None, states=None, 
         try:
             moved = [r for r in s['repos'] if held_remotely(r) and not same_state(r, snapshot(r), repos[r]['baseline'])]
             if moved:
-                raise WdError(f'{moved[0]} changed here while another session still has it on {name}; '
-                              'bring that session back first')
+                held = [x for x in map(load_session, repos[moved[0]].get('sessions', []))
+                        if x and x.get('owner') == 'remote']
+                who = ', '.join(f'{x["id"][:8]} ({x.get("agent")}' + (f', space {x["space"]}' if x.get('space') else '')
+                                + ')' for x in held)
+                one = len(held) == 1
+                raise WdError(f'{moved[0]} changed here while session{"" if one else "s"} {who} still '
+                              f'{"has" if one else "have"} it on {name}; bring {"it" if one else "them"} back first: '
+                              f'warpdrive back {" ".join(x["id"][:8] for x in held)}')
         except Exception as e:
             failed.append((s, e))
             sessions.remove(s)
