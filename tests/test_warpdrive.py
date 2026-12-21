@@ -12,6 +12,8 @@ import importlib.util
 import json
 import os
 import select
+import signal
+import shlex
 import shutil
 import stat
 import subprocess
@@ -3995,7 +3997,9 @@ class CmuxTests(Base):
         p = mock.patch.object(wd, 'TMUX_SETTLE', 0.5)
         p.start()
         self.addCleanup(p.stop)
-        self.remote_agent('echo "agent up $*"; exec sleep 300')
+        # sleep under the agent's name: a started agent is a claude or codex process in the pane
+        self.remote_agent('echo "agent up $*"; exec "$HOME/.local/bin/claude" 300')
+        os.symlink(shutil.which('sleep'), os.path.join(self.rhome, '.local/bin/claude'))
 
     def remote_agent(self, launch):
         """The warpdrive a tmux session on the local remote runs: launch runs the given shell, the rest do nothing."""
@@ -4090,8 +4094,9 @@ class CmuxTests(Base):
         time.sleep(0.3)
         self.assertIn('hello there', self.cx.read(t))
         self.cx.interrupt(t)
-        self.assertRaisesRegex(wd.HcError, 'duplicate session', self.cx.run, 'cat', machine='spark',
-                               name=f'wd-{SID[:8]}')
+        self.assertRaisesRegex(wd.HcError, f'spark/wd-{SID[:8]} is already running', self.cx.run, 'cat',
+                               machine='spark', name=f'wd-{SID[:8]}')
+        self.assertEqual(self.cx.get(t)['state'], 'live', 'refusing the start left the running one alone')
         wd.kill_remote(self.cx, t)
         self.assertIsNone(self.cx.get(t))
         wd.kill_remote(self.cx, t)  # already gone: nothing to do
@@ -4099,6 +4104,70 @@ class CmuxTests(Base):
         t = self.cx.run('cat', machine='spark', name=f'wd-{SID[:8]}', labels={'warpdrive': self.SID2})
         with self.assertRaisesRegex(wd.WdError, "is not warpdrive's terminal"):
             wd.stop_remote(self.cfg, self.remote, self.cx, {'id': SID, 'remote_terminal': t})
+        self.assertEqual(self.cx.get(t)['state'], 'live')
+
+    def until_dead(self, t):
+        deadline = time.time() + 5
+        while (self.cx.get(t) or {}).get('state') == 'live' and time.time() < deadline:
+            time.sleep(0.1)
+        return self.cx.get(t)
+
+    @unittest.skipUnless(shutil.which('tmux'), 'tmux not installed')
+    def test_a_start_that_fails_part_way_leaves_nothing_running(self):
+        self.cx.remain['spark'] = 'bogus'  # remain-on-exit, the part after new-session, fails
+        with self.assertRaises(wd.HcError):
+            self.cx.run('cat', machine='spark', name='wd-part', labels={'warpdrive': SID})
+        self.assertIsNone(self.cx.get('spark/wd-part'), 'the session new-session made was killed')
+        older = types.SimpleNamespace(stdout='tmux 3.2a\n', returncode=0)
+        with mock.patch.object(self.cx, 'tmux', return_value=older):
+            self.assertEqual(self.cx.remain_value('mini'), 'on', 'tmux before 3.3 has no remain-on-exit failed')
+
+    @unittest.skipUnless(shutil.which('tmux'), 'tmux not installed')
+    def test_a_remote_agent_starts_only_once_claude_or_codex_runs(self):
+        cx, claude = self.cx, '"$HOME/.local/bin/claude"'
+        with mock.patch.object(wd, 'START_WAIT', 1.5):  # a wrapper with nothing under it never starts
+            t = cx.run('sh -c "exec sleep 300" -- --agent claude-code', machine='spark', name='wd-wrap')
+            self.assertRaisesRegex(wd.WdError, 'showed no running agent', wd.wait_started, self.cfg, cx, t)
+        t = cx.run(f"sh -c '{claude} 300; true' -- --agent claude-code", machine='spark', name='wd-under')
+        wd.wait_started(self.cfg, cx, t)  # claude below the wrapper, as under caffeinate or systemd-inhibit
+        self.assertEqual(cx.get(t)['status'], {'app': 'claude-code', 'state': 'idle'})
+        t = cx.run(f"sh -c '{claude} 0.2; exit 1' -- --agent claude-code", machine='spark', name='wd-dies')
+        self.assertRaisesRegex(wd.WdError, r'ended at start \(exit 1\)', wd.wait_started, self.cfg, cx, t)
+
+    @unittest.skipUnless(shutil.which('tmux'), 'tmux not installed')
+    def test_remote_paths_and_labels_reach_tmux_unchanged(self):
+        d = os.path.join(self.tmp, 'a#{session_name}##H b;')
+        os.makedirs(d)
+        t = self.cx.run('cat', machine='spark', name='wd-path', cwd=d, labels={'warpdrive': 'x;'})
+        info = self.cx.get(t)
+        self.assertEqual((info['state'], info['cwd'], info['labels']), ('live', d, {'warpdrive': 'x;'}))
+        t = self.cx.run(f'{shlex.quote(sys.executable)} -c "pass" -- --agent claude-code', machine='spark',
+                        name='wd-nodir', cwd=os.path.join(self.tmp, 'not-there'))
+        with self.assertRaisesRegex(wd.WdError, 'ended at start') as e:
+            wd.wait_started(self.cfg, self.cx, t)
+        self.assertIn('not-there', e.exception.screen, 'not started in $HOME instead')
+
+    @unittest.skipUnless(shutil.which('tmux') and shutil.which('lsof'), 'tmux or lsof not installed')
+    def test_tmux_whose_socket_was_deleted_is_not_gone(self):
+        t = self.cx.run('cat', machine='spark', name='wd-sock')
+        server = int(subprocess.run(wd.TMUX + ['display', '-p', '-t', '=wd-sock:', '#{pid}'],
+                                    capture_output=True, text=True).stdout)
+        os.unlink(wd.TMUX[2])
+        try:
+            self.assertRaisesRegex(wd.HcError, 'its socket .* was deleted', self.cx.get, t)
+            self.assertRaisesRegex(wd.HcError, 'was deleted', wd.kill_remote, self.cx, t)
+        finally:
+            os.kill(server, signal.SIGUSR1)  # makes the socket again
+            time.sleep(0.3)
+        self.assertEqual(self.cx.get(t)['state'], 'live')
+        with mock.patch.object(wd, 'TMUX', ['tmux', '-S', os.path.join(self.tmp, 'never')]):
+            self.assertIsNone(self.cx.get(t), 'no tmux was ever started there')
+
+    @unittest.skipUnless(shutil.which('tmux'), 'tmux not installed')
+    def test_a_dead_leftover_of_the_same_name_does_not_block_a_start(self):
+        t = self.cx.run('exit 3', machine='spark', name='wd-deps-1')
+        self.assertEqual(self.until_dead(t)['state'], 'finished')  # remain-on-exit kept it
+        self.assertEqual(self.cx.run('cat', machine='spark', name='wd-deps-1'), t)
         self.assertEqual(self.cx.get(t)['state'], 'live')
 
     def test_harness_comes_from_config_and_herdr_is_the_default(self):

@@ -961,12 +961,18 @@ surface's login shell, which stays when the agent exits, so `leave_shell` does n
 
 Remote terminals are tmux sessions, reached over ssh with `SSH_OPTS` (`ssh: "local"` runs tmux here, which the
 tests use). The address is `<remote name>/<session name>`, and the session name is the terminal's name. Labels are
-tmux user options (`@warpdrive`). `run` is one tmux call: `new-session`, then `remain-on-exit failed`, so an
-agent that fails at start keeps its screen for start_failed, then the labels. `read` is `capture-pane`, `interrupt`
+tmux user options (`@warpdrive`). `run` is one tmux call: `new-session`, then `remain-on-exit failed` (`on`
+before tmux 3.3), so an agent that fails at start keeps its screen for start_failed, then the labels. The command
+cds to the folder itself, so a folder that is not there fails the start and `#` in a path stays as it is. If any
+part of the call fails, `run` kills the session before it raises, so no agent runs unrecorded. A name taken by a
+dead session is freed and the start goes on; one taken by a live session fails the start. `read` is `capture-pane`, `interrupt`
 sends Escape, `send` is `send-keys -l` and Enter, `close` is `kill-session`, and `attach` runs
 `ssh -t <target> tmux attach`. tmux knows nothing of agents, so `status.app` comes from the `--agent` in the
 command the session started with, or the pane's program, and `status.state` is `error` once the pane has died and
-`idle` once the agent has been in front of the pane for `TMUX_SETTLE` seconds. A remote agent never reads as
+`idle` once a process named `claude` or `codex` has run in the pane's process tree (below wrappers such as
+`caffeinate`, read with `ps`) for `TMUX_SETTLE` seconds. Only "can't find session" or a socket no server
+holds means a session is gone: when the socket is missing, `lsof` tells whether a tmux server still holds it, and
+if one does, `get` raises instead. A remote agent never reads as
 working, so back stops it without interrupting it first. `machines()` calls every remote connected and leaves the
 choice to pick_remote's ssh probe. There is no space or tab on the remote: `place` returns None.
 

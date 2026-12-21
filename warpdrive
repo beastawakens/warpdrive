@@ -1102,13 +1102,13 @@ HERDR_APP = 'herdr-app'  # the Herdr desktop app's CLI; tests point it elsewhere
 # ---------------------------------------------------------------- terminal harness (cmux here, tmux on the remotes)
 CMUX = 'cmux'  # tests point it elsewhere
 TMUX = ['tmux']  # tests add -L and a private socket
-TMUX_SETTLE = 2  # seconds a remote agent stays in front of its pane before it counts as started
+TMUX_SETTLE = 2  # seconds a remote agent runs in its pane before it counts as started
 AGENT_APPS = {'claude': 'claude-code', 'codex': 'codex'}  # program or cmux hook agent: status.app
 HOOK_STATES = {'running': 'working', 'needsInput': 'blocked', 'idle': 'idle'}  # cmux hook agent_lifecycle
-NOT_AGENT = SHELLS | {'env', 'python3', 'python', 'warpdrive'}  # what holds a pane until r_launch execs the agent
 TMUX_FMT = '\t'.join(['#{session_name}', '#{pane_dead}', '#{pane_dead_status}', '#{pane_pid}',
                       '#{pane_current_command}', '#{pane_current_path}', '#{pane_start_command}'])
-TMUX_GONE = re.compile(r"can't find session|no server running|error connecting")
+TMUX_GONE = re.compile(r"can't find session|no server running")  # no such session, or a socket no server holds
+TMUX_NO_SOCKET = re.compile(r'error connecting to (.+) \(No such file or directory\)')  # gone, unless a cleaner took it
 
 
 def last_line(p):
@@ -1127,14 +1127,19 @@ class TmuxTerminals:
 
     def __init__(self, remotes):
         self.remotes = {r['name']: r for r in remotes}
-        self.up_since = {}  # address: when get first saw its agent in front, for TMUX_SETTLE
+        self.up_since = {}  # address: when get first saw its agent running, for TMUX_SETTLE
+        self.remain = {}  # machine: the remain-on-exit value its tmux takes
 
     def tmux(self, machine, *args, timeout=30):
         """tmux args on machine (';' separates commands, as in tmux). Raises HcError when ssh cannot get there."""
+        return self.on(machine, TMUX + list(args), timeout=timeout)
+
+    def on(self, machine, argv, timeout=30):
+        """argv on machine, over ssh unless it is "local"."""
         r = self.remotes.get(machine)
         if r is None:
             raise HcError(f'no remote named {machine} in {config_path()}')
-        argv, local = TMUX + list(args), r['ssh'] == 'local'
+        local = r['ssh'] == 'local'
         p = run(argv if local else ['ssh', *SSH_OPTS, r['ssh'], shlex.join(argv)],
                 env={'HOME': r['local_home']} if local and r.get('local_home') else None, check=False, timeout=timeout)
         if p.returncode == 255 and not local:
@@ -1151,43 +1156,106 @@ class TmuxTerminals:
         m, _, name = t.partition('/')
         p = self.tmux(m, 'list-panes', '-t', f'={name}:', '-F', TMUX_FMT, ';', 'show-options', '-t', f'={name}:')
         if p.returncode != 0:
-            if TMUX_GONE.search(p.stderr + p.stdout):
+            if self.gone(m, p):
                 return None
             raise HcError(f'tmux on {m}: {last_line(p)}')
         first, *opts = p.stdout.splitlines()
         sname, dead, code, pid, cmd, cwd, start = first.split('\t', 6)
         cmd, live = os.path.basename(cmd), dead != '1'
-        app = next((a for a in AGENT_APPS.values() if f'--agent {a}' in start), AGENT_APPS.get(cmd))
+        agent = cmd if cmd in AGENT_APPS else self.agent_below(m, pid) if live else None
+        app = next((a for a in AGENT_APPS.values() if f'--agent {a}' in start), AGENT_APPS.get(agent))
         up = False
-        if live and cmd and cmd not in NOT_AGENT:
+        if agent:
             up = time.time() - self.up_since.setdefault(t, time.time()) >= TMUX_SETTLE
         else:
             self.up_since.pop(t, None)
         # shortcut: tmux cannot tell working, blocked or a dialog from idle, so a started agent reads as idle: a
-        # back stops it without the interrupt and settle a working one gets. Read the screen if that bites.
+        # back stops it without the interrupt and settle a working one gets, and wait_started passes an agent
+        # that stops at a login or resume dialog. Read the screen if that bites.
         state = 'error' if not live else 'idle' if up else None
         return {'address': t, 'state': 'live' if live else 'finished', 'reason': None if live else f'exit {code}',
                 'pid': int(pid) if pid.isdigit() else None, 'keep': False, 'name': sname, 'cwd': cwd,
                 'labels': {k[1:]: v.strip('"') for k, _, v in (o.partition(' ') for o in opts) if k.startswith('@')},
                 'status': {'app': app, 'state': state} if app else None, 'foreground': None}
 
+    def agent_below(self, m, pid):
+        """The agent program (claude, codex) in the process tree under pid: below wrappers such as caffeinate."""
+        names, kids = {}, {}
+        ps = self.on(m, ['ps', '-A', '-o', 'pid=,ppid=,comm=']).stdout
+        for f in (line.split(None, 2) for line in ps.splitlines()):
+            if len(f) == 3:
+                names[f[0]] = os.path.basename(f[2])
+                kids.setdefault(f[1], []).append(f[0])
+        todo = [pid]
+        while todo:
+            p = todo.pop()
+            if names.get(p) in AGENT_APPS:
+                return names[p]
+            todo += kids.get(p, [])
+        return None
+
+    def gone(self, m, p):
+        """Whether failed tmux call p says the terminal is gone. A missing socket is gone only when no tmux holds it:
+        a /tmp cleaner can delete the socket of a server whose agents still run."""
+        out = p.stderr + p.stdout
+        sock = TMUX_NO_SOCKET.search(out)
+        if not sock:
+            return bool(TMUX_GONE.search(out))
+        try:
+            q = self.on(m, ['lsof', '-a', '-U', '-c', 'tmux', '-Fpn'])
+            if q.returncode not in (0, 1):  # 1: nothing found
+                raise WdError(last_line(q))
+        except WdError as e:
+            raise HcError(f'tmux on {m} has no socket at {sock[1]}, and lsof could not tell whether a tmux server '
+                          f'still holds it ({e}); install lsof on {m}')
+        pid = None
+        for line in q.stdout.splitlines():
+            pid = line[1:] if line[:1] == 'p' else pid
+            if line == 'n' + sock[1]:
+                raise HcError(f'tmux on {m} still runs, but its socket {sock[1]} was deleted; on {m}, run '
+                              f'kill -USR1 {pid} to make it again')
+        return True
+
     def tmux_run(self, cmd, machine, name, cwd=None, labels=None):
-        # shortcut: a session name is unique on its remote, so a leftover of the same name fails the start.
-        t = f'={name}:'
+        t, addr = f'={name}:', f'{machine}/{name}'
+        if cwd:  # cd, not -c: tmux format-expands -c (#) and starts in $HOME when the folder is not there
+            cmd = f'cd {shlex.quote(cwd)} && {cmd}'
+        lit = lambda a: a[:-1] + '\\;' if a.endswith(';') else a  # noqa: E731 (a trailing ; would end the command)
         # remain-on-exit failed: an agent that fails at start keeps its screen for start_failed to read. Set in the
         # same tmux call, before the server can see the program exit. shortcut: an agent that fails later leaves hold
         # attached to the dead pane until the user detaches; a pane-died hook could detach it.
-        args = ['new-session', '-d', '-s', name, *(['-c', cwd] if cwd else []), cmd,
-                ';', 'set-option', '-t', t, 'remain-on-exit', 'failed']
+        args = ['new-session', '-d', '-s', name, lit(cmd), ';', 'set-option', '-t', t, 'remain-on-exit',
+                self.remain_value(machine)]
         for k, v in (labels or {}).items():
-            args += [';', 'set-option', '-t', t, f'@{k}', v]
-        addr = f'{machine}/{name}'
-        self.tmux_ok(addr, *args)
-        return addr
+            args += [';', 'set-option', '-t', t, f'@{k}', lit(v)]
+        for again in (True, False):
+            try:
+                self.tmux_ok(addr, *args)
+                return addr
+            except BaseException as e:
+                if 'duplicate session' not in str(e):
+                    # all or nothing: a later part failing, or ssh dropping, must not leave an agent running unrecorded
+                    with contextlib.suppress(Exception):
+                        self.tmux(machine, 'kill-session', '-t', '=' + name)
+                    raise
+                if not again:
+                    raise
+            old = self.tmux_get(addr)
+            if old and old['state'] == 'live':
+                raise HcError(f'{addr} is already running; stop it ({self.close_hint(addr)}) if it is not needed, '
+                              'then try again')
+            self.tmux_close(addr)  # what remain-on-exit kept of an earlier run
+
+    def remain_value(self, m):
+        """remain-on-exit failed needs tmux 3.3; older tmux keeps every pane that exits (on)."""
+        if m not in self.remain:
+            v = re.search(r'(\d+)\.(\d+)', self.tmux(m, '-V').stdout)
+            self.remain[m] = 'on' if v and (int(v[1]), int(v[2])) < (3, 3) else 'failed'
+        return self.remain[m]
 
     def tmux_close(self, t):
         p = self.tmux(t.partition('/')[0], 'kill-session', '-t', '=' + t.partition('/')[2])
-        if p.returncode != 0 and not TMUX_GONE.search(p.stderr + p.stdout):
+        if p.returncode != 0 and not self.gone(t.partition('/')[0], p):
             raise HcError(f'{t} did not stop ({last_line(p)}); run {self.close_hint(t)}, then try again')
 
     def tmux_attach(self, t):
