@@ -308,17 +308,23 @@ def load_config():
         raise WdError(f'{p}: remotes must be a non-empty list of remote objects')
     home = expand('~')
     top_pm = check_path_map(cfg.get('path_map') or [[home, home]], f'{p}: path_map')
+    cfg.setdefault('harness', 'herdr')  # not in DEFAULTS: init writes those into a new config
+    if cfg['harness'] not in ('herdr', 'cmux'):
+        raise WdError(f'{p}: harness must be "herdr" or "cmux"')
+    herdr = cfg['harness'] == 'herdr'
     for r in rs:
-        if not r.get('ssh') or not r.get('hc_machine'):
-            raise WdError(f'{p}: every remote needs ssh and hc_machine')
-        r.setdefault('name', r['hc_machine'])
+        if not r.get('ssh') or herdr and not r.get('hc_machine'):
+            raise WdError(f'{p}: every remote needs ssh' + (' and hc_machine' if herdr else ''))
+        r.setdefault('name', r['hc_machine'] if herdr else r['ssh'])
+        if not herdr and '/' in str(r['name']):  # cmux addresses are name/session
+            raise WdError(f'{p}: remote name {r["name"]!r} must not have a /')
         # It goes into argv (go --to=NAME), menu labels and state. 0.3.0 allowed any name, so only the
         # starts that would read as an option or break a line are refused.
         if not isinstance(r['name'], str) or not re.match(r'^[^-\x00-\x1f][^\x00-\x1f]*$', r['name']):
             raise WdError(f'{p}: remote name {r["name"]!r} must not be empty or start with -')
         r['path_map'] = check_path_map(r['path_map'], f'{p}: path_map of remote {r["name"]}') \
             if r.get('path_map') else top_pm
-    for k in ('name', 'hc_machine'):  # terminal addresses, so old state, are keyed by machine
+    for k in ('name', 'hc_machine') if herdr else ('name',):  # terminal addresses, so old state, are keyed by machine
         seen = [r[k] for r in rs]
         dup = next((x for x in seen if seen.count(x) > 1), None)
         if dup is not None:
@@ -391,7 +397,7 @@ def remote_name(cfg, s):
     if s.get('remote'):
         return s['remote']
     m = (s.get('remote_terminal') or '').partition('/')[0]  # state from 0.3.0 is Herdr's
-    return next((r['name'] for r in cfg['remotes'] if r['hc_machine'] == m), cfg['remotes'][0]['name'])
+    return next((r['name'] for r in cfg['remotes'] if r.get('hc_machine') == m), cfg['remotes'][0]['name'])
 
 
 def chosen_views(cfg, only=None):
@@ -788,17 +794,21 @@ class HcError(WdError):
 
 
 class Harness:
-    """What warpdrive needs from a terminal harness; HerdrHarness is the one there is. Tests swap HC for a fake.
-    Addresses are strings the harness makes; only the harness parses them. Methods raise HcError (a WdError)
+    """What warpdrive needs from a terminal harness: HerdrHarness, or CmuxHarness (config "harness"). harness(cfg)
+    builds the one the config names; tests pass a fake. Addresses are strings the harness makes; only the harness
+    parses them, except that a remote address has a slash and a local one has none. Methods raise HcError (a WdError)
     when the harness cannot answer.
 
-    The records get and ls return are Herdr's, kept as they are; a new harness must produce the same keys:
+    The records get and ls return are Herdr's, kept as they are; every harness produces the same keys:
       get: {address, state ('live' or not), reason, pid, keep, name, cwd, labels {k: v},
             status {app ('claude-code' or 'codex'), state (idle, working, done, blocked, error)} or None,
             foreground {pid, name, cwd} or None}, or None when there is no such terminal
-      ls: [{address, agent (status.app), name, status (status.state), where, cwd}], live terminals only,
-          here and on every machine
+      ls: [{address, agent (status.app), name, status (status.state), where, cwd}], live terminals only
+    status is the harness's reading of the agent, from whatever it has. name and labels mark warpdrive's own
+    terminals (is_ours): run sets them, get must read them back.
     """
+    cli = None  # the harness's command, as messages name it
+    detach_keys = None  # what leaves attach, as hold tells the user
 
     def get(self, t):
         """The terminal's record (above), or None when it does not exist."""
@@ -808,37 +818,47 @@ class Harness:
         """Records (above) of every live terminal."""
         raise NotImplementedError
 
-    def run(self, cmd, machine=None, name=None, cwd=None, labels=None):
+    def run(self, cmd, machine=None, name=None, cwd=None, labels=None, space=None):
         """Start shell command cmd in a new background terminal, on machine or here, that outlives warpdrive and
-        its parent; labels: {k: v} as get shows them. Returns its address."""
+        its parent; labels: {k: v} as get shows them; space: where a local one goes, if the harness can.
+        Returns its address."""
         raise NotImplementedError
 
     def interrupt(self, t):
         """Press Esc in t."""
         raise NotImplementedError
 
-    def kill(self, t):
-        """Stop t's program; t stays, not live, until rm."""
-        raise NotImplementedError
-
-    def keep(self, t, on=True):
-        """Keep t open, a shell in its place, when its program exits. Only a live t."""
-        raise NotImplementedError
-
     def send(self, t, text):
         """Type text and Enter into t."""
-        raise NotImplementedError
-
-    def rm(self, t):
-        """Remove t."""
         raise NotImplementedError
 
     def read(self, t):
         """t's screen as text."""
         raise NotImplementedError
 
+    def leave_shell(self, t, pid):
+        """Leave a shell in local pane t once agent pid there exits."""
+        raise NotImplementedError
+
+    def close(self, t, wait=10):
+        """Close remote terminal t for good, waiting up to wait seconds for its program to stop."""
+        raise NotImplementedError
+
+    def close_hint(self, t):
+        """The command a user runs to close t by hand."""
+        raise NotImplementedError
+
+    def wait_hint(self, t):
+        """A shell command, run on t's machine, that returns once t's program has finished."""
+        raise NotImplementedError
+
     def attach(self, t, keep_status=True):
-        """Show t in this terminal until detach or exit; keep_status=False hides agent status reports."""
+        """Show remote terminal t in this pane until it ends or the user detaches; keep_status=False hides
+        agent status reports."""
+        raise NotImplementedError
+
+    def machine_for(self, r):
+        """The machine run takes for remote r (a config remote)."""
         raise NotImplementedError
 
     def machines(self, timeout=30):
@@ -847,11 +867,11 @@ class Harness:
 
     def is_local(self, t):
         """True when t is on this machine."""
-        raise NotImplementedError
+        return '/' not in t
 
     def machine_of(self, t):
         """The machine t is on, or None when t is local."""
-        raise NotImplementedError
+        return None if self.is_local(t) else t.partition('/')[0]
 
     def split_where(self, where):
         """(space, tab) from an ls record's where; None for either it does not have."""
@@ -874,7 +894,7 @@ class Harness:
         raise NotImplementedError
 
     def check_machine(self, check, machine, ms):
-        """doctor: check that machine is connected; ms: check_installed's result."""
+        """doctor: check that machine is ready for terminals; ms: check_installed's result."""
         raise NotImplementedError
 
     def check_app(self, check):
@@ -884,6 +904,8 @@ class Harness:
 
 class HerdrHarness(Harness):
     """Herdr through the hc CLI (herdr-core) and the Herdr app's CLI. Remote addresses are machine/tN."""
+    cli = 'hc'
+    detach_keys = 'Ctrl+\\'
 
     def call(self, sub, *args, timeout=30):
         try:
@@ -923,7 +945,7 @@ class HerdrHarness(Harness):
         d = self.call('ls')
         return d if isinstance(d, list) else d.get('terminals', [])
 
-    def run(self, cmd, machine=None, name=None, cwd=None, labels=None):
+    def run(self, cmd, machine=None, name=None, cwd=None, labels=None, space=None):
         args = (['--on', machine] if machine is not None else []) + ['--bg']
         args += (['--name', name] if name is not None else []) + ['--outlive-parent', '--no-parent']
         args += ['--cwd', cwd] if cwd is not None else []
@@ -942,7 +964,35 @@ class HerdrHarness(Harness):
         return self.call('kill', t)
 
     def keep(self, t, on=True):
+        """Keep t open, a shell in its place, when its program exits. Only a live t."""
         return self.call('keep', t, *([] if on else ['--off']))
+
+    def leave_shell(self, t, pid):
+        info = self.get(t) or {}
+        if info.get('pid') == pid and not info.get('keep'):  # the agent is the terminal's program: no shell under it
+            self.keep(t)
+
+    def close(self, t, wait=10):
+        info = self.get(t)
+        if info and info.get('state') == 'live':
+            if info.get('keep'):
+                self.keep(t, False)  # hc refuses keep on a terminal that is not live
+            self.kill(t)
+            deadline = time.time() + wait
+            while info and info.get('state') == 'live':
+                if time.time() > deadline:
+                    raise WdError(f'{t} did not stop; run {self.close_hint(t)}, then try again')
+                time.sleep(0.2)
+                info = self.get(t)
+        if info:
+            with contextlib.suppress(WdError):
+                self.rm(t)
+
+    def close_hint(self, t):
+        return f'hc kill {t}'
+
+    def wait_hint(self, t):
+        return f'hc wait {t}'
 
     def send(self, t, text):
         return self.call('send', t, text)
@@ -965,11 +1015,8 @@ class HerdrHarness(Harness):
             return subprocess.call(['hc', 'attach', t])
         return run_without_status(['hc', 'attach', t])
 
-    def is_local(self, t):
-        return '/' not in t
-
-    def machine_of(self, t):
-        return None if self.is_local(t) else t.partition('/')[0]
+    def machine_for(self, r):
+        return r['hc_machine']
 
     def split_where(self, where):
         """hc ls gives "where" as "space / tab". It has no space IDs, so a space named "a / b" reads as space a."""
@@ -1049,11 +1096,312 @@ class HerdrHarness(Harness):
             check(not stale, 'Herdr mod matches this warpdrive', 'warpdrive herdr-mod install', warn=True)
 
 
-HC = HerdrHarness()
-
-
 SHELLS = {'zsh', 'bash', 'fish', 'sh', 'dash', 'ksh', 'tcsh', 'nu'}
 HERDR_APP = 'herdr-app'  # the Herdr desktop app's CLI; tests point it elsewhere
+
+# ---------------------------------------------------------------- terminal harness (cmux here, tmux on the remotes)
+CMUX = 'cmux'  # tests point it elsewhere
+TMUX = ['tmux']  # tests add -L and a private socket
+TMUX_SETTLE = 2  # seconds a remote agent stays in front of its pane before it counts as started
+AGENT_APPS = {'claude': 'claude-code', 'codex': 'codex'}  # program or cmux hook agent: status.app
+HOOK_STATES = {'running': 'working', 'needsInput': 'blocked', 'idle': 'idle'}  # cmux hook agent_lifecycle
+NOT_AGENT = SHELLS | {'env', 'python3', 'python', 'warpdrive'}  # what holds a pane until r_launch execs the agent
+TMUX_FMT = '\t'.join(['#{session_name}', '#{pane_dead}', '#{pane_dead_status}', '#{pane_pid}',
+                      '#{pane_current_command}', '#{pane_current_path}', '#{pane_start_command}'])
+TMUX_GONE = re.compile(r"can't find session|no server running|error connecting")
+
+
+def last_line(p):
+    return ((p.stderr or p.stdout or '').strip().splitlines() or [f'exit {p.returncode}'])[-1]
+
+
+def harness(cfg):
+    """The terminal harness the config names."""
+    return CmuxHarness(cfg['remotes']) if cfg['harness'] == 'cmux' else HerdrHarness()
+
+
+class TmuxTerminals:
+    """Remote terminals as tmux sessions, reached over ssh with Remote's options (ssh "local" runs tmux here, for
+    tests). Address: <remote name>/<session name>. The session name is the terminal's name; its labels are tmux user
+    options (@key). The remote half of CmuxHarness, kept apart so another harness can reuse it."""
+
+    def __init__(self, remotes):
+        self.remotes = {r['name']: r for r in remotes}
+        self.up_since = {}  # address: when get first saw its agent in front, for TMUX_SETTLE
+
+    def tmux(self, machine, *args, timeout=30):
+        """tmux args on machine (';' separates commands, as in tmux). Raises HcError when ssh cannot get there."""
+        r = self.remotes.get(machine)
+        if r is None:
+            raise HcError(f'no remote named {machine} in {config_path()}')
+        argv, local = TMUX + list(args), r['ssh'] == 'local'
+        p = run(argv if local else ['ssh', *SSH_OPTS, r['ssh'], shlex.join(argv)],
+                env={'HOME': r['local_home']} if local and r.get('local_home') else None, check=False, timeout=timeout)
+        if p.returncode == 255 and not local:
+            raise HcError(f'ssh {r["ssh"]}: {last_line(p)}')
+        return p
+
+    def tmux_ok(self, t, *args):
+        p = self.tmux(t.partition('/')[0], *args)
+        if p.returncode != 0:
+            raise HcError(f'tmux {args[0]} {t}: {last_line(p)}')
+        return p.stdout
+
+    def tmux_get(self, t):
+        m, _, name = t.partition('/')
+        p = self.tmux(m, 'list-panes', '-t', f'={name}:', '-F', TMUX_FMT, ';', 'show-options', '-t', f'={name}:')
+        if p.returncode != 0:
+            if TMUX_GONE.search(p.stderr + p.stdout):
+                return None
+            raise HcError(f'tmux on {m}: {last_line(p)}')
+        first, *opts = p.stdout.splitlines()
+        sname, dead, code, pid, cmd, cwd, start = first.split('\t', 6)
+        cmd, live = os.path.basename(cmd), dead != '1'
+        app = next((a for a in AGENT_APPS.values() if f'--agent {a}' in start), AGENT_APPS.get(cmd))
+        up = False
+        if live and cmd and cmd not in NOT_AGENT:
+            up = time.time() - self.up_since.setdefault(t, time.time()) >= TMUX_SETTLE
+        else:
+            self.up_since.pop(t, None)
+        # shortcut: tmux cannot tell working, blocked or a dialog from idle, so a started agent reads as idle: a
+        # back stops it without the interrupt and settle a working one gets. Read the screen if that bites.
+        state = 'error' if not live else 'idle' if up else None
+        return {'address': t, 'state': 'live' if live else 'finished', 'reason': None if live else f'exit {code}',
+                'pid': int(pid) if pid.isdigit() else None, 'keep': False, 'name': sname, 'cwd': cwd,
+                'labels': {k[1:]: v.strip('"') for k, _, v in (o.partition(' ') for o in opts) if k.startswith('@')},
+                'status': {'app': app, 'state': state} if app else None, 'foreground': None}
+
+    def tmux_run(self, cmd, machine, name, cwd=None, labels=None):
+        # shortcut: a session name is unique on its remote, so a leftover of the same name fails the start.
+        t = f'={name}:'
+        # remain-on-exit failed: an agent that fails at start keeps its screen for start_failed to read. Set in the
+        # same tmux call, before the server can see the program exit. shortcut: an agent that fails later leaves hold
+        # attached to the dead pane until the user detaches; a pane-died hook could detach it.
+        args = ['new-session', '-d', '-s', name, *(['-c', cwd] if cwd else []), cmd,
+                ';', 'set-option', '-t', t, 'remain-on-exit', 'failed']
+        for k, v in (labels or {}).items():
+            args += [';', 'set-option', '-t', t, f'@{k}', v]
+        addr = f'{machine}/{name}'
+        self.tmux_ok(addr, *args)
+        return addr
+
+    def tmux_close(self, t):
+        p = self.tmux(t.partition('/')[0], 'kill-session', '-t', '=' + t.partition('/')[2])
+        if p.returncode != 0 and not TMUX_GONE.search(p.stderr + p.stdout):
+            raise HcError(f'{t} did not stop ({last_line(p)}); run {self.close_hint(t)}, then try again')
+
+    def tmux_attach(self, t):
+        m, _, name = t.partition('/')
+        r = self.remotes[m]
+        argv = TMUX + ['attach-session', '-t', f'={name}:']
+        if r['ssh'] == 'local':
+            return subprocess.call(argv)
+        return subprocess.call(['ssh', '-t', *SSH_OPTS, r['ssh'], shlex.join(argv)])
+
+    def close_hint(self, t):
+        m, _, name = t.partition('/')
+        kill = f'tmux kill-session -t {shlex.quote(name)}'
+        return kill if self.remotes[m]['ssh'] == 'local' else f'ssh {self.remotes[m]["ssh"]} {kill}'
+
+    def wait_hint(self, t):
+        name = shlex.quote(f'={t.partition("/")[2]}:')
+        return f'while tmux list-panes -t {name} -F "#{{pane_dead}}" 2>/dev/null | grep -qx 0; do sleep 5; done'
+
+    def machine_for(self, r):
+        return r['name']
+
+    def machines(self, timeout=30):
+        return [{'name': n, 'state': 'connected'} for n in self.remotes]  # no harness view: pick_remote's ssh decides
+
+    def check_machine(self, check, machine, ms):
+        try:
+            ok = self.tmux(machine, '-V').returncode == 0
+        except WdError:
+            ok = False
+        check(ok, f'tmux works on {machine}', f'install tmux on {machine} (Ubuntu: sudo apt install tmux)')
+
+
+class CmuxHarness(TmuxTerminals, Harness):
+    """cmux on this Mac, tmux sessions on the remotes. A local address is a cmux surface UUID. cmux tells no pid, cwd
+    or agent state per surface, so they come from the surface's tty (ps, lsof) and, when its hooks are installed,
+    cmux sessions list."""
+    cli = 'cmux'
+    detach_keys = 'Ctrl+B D'
+
+    def cmux(self, *args, json_out=False, timeout=30):
+        argv = [CMUX, *(['--json', '--id-format', 'both'] if json_out else []), *args]
+        try:
+            p = subprocess.run(argv, capture_output=True, text=True, stdin=subprocess.DEVNULL, timeout=timeout,
+                               env=dict(os.environ, CMUX_QUIET='1'))
+        except FileNotFoundError:
+            raise HcError('cmux not found on PATH; install the cmux app')
+        except subprocess.TimeoutExpired:
+            raise HcError(f'cmux {args[0]} did not answer within {timeout} s')
+        if p.returncode != 0:
+            raise HcError(f'cmux {args[0]}: {last_line(p)}')
+        return json.loads(p.stdout) if json_out else p.stdout
+
+    def workspaces(self, d=None):
+        """[(workspace, [surface])] from cmux JSON d, by default top's. top, not tree: tree gives no tty for a
+        surface never shown, and top lists the processes in each surface."""
+        d = d or self.cmux('top', '--all', '--processes', json_out=True)
+        return [(w, [s for p in w.get('panes', []) for s in p.get('surfaces', [])])
+                for win in d.get('windows', []) for w in win.get('workspaces', [])]
+
+    def processes(self):
+        """{pid: {pgid, tpgid, stat, tty, name}} of every process on a terminal."""
+        out = run(['ps', '-A', '-o', 'pid=,pgid=,tpgid=,stat=,tty=,comm='], check=False).stdout
+        procs = {}
+        for f in (line.split(None, 5) for line in out.splitlines()):
+            if len(f) == 6 and f[4].startswith('tty'):
+                procs[int(f[0])] = {'pgid': int(f[1]), 'tpgid': int(f[2]), 'stat': f[3], 'tty': f[4],
+                                    'name': os.path.basename(f[5]).lstrip('-')}
+        return procs
+
+    def hooks(self):
+        """{surface id: newest cmux hook record}; {} without the cmux agent hooks."""
+        try:
+            d = json.loads(self.cmux('sessions', 'list', '--json'))
+        except (WdError, ValueError):
+            return {}
+        return {x['surface_id']: x for x in sorted(d.get('sessions') or [], key=lambda x: x.get('updated_at_unix') or 0)
+                if x.get('surface_id')}
+
+    def records(self):
+        """get's records of every local terminal surface."""
+        spaces, procs, hooks = self.workspaces(), self.processes(), self.hooks()
+        out = []
+        for w, ss in spaces:
+            for s in (s for s in ss if s.get('type') == 'terminal'):
+                tty = s.get('tty') or next((procs[p['pid']]['tty'] for p in s.get('processes') or []
+                                            if p.get('pid') in procs), None)
+                on = {pid: x for pid, x in procs.items() if tty and x['tty'] == tty}
+                lead = next((pid for pid, x in on.items() if 's' in x['stat']), None)
+                fg = next((pid for pid, x in on.items() if pid == x['tpgid']), None)
+                names = [on[fg]['name']] + [x['name'] for x in on.values() if x['pgid'] == fg] if fg else []
+                app = next((AGENT_APPS[n] for n in names if n in AGENT_APPS), None)
+                hook = hooks.get(s['id']) or {}
+                if hook.get('pid') in on and hook.get('agent') in AGENT_APPS:
+                    app, state = AGENT_APPS[hook['agent']], HOOK_STATES.get(hook.get('agent_lifecycle'), 'idle')
+                else:
+                    # shortcut: without the cmux hooks nothing says whether the agent works, so it reads as idle: go
+                    # neither interrupts it nor tells it to carry on, and lid_states never picks it. cmux hooks setup.
+                    state = 'idle'
+                out.append({'address': s['id'], 'state': 'live', 'reason': None, 'pid': lead, 'keep': False,
+                            'name': s.get('title'), 'labels': {}, 'where': [w.get('title'), s.get('title')],
+                            'status': {'app': app, 'state': state} if app else None,
+                            'foreground': {'pid': fg, 'name': on[fg]['name']} if fg else None})
+        cwds = self.cwds([r['foreground']['pid'] for r in out if r['foreground']])
+        for r in out:
+            r['cwd'] = cwds.get((r['foreground'] or {}).get('pid'))
+            if r['foreground']:
+                r['foreground']['cwd'] = r['cwd']
+        return out
+
+    def cwds(self, pids):
+        """{pid: cwd}, from one lsof."""
+        if not pids:
+            return {}
+        out = run(['lsof', '-a', '-d', 'cwd', '-p', ','.join(map(str, pids)), '-Fpn'], check=False).stdout
+        found, pid = {}, None
+        for line in out.splitlines():
+            if line[:1] == 'p':
+                pid = int(line[1:])
+            elif line[:1] == 'n' and pid:
+                found[pid] = line[1:]
+        return found
+
+    def get(self, t):
+        if not self.is_local(t):
+            return self.tmux_get(t)
+        return next((r for r in self.records() if r['address'] == t), None)
+
+    def ls(self):
+        # shortcut: local terminals only (an ssh per remote is too slow for the menu bar), so list shows no
+        # remote_status under cmux.
+        return [{'address': r['address'], 'agent': (r['status'] or {}).get('app'), 'name': r['name'],
+                 'status': (r['status'] or {}).get('state'), 'where': r['where'], 'cwd': r['cwd']}
+                for r in self.records()]
+
+    def run(self, cmd, machine=None, name=None, cwd=None, labels=None, space=None):
+        if machine is not None:
+            return self.tmux_run(cmd, machine, name, cwd, labels)
+        # cmux types the command into the new terminal's shell, so the shell stays when the agent exits.
+        at = ['--command', cmd] + (['--working-directory', cwd] if cwd else [])
+        ws = next((w['id'] for w, _ in self.workspaces() if space and w.get('title') == space), None)
+        if ws:
+            return self.cmux('new-surface', '--workspace', ws, *at, json_out=True)['surface_id']
+        out = self.cmux('new-workspace', '--name', space or 'warpdrive', '--command', cmd,
+                        *(['--cwd', cwd] if cwd else []))
+        ref = re.search(r'workspace:\d+', out)
+        made = self.workspaces(self.cmux('tree', '--workspace', ref.group(0), json_out=True)) if ref else []
+        sid = next((s['id'] for _, ss in made for s in ss if s.get('type') == 'terminal'), None)
+        if not sid:
+            raise HcError(f'cmux new-workspace: no terminal in what it made ({out.strip()})')
+        return sid
+
+    def interrupt(self, t):
+        if not self.is_local(t):
+            return self.tmux_ok(t, 'send-keys', '-t', f'={t.partition("/")[2]}:', 'Escape')
+        self.cmux('send-key', '--surface', t, 'escape')
+
+    def send(self, t, text):
+        if not self.is_local(t):
+            s = f'={t.partition("/")[2]}:'
+            return self.tmux_ok(t, 'send-keys', '-t', s, '-l', text, ';', 'send-keys', '-t', s, 'Enter')
+        # shortcut: cmux send turns \n, \r and \t in the text into keys; warpdrive's own texts have none.
+        self.cmux('send', '--surface', t, '--', text)
+        self.cmux('send-key', '--surface', t, 'enter')
+
+    def read(self, t):
+        if not self.is_local(t):
+            return self.tmux_ok(t, 'capture-pane', '-p', '-J', '-S', '-100', '-t', f'={t.partition("/")[2]}:')
+        return self.cmux('read-screen', '--surface', t)
+
+    def leave_shell(self, t, pid):
+        pass  # a cmux terminal runs a login shell, and the agent under it: the shell is there when the agent goes
+
+    def close(self, t, wait=10):
+        if not self.is_local(t):
+            return self.tmux_close(t)
+        # close-surface wants the workspace with a surface UUID
+        ws = next((w['id'] for w, ss in self.workspaces() for s in ss if s.get('id') == t), None)
+        if ws:  # else it is gone already
+            self.cmux('close-surface', '--workspace', ws, '--surface', t)
+
+    def close_hint(self, t):
+        return f'cmux close-surface --surface {t}' if self.is_local(t) else super().close_hint(t)
+
+    def attach(self, t, keep_status=True):
+        return self.tmux_attach(t)
+
+    def split_where(self, where):
+        return tuple(where) if where else (None, None)
+
+    def place(self, cfg, s):
+        return None  # shortcut: no space or tab on the remote yet; tmux has sessions only
+
+    def place_labels(self, place):
+        return {}
+
+    def name_place(self, cfg, place, deps, deadline):
+        pass
+
+    def check_installed(self, check):
+        if not shutil.which(CMUX):
+            check(False, 'cmux installed', 'install the cmux app')
+        else:
+            try:
+                self.cmux('ping', timeout=10)
+                check(True, 'cmux answers')
+            except WdError as e:
+                denied = re.search(r'access denied|authentication required', str(e), re.I)
+                check(False, f'cmux answers ({e})', 'in cmux, set Settings > Automation > Socket control to '
+                      'password mode' if denied else 'start the cmux app')
+        return {m['name']: m for m in self.machines()}
+
+    def check_app(self, check):
+        pass
 
 
 # ---------------------------------------------------------------- hc status filter (HerdrHarness.attach, hold pane)
@@ -2080,7 +2428,7 @@ def sync_repo(cfg, remote, hc, root):
 
 
 def start_deps(cfg, hc, rpath):
-    m = cfg['remote']['hc_machine']
+    m = hc.machine_for(cfg['remote'])
     name = 'wd-deps-' + hashlib.sha1(rpath.encode()).hexdigest()[:8]
     try:
         return hc.run(remote_cmd(['install-deps', rpath]), machine=m, name=name, cwd=rpath)
@@ -2223,7 +2571,7 @@ def dest_lock(path):
 
 
 def launch(cfg, hc, s, deps):
-    m = cfg['remote']['hc_machine']
+    m = hc.machine_for(cfg['remote'])
     args = ['launch', '--agent', s['agent'], '--id', s['id'], '--account', s['account']]
     if cfg['keep_remotes_awake']:
         args.append('--keep-awake')
@@ -2234,7 +2582,7 @@ def launch(cfg, hc, s, deps):
                   'were working. Files and git state are as you left them. Carry on where you left off.')
         if deps:
             prompt += (f' Dependencies are being installed in {", ".join(deps)} '
-                       f'(`hc wait {deps[0]}` before running tests).')
+                       f'(`{hc.wait_hint(deps[0])}` before running tests).')
         args += ['--prompt', prompt]
     # No --keep (the spec has it): with keep, hc swaps an agent that exits for a shell, so the terminal
     # never finishes and hold cannot see that the remote agent ended.
@@ -2270,7 +2618,7 @@ def wait_started(cfg, hc, t):
 def start_checkpoint(cfg, hc, s):
     """Start a loop on the remote that checkpoints the session's repos to their GitHub origin every
     checkpoint_every minutes (see r_checkpoint). Best-effort: a failure to start it never fails the handover."""
-    m = cfg['remote']['hc_machine']
+    m = hc.machine_for(cfg['remote'])
     rpaths = [map_path(r, cfg['path_map']) for r in s.get('repos', [])]
     if not rpaths:
         return
@@ -2314,10 +2662,7 @@ def finish_local(hc, s):
     """go 8: stop the local agent, then put the hold loop in its pane."""
     t = s['local_terminal']
     try:
-        info = hc.get(t) or {}
-        own = info.get('pid') == s['pid']  # the agent is the terminal's program: no shell under it
-        if own and not info.get('keep'):
-            hc.keep(t)
+        hc.leave_shell(t, s['pid'])
     except WdError as e:
         raise NotStopped(f'the local agent was not stopped: {e}')
     stop_pid(s['pid'])
@@ -2352,20 +2697,7 @@ def carry_on(cfg, hc, s):
 
 
 def kill_remote(hc, t, wait=10):
-    info = hc.get(t)
-    if info and info.get('state') == 'live':
-        if info.get('keep'):
-            hc.keep(t, False)  # hc refuses keep on a terminal that is not live
-        hc.kill(t)
-        deadline = time.time() + wait
-        while info and info.get('state') == 'live':
-            if time.time() > deadline:
-                raise WdError(f'{t} did not stop; run hc kill {t}, then try again')
-            time.sleep(0.2)
-            info = hc.get(t)
-    if info:
-        with contextlib.suppress(WdError):
-            hc.rm(t)
+    hc.close(t, wait)
 
 
 def in_parallel(fn, items):
@@ -2394,7 +2726,7 @@ def in_parallel(fn, items):
 @shows_progress
 def go(cfg, terminals=None, all_=False, trigger='manual', hc=None, states=None, space=None, to=None, started=None):
     """started: when the lid command began (time.time()), for the lid gate's budget."""
-    hc = hc or HC
+    hc = hc or harness(cfg)
     t0 = time.time()
     started = started or t0
     progress('step', 'Resolving sessions')
@@ -2930,7 +3262,7 @@ def resume_here(cfg, hc, s):
         linfo = hc.get(lt) if lt else None
     except WdError as e:
         argv = resume_command(cfg, s)[0]
-        notify(cfg, f'{sid[:8]} is back, but hc could not say whether {lt} is there ({e}); run '
+        notify(cfg, f'{sid[:8]} is back, but {hc.cli} could not say whether {lt} is there ({e}); run '
                     f'warpdrive hold {sid} in it, or {" ".join(argv)}')
         return
     if linfo and linfo.get('state') == 'live':
@@ -2941,7 +3273,8 @@ def resume_here(cfg, hc, s):
             return
     argv, env, unset = resume_command(cfg, s, s.pop('resume_prompt', None))
     prefix = ['env'] + [f'-u{u}' for u in unset] + [f'{k}={v}' for k, v in env.items()] if env else []
-    s['local_terminal'] = hc.run(' '.join(shlex.quote(a) for a in prefix + argv), cwd=s['local_cwd'])
+    s['local_terminal'] = hc.run(' '.join(shlex.quote(a) for a in prefix + argv), cwd=s['local_cwd'],
+                                 space=s.get('space'))
     event(s, f'resumed in new local terminal {s["local_terminal"]}')
 
 
@@ -2959,7 +3292,7 @@ def used_remotely(remote, s):
 
 @shows_progress
 def back(cfg, ids=None, all_=False, trigger='manual', only_trigger=None, hc=None):
-    hc = hc or HC
+    hc = hc or harness(cfg)
     problems = 0
     if not all_ and not ids:
         raise WdError('name the sessions to bring back, or use --all')
@@ -3133,7 +3466,7 @@ def ask(prompt, timeout, default='a'):
 
 
 def hold(cfg, sid, hc=None):
-    hc = hc or HC
+    hc = hc or harness(cfg)
     s = find_session(sid)
     if not s:
         raise WdError(f'no handed-over session {sid}')
@@ -3180,7 +3513,7 @@ def hold_loop(cfg, sid, name, hc):
                 time.sleep(3)
                 continue
             if info and info.get('state') == 'live' and is_ours(info, sid):
-                print(f'Running on {name} as {rt}. Ctrl+\\ to detach.', flush=True)
+                print(f'Running on {name} as {rt}. {hc.detach_keys} to detach.', flush=True)
                 hc.attach(rt, keep_status=cfg['hold_shows_status'])
                 s = find_session(sid)
                 if s.get('owner') != 'remote' or not s.get('remote_terminal'):
@@ -3297,7 +3630,7 @@ def wait_for_remote(remote, limit=45, every=5):
 def listing(cfg, hc=None):
     """What the menu bar app shows. One hc ls and the state files only: the app calls it often.
     Without hc it still lists what is away, from the state files alone, and says why in hc_error."""
-    hc = hc or HC
+    hc = hc or harness(cfg)
     try:
         terms, hc_error = hc.ls(), None
     except WdError as e:
@@ -3315,7 +3648,7 @@ def listing(cfg, hc=None):
                  status=t.get('status'), cwd=t.get('cwd'))
             for t in here_terminals(cfg, hc, terms, rows)]
     lid_state = (read_json(os.path.join(state_dir(), 'lid.json')) or {}).get('state')
-    remotes = [{'name': r['name'], 'hc_machine': r['hc_machine']} for r in cfg['remotes']]
+    remotes = [{'name': r['name'], 'hc_machine': r.get('hc_machine')} for r in cfg['remotes']]
     return {'remote': remotes[0], 'remotes': remotes,  # remote: the first, for menus from 0.3.0
             'lid': {'paused': os.path.exists(paused_path()), 'state': lid_state or 'unknown'},
             'away': away, 'here': here, 'hc_error': hc_error}
@@ -3476,13 +3809,13 @@ def pick_remote(cfg, hc, to=None, prefer=None):
     try:
         states = {m.get('name'): m.get('state') for m in hc.machines(timeout=3)}
     except WdError as e:
-        log(f'hc machine ls failed ({e}); probing every remote over ssh')
+        log(f'{hc.cli} machine ls failed ({e}); probing every remote over ssh')
         states = {}
     skipped, cands = [], []
     for r in sorted(cfg['remotes'], key=lambda r: r['name'] != prefer):  # stable: priority order otherwise
-        st = states.get(r['hc_machine'])
+        st = states.get(hc.machine_for(r))
         if st in ('needs_login', 'unreachable'):  # connecting, connected, unknown or missing: ssh decides
-            skipped.append((r['name'], f'hc says {st}'))
+            skipped.append((r['name'], f'{hc.cli} says {st}'))
         else:
             cands.append(Remote(remote_view(cfg, r['name'])))
 
@@ -3918,7 +4251,7 @@ def config_programs(cfg):
 
 def doctor(cfg, hc=None, only=None, launch=False, auto=True):
     """launch: run the launch check whatever the record says; auto=False: never run it unasked, only say it is due."""
-    hc = hc or HC
+    hc = hc or harness(cfg)
     bad = 0
 
     def check(good, what, fix=None, warn=False):
@@ -3999,7 +4332,7 @@ def record_launch(name, versions):
 def doctor_remote(cfg, remote, hc, ms, check):
     """doctor's checks of one remote (cfg is its view); ms: hc.check_installed's result."""
     if not remote.local:
-        hc.check_machine(check, cfg['remote']['hc_machine'], ms)
+        hc.check_machine(check, hc.machine_for(cfg['remote']), ms)
         p = run(['ssh', *SSH_OPTS, remote.ssh, 'true'], check=False, timeout=30)
         check(p.returncode == 0, f'ssh {remote.ssh} works without a prompt', f'ssh-copy-id {remote.ssh}')
         p = run(['ssh', *SSH_OPTS, remote.ssh,
@@ -4038,7 +4371,7 @@ PROBE_DIR = STATE_REL + '/probe'  # one fixed folder, so pre-trusting it adds on
 def probe_launch(cfg, remote, hc, versions, check):
     """doctor --launch: start each agent installed on the remote as a fresh session, the way a move starts one,
     and close it again. It never sends a prompt, so it costs no tokens."""
-    m = cfg['remote']['hc_machine']
+    m = hc.machine_for(cfg['remote'])
     folder = remote.expand(PROBE_DIR)
     for agent, prog in (('claude-code', 'claude'), ('codex', 'codex')):
         if agent not in cfg['agents'] or not versions.get(prog):
@@ -4064,7 +4397,7 @@ def probe_launch(cfg, remote, hc, versions, check):
                 try:
                     kill_remote(hc, t)
                 except WdError as e:
-                    check(False, f'{t} closed after the {prog} check ({e})', f'hc kill {t}')
+                    check(False, f'{t} closed after the {prog} check ({e})', hc.close_hint(t))
 
 
 def for_each_remote(cfg, only, fn):

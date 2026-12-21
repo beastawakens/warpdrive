@@ -4,6 +4,10 @@ All notable changes to warpdrive are in this file. The format follows [Keep a Ch
 
 ## [Unreleased]
 
+### Added
+
+- cmux can stand in for Herdr. Set `"harness": "cmux"` in the config: warpdrive then finds agents in cmux terminals on the Mac and runs moved sessions in tmux on the remote, which `hold` attaches to over ssh. Remotes need tmux, and cmux needs its socket set to password mode. Without the cmux agent hooks every agent reads as idle, so closing the lid moves nothing. See "Use cmux instead of Herdr" in the README for what does not work yet. Herdr stays the default.
+
 ### Changed
 
 - All Herdr calls now go through one `HerdrHarness` class behind a small `Harness` interface, so another terminal harness can be added as one more class. Nothing changes for users: the same `hc` and `herdr-app` commands run, and config, state and output are the same.
