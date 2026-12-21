@@ -104,8 +104,9 @@ def fingerprint(repo):
     return out
 
 
-class FakeHc:
-    """Stands in for hc: terminals are dicts; launched agents come up idle unless start_state says otherwise."""
+class FakeHc(wd.HerdrHarness):
+    """Stands in for hc: terminals are dicts; launched agents come up idle unless start_state says otherwise.
+    Only hc run goes through the real HerdrHarness, which builds its argv."""
 
     def __init__(self):
         self.terms, self.calls, self.n = {}, [], 100
@@ -136,7 +137,9 @@ class FakeHc:
                  'status': (x.get('status') or {}).get('state'), 'where': x.get('where'), 'cwd': x.get('cwd')}
                 for a, x in self.terms.items() if x['state'] == 'live']
 
-    def run(self, args):
+    def call(self, sub, *args, timeout=30):
+        assert sub == 'run', sub
+        args = list(args)
         self.calls.append(('run', args))
         m = args[args.index('--on') + 1] if '--on' in args else None
         name = args[args.index('--name') + 1] if '--name' in args else None
@@ -586,17 +589,17 @@ class HumanPromptTests(Base):
 
 class HerdrPlaceTests(Base):
     def test_sessions_from_one_space_share_a_remote_space(self):
-        a = wd.herdr_place(self.cfg, {'id': 'a', 'space': 'daily', 'tab': 'one'})
-        b = wd.herdr_place(self.cfg, {'id': 'b', 'space': 'daily', 'tab': 'two'})
+        a = self.hc.place(self.cfg, {'id': 'a', 'space': 'daily', 'tab': 'one'})
+        b = self.hc.place(self.cfg, {'id': 'b', 'space': 'daily', 'tab': 'two'})
         self.assertEqual(a['space'], b['space'])
         self.assertNotEqual(a['tab'], b['tab'])
         self.assertRegex(a['space'], r'^sp[0-9a-f]{32}$')
         self.assertEqual((a['space_name'], a['tab_name']), ('daily', 'one'))
-        self.assertIsNone(wd.herdr_place(self.cfg, {'id': 'c', 'space': None, 'tab': None}))
+        self.assertIsNone(self.hc.place(self.cfg, {'id': 'c', 'space': None, 'tab': None}))
 
     def test_a_bad_template_falls_back_to_the_local_names(self):
         self.cfg['remote_space'] = '{nope}'
-        self.assertEqual(wd.herdr_place(self.cfg, {'id': 'a', 'space': 'daily', 'tab': 't'})['space_name'], 'daily')
+        self.assertEqual(self.hc.place(self.cfg, {'id': 'a', 'space': 'daily', 'tab': 't'})['space_name'], 'daily')
 
 
 class SnapshotTests(Base):
@@ -1508,7 +1511,7 @@ class EndToEndTests(Base):
 
         self.assertEqual(wd.go(self.cfg, ['t1'], hc=self.hc), 0)
 
-        place = wd.herdr_place(self.cfg, {'id': SID, 'space': 'daily', 'tab': 'reviews'})
+        place = self.hc.place(self.cfg, {'id': SID, 'space': 'daily', 'tab': 'reviews'})
         self.assertEqual(place['space_name'], f'daily ({wd.local_name()})')
         agent = self.hc.terms[self.live_agents(SID)[0]]
         self.assertEqual(agent['labels']['herdr.space'], place['space'])
@@ -1534,9 +1537,9 @@ class EndToEndTests(Base):
 
     def test_naming_stops_at_its_deadline(self):
         write(wd.HERDR_APP, '#!/bin/sh\nsleep 30\n', 0o755)
-        place = wd.herdr_place(self.cfg, {'id': SID, 'space': 'daily', 'tab': 'reviews'})
+        place = self.hc.place(self.cfg, {'id': SID, 'space': 'daily', 'tab': 'reviews'})
         t = time.time()
-        wd.name_place(self.cfg, self.hc, place, [], t + 1)
+        self.hc.name_place(self.cfg, place, [], t + 1)
         self.assertLess(time.time() - t, 4)  # space and tab: one cut-off try each, at most
 
     def test_hold_goes_into_a_shell_nested_in_the_pane_shell(self):
@@ -3481,7 +3484,18 @@ class TrustTests(Base):
             wd.run(['sleep', '5'], timeout=0.3)
         with mock.patch.dict(os.environ, {'PATH': self.tmp}):
             with self.assertRaisesRegex(wd.HcError, 'hc not found'):
-                wd.Hc().get('t1')
+                wd.HerdrHarness().get('t1')
+
+    def test_herdr_run_argv(self):
+        h = wd.HerdrHarness()
+        with mock.patch.object(h, 'call', return_value={'address': 't7'}) as call:
+            self.assertEqual(h.run('cmd', machine='spark', name='wd-x', cwd='/w',
+                                   labels={'warpdrive': 'id', 'herdr.space': 'sp1'}), 'spark/t7')
+            self.assertEqual(h.run('cmd', cwd='/w'), 't7')
+        self.assertEqual(call.call_args_list, [
+            mock.call('run', '--on', 'spark', '--bg', '--name', 'wd-x', '--outlive-parent', '--no-parent',
+                      '--cwd', '/w', '--label', 'warpdrive=id', '--label', 'herdr.space=sp1', 'cmd'),
+            mock.call('run', '--bg', '--outlive-parent', '--no-parent', '--cwd', '/w', 'cmd')])
 
     def rsync_exits(self, *codes):
         """Remote.rsync with rsync exiting with codes in turn; returns the rsync calls."""
