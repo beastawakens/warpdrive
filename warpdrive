@@ -1102,7 +1102,8 @@ HERDR_APP = 'herdr-app'  # the Herdr desktop app's CLI; tests point it elsewhere
 # ---------------------------------------------------------------- terminal harness (cmux here, tmux on the remotes)
 CMUX = 'cmux'  # tests point it elsewhere
 TMUX = ['tmux']  # tests add -L and a private socket
-TMUX_SETTLE = 2  # seconds a remote agent runs in its pane before it counts as started
+# seconds a remote agent runs in its pane before it counts as started: a resume that fails says so within a few
+TMUX_SETTLE = 5
 AGENT_APPS = {'claude': 'claude-code', 'codex': 'codex'}  # program or cmux hook agent: status.app
 HOOK_STATES = {'running': 'working', 'needsInput': 'blocked', 'idle': 'idle'}  # cmux hook agent_lifecycle
 TMUX_FMT = '\t'.join(['#{session_name}', '#{pane_dead}', '#{pane_dead_status}', '#{pane_pid}',
@@ -1211,7 +1212,7 @@ class TmuxTerminals:
         pid = None
         for line in q.stdout.splitlines():
             pid = line[1:] if line[:1] == 'p' else pid
-            if line == 'n' + sock[1]:
+            if line[1:].split(' type=')[0] == sock[1] and line[:1] == 'n':  # Linux lsof adds " type=STREAM"
                 raise HcError(f'tmux on {m} still runs, but its socket {sock[1]} was deleted; on {m}, run '
                               f'kill -USR1 {pid} to make it again')
         return True
