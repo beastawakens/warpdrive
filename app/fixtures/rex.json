@@ -1,0 +1,52 @@
+{
+  "list": {
+    "harness": "rex",
+    "remote": {
+      "name": "spark",
+      "hc_machine": null
+    },
+    "remotes": [
+      {
+        "name": "spark",
+        "hc_machine": null
+      }
+    ],
+    "lid": {
+      "paused": false,
+      "state": "open"
+    },
+    "away": [
+      {
+        "id": "3f2a9c01-0000-0000-0000-000000000001",
+        "harness": "rex",
+        "agent": "claude-code",
+        "space": "daily",
+        "tab": "infosec",
+        "local_terminal": "block:0001",
+        "remote_terminal": "spark/wd-3f2a9c01",
+        "remote_status": null,
+        "handed_at": "2026-11-30T13:18:00+0000",
+        "trigger": "lid",
+        "remote": "spark",
+        "not_copied": []
+      },
+      {
+        "id": "9b17d4e2-0000-0000-0000-000000000002",
+        "harness": "cmux",
+        "agent": "codex",
+        "space": "portal",
+        "tab": "billing",
+        "local_terminal": "S1",
+        "remote_terminal": "spark/wd-9b17d4e2",
+        "remote_status": null,
+        "handed_at": "2026-11-30T12:00:00+0000",
+        "trigger": "manual",
+        "remote": "spark",
+        "not_copied": []
+      }
+    ],
+    "here": [],
+    "hc_error": "rex ls: Error: cannot reach the server"
+  },
+  "history": []
+}

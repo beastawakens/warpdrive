@@ -871,6 +871,10 @@ class Harness:
         """True when t is on this machine."""
         return '/' not in t
 
+    def show(self, s):
+        """Bring the harness's app to the front with away session s in it."""
+        raise NotImplementedError
+
     def may_run(self, t):
         """Whether a run of remote terminal t that raised may have started it all the same."""
         return False
@@ -989,6 +993,18 @@ class HerdrHarness(Harness):
         if info:
             with contextlib.suppress(WdError):
                 self.rm(t)
+
+    def show(self, s):
+        # An app that shows the wrong terminal beats one that stays hidden, so it opens even when focus fails.
+        t = s.get('remote_terminal')
+        if not t:
+            raise HcError(f'the agent has stopped on the remote; run warpdrive back {s["id"][:8]}')
+        try:
+            p = run([HERDR_APP, 'do', 'agent.focus', '--terminal', t], check=False, timeout=10)
+        finally:
+            open_app('Herdr')
+        if p.returncode != 0:
+            raise HcError(f'Herdr did not show {t}: {(p.stdout or p.stderr).strip()}')
 
     def close_hint(self, t):
         return f'hc kill {t}'
@@ -1119,6 +1135,10 @@ TMUX_NO_SOCKET = re.compile(r'error connecting to (.+) \(No such file or directo
 
 def last_line(p):
     return ((p.stderr or p.stdout or '').strip().splitlines() or [f'exit {p.returncode}'])[-1]
+
+
+def open_app(name):
+    run(['open', '-a', name], timeout=10)
 
 
 def parse_json(text, what):
@@ -1344,8 +1364,17 @@ class TmuxTerminals:
 
 class LocalAppHarness(TmuxTerminals, Harness):
     """A terminal app on this Mac and tmux sessions on the remotes: what CmuxHarness and RexHarness share. They give
-    local_get, local_interrupt and local_send for a local address. close and read are only ever for remote ones."""
+    local_get, local_show, local_interrupt and local_send for a local address. close and read are only ever for remote ones."""
     detach_keys = 'Ctrl+B D'
+
+    def show(self, s):
+        # The pane hold runs in: the remote's tmux has none of its own. It need not be the one the session left from.
+        above, t = parents(hold_pid(s['id'])), s.get('local_terminal')
+        rs = self.records()
+        t = next((r['address'] for r in rs if r['pid'] in above), t if any(r['address'] == t for r in rs) else None)
+        if not t:
+            raise HcError(f'the {self.cli} terminal that showed it is closed; run warpdrive hold {s["id"][:8]} in another')
+        self.local_show(t)
 
     def get(self, t):
         return self.local_get(t) if self.is_local(t) else self.tmux_get(t)
@@ -1505,6 +1534,10 @@ class CmuxHarness(LocalAppHarness):
             raise HcError(f'cmux new-workspace: no terminal in what it made ({out.strip()})')
         return sid
 
+    def local_show(self, t):
+        self.cmux('focus-panel', '--panel', t)  # with no --workspace it selects the panel's own
+        open_app('cmux')
+
     def local_interrupt(self, t):
         self.cmux('send-key', '--surface', t, 'escape')
 
@@ -1557,17 +1590,17 @@ class RexHarness(LocalAppHarness):
         return (self.ask('ls', '--json') or {}).get('sessions') or []
 
     def blocks(self):
-        """[(session label, window, block)] of every terminal block."""
+        """[(session, window, block)] of every terminal block."""
         out = []
         for s in self.sessions():
             d = self.ask('window', 'ls', '-s', s['session_id'], '--json') or {}  # None: closed since
-            out += [(s.get('label'), w, b) for w in d.get('windows') or [] for y in w.get('layers') or []
+            out += [(s, w, b) for w in d.get('windows') or [] for y in w.get('layers') or []
                     for b in y.get('blocks') or [] if b.get('creator_name') == REX_TERMINAL]
         return out
 
     def record(self, found):
         """get's record of one of blocks(), or None when it closed since."""
-        space, w, b = found
+        s, w, b = found
         t = b['block_id']
         proc, said, title = (self.ask('block', 'call', '-b', t, m) for m in ('process', 'program_status', 'title'))
         if proc is None or said is None or title is None:
@@ -1589,7 +1622,7 @@ class RexHarness(LocalAppHarness):
         named = w.get('label') if w.get('label') != f'Window {w["window_id"][-8:]}' else None  # Rex's own name for it
         tab = named or title.get('title') or b.get('label')
         return {'address': t, 'state': 'live' if live else 'finished', 'reason': None, 'pid': child.get('pid'),
-                'keep': False, 'name': b.get('label'), 'labels': {}, 'where': [space, tab],
+                'keep': False, 'name': b.get('label'), 'labels': {}, 'where': [s.get('label'), tab],
                 'status': {'app': app, 'state': state} if app and live else None, 'cwd': (fg or {}).get('cwd'),
                 'foreground': {k: fg.get(k) for k in ('pid', 'name', 'cwd')} if fg else None}
 
@@ -1623,6 +1656,22 @@ class RexHarness(LocalAppHarness):
         if out is None:
             raise HcError(f'rex has no terminal {t}')
         return out
+
+    def local_show(self, t):
+        sid = next((s['session_id'] for s, _, b in self.blocks() if b['block_id'] == t), None)
+        self.must(t, 'focus', t)  # the tab in its session, but Rex goes on showing the session it had
+        # AppleScript, because rex's own session.select works only with Remote Control on in Rex's settings. By name:
+        # Rex Beta has the same bundle ID. Its session IDs are HOST/session:UUID.
+        script = ('on run argv', 'with timeout of 60 seconds', 'tell application "Rex" to show '
+                  '(first session whose id ends with (item 1 of argv))', 'end timeout', 'end run')
+        try:
+            p = run(['osascript', *(x for line in script for x in ('-e', line)), sid], check=False, timeout=70)
+        finally:
+            open_app('Rex')
+        if p.returncode != 0:
+            raise HcError('macOS does not let warpdrive control Rex: turn Rex on for the app warpdrive runs in, under '
+                          'System Settings > Privacy & Security > Automation' if '-1743' in p.stderr else
+                          f'Rex did not show {t}: {last_line(p)}')
 
     def local_interrupt(self, t):
         self.must(t, 'send-key', '-b', t, 'escape')
@@ -1730,6 +1779,17 @@ def run_without_status(argv):
 
 
 # ---------------------------------------------------------------- processes
+
+def parents(pid):
+    """pid and the processes above it, as a set; empty for None."""
+    out = run(['ps', '-A', '-o', 'pid=,ppid='], check=False).stdout if pid else ''
+    above = {int(p): int(pp) for p, pp in (line.split() for line in out.splitlines())}
+    found = set()
+    while pid in above and pid not in found:
+        found.add(pid)
+        pid = above[pid]
+    return found
+
 
 def pid_alive(pid):
     try:
@@ -3495,14 +3555,18 @@ def hold_file(sid):
     return os.path.join(state_dir(), 'holds', sid)
 
 
-def hold_running(sid):
-    """True while warpdrive hold for sid runs (its pid file names a live process that started then)."""
+def hold_pid(sid):
+    """The pid of the warpdrive hold for sid, or None (its pid file must name a live process that started then)."""
     try:
         with open(hold_file(sid)) as f:
             pid, started = f.read().split('\n', 1)
-        return pid_alive(int(pid)) and pid_started(int(pid)) == started.strip()
+        return int(pid) if pid_alive(int(pid)) and pid_started(int(pid)) == started.strip() else None
     except (OSError, ValueError):
-        return False
+        return None
+
+
+def hold_running(sid):
+    return hold_pid(sid) is not None
 
 
 def resume_here(cfg, hc, s, home):
@@ -3902,7 +3966,7 @@ def listing(cfg, hc=None):
         terms, hc_error = [], str(e)
     by_addr = {t['address']: t for t in terms}
     rows = all_sessions(skip_bad=True)
-    away = [{'id': s['id'], 'agent': s.get('agent'), 'account': s.get('account'), 'space': s.get('space'),
+    away = [{'id': s['id'], 'harness': s.get('harness') or 'herdr', 'agent': s.get('agent'), 'account': s.get('account'), 'space': s.get('space'),
              'tab': s.get('tab'), 'local_terminal': s.get('local_terminal'),
              'remote_terminal': s.get('remote_terminal'),
              'remote_status': (by_addr.get(s.get('remote_terminal')) or {}).get('status'),
@@ -3916,7 +3980,17 @@ def listing(cfg, hc=None):
     remotes = [{'name': r['name'], 'hc_machine': r.get('hc_machine')} for r in cfg['remotes']]
     return {'remote': remotes[0], 'remotes': remotes,  # remote: the first, for menus from 0.3.0
             'lid': {'paused': os.path.exists(paused_path()), 'state': lid_state or 'unknown'},
-            'away': away, 'here': here, 'hc_error': hc_error}
+            'away': away, 'here': here, 'hc_error': hc_error, 'harness': cfg['harness']}
+
+
+def show(cfg, sid):
+    s = find_session(sid)
+    if not s:
+        raise WdError(f'{sid}: no such handed-over session')
+    if s.get('owner') != 'remote':
+        raise WdError(f'{sid}: is not away (owner {s.get("owner")})')
+    harness_of(cfg, s, harness(cfg)).show(s)
+    return 0
 
 
 def status(cfg, as_json):
@@ -5199,6 +5273,8 @@ def main(argv=None):
     sp.add_argument('--json', action='store_true')
     sp = cmd('list', lambda a: print(json.dumps(listing(load_config()))), 'sessions away and here, as JSON')
     sp.add_argument('--json', action='store_true', help='the default and only format')
+    sp = cmd('show', lambda a: show(load_config(), a.id), 'bring a session that is away to the front in its app')
+    sp.add_argument('id')
     sp = cmd('history', lambda a: print(json.dumps(history(a.limit))), 'recent session events, newest first, as JSON')
     sp.add_argument('--json', action='store_true', help='the default and only format')
     sp.add_argument('--limit', type=int, default=50)
@@ -5261,6 +5337,10 @@ def main(argv=None):
          ('--keep-awake', {'action': 'store_true'}))
 
     a = p.parse_args(argv)
+    if a.cmd != 'remote':  # there tool_path orders them, version managers first
+        # The menu bar app under brew services lacks the first and last, where hc, rex and cmux live.
+        os.environ['PATH'] += ''.join(os.pathsep + d for d in (
+            expand('~/.local/bin'), '/opt/homebrew/bin', '/usr/local/bin') if d not in have)
     try:
         if a.lock:
             with locked():

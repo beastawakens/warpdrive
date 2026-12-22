@@ -73,7 +73,7 @@ warpdrive init --remote spark --hc-machine spark
 
 `install.sh` builds the WarpDrive menu bar app first (it needs the Xcode command line tools), so a failed build changes nothing. It then copies it to `~/Applications` and `warpdrive` to `~/.local/bin`, and loads the launchd agent that starts the app at login. If the old `lidwatch` agent is there, it removes it. `./install.sh --uninstall` removes everything and keeps your config and state.
 
-The app watches the lid and puts a menu in the menu bar. It shows how many sessions are away, what a running move is doing and how far a long copy has got, and lets you bring them back, move local terminals or whole herdr spaces to each remote, pause the lid trigger, sync config, run doctor and open the log. It checks for updates 60 seconds after it starts and once a day, and shows "Update available" in the menu; "Check for updates" checks at once. "Quit WarpDrive" stops the app, and so the lid trigger, until you next log in. The menu needs `warpdrive list --json`, `history --json`, `pause` and `resume`; see [DESIGN.md](DESIGN.md).
+The app watches the lid and puts a menu in the menu bar. It shows how many sessions are away, what a running move is doing and how far a long copy has got, and lets you bring them back, show one in Herdr, cmux or Rex, move local terminals or whole spaces to each remote, pause the lid trigger, sync config, run doctor and open the log. It checks for updates 60 seconds after it starts and once a day, and shows "Update available" in the menu; "Check for updates" checks at once. "Quit WarpDrive" stops the app, and so the lid trigger, until you next log in. The menu needs `warpdrive list --json`, `history --json`, `show`, `pause` and `resume`; see [DESIGN.md](DESIGN.md).
 
 `init` writes `~/.config/warpdrive/config.json` and runs `doctor`. See [config.example.json](config.example.json) for every setting. Edit `path_map` for your remote (below), then run:
 
@@ -189,6 +189,7 @@ warpdrive can work with [Rex](https://www.superlogical.com/rex) on the Mac too. 
 - warpdrive needs the `rex` command on your PATH. Rex adds it only to its own terminals, so link it: `ln -s "/Applications/Rex.app/Contents/Helpers/Rex Server.rex/Contents/MacOS/rex" ~/.local/bin/rex`. The Rex app must be running.
 - Each remote needs tmux, not Rex. Moved sessions run and detach as they do with cmux.
 - Claude Code and Codex tell Rex their state themselves, so you need no hooks, and closing the lid can pick the agents that are working.
+- The first time you pick "Show in Rex" in the menu, macOS asks whether WarpDrive may control Rex. It may ask again after an update. If you refuse, Rex opens on the session it showed last. You can change this in System Settings > Privacy & Security > Automation.
 - A session brought back with no `hold` pane to take it opens in a new window in the Rex session it came from, or in a new session with that name.
 
 As with cmux, `back` stops the remote agent without interrupting it first, `remote_space` does nothing, `warpdrive list` shows no status for sessions away, and `warpdrive init` writes a Herdr config.
@@ -210,6 +211,7 @@ List each Claude account in `accounts`. If you keep a setup token in the Keychai
 | `warpdrive herdr-mod install\|uninstall` | Copies the Herdr app mod to `~/.config/herdr-app/mods/warpdrive/` and checks it, or removes it |
 | `warpdrive update [--check] [--json] [--yes] [--no-launch-check]` | Checks for a newer release and installs it, then runs `doctor --launch` on each remote it updated. `--check` only reports |
 | `warpdrive status [--json]` | Shows which machine owns each session, its remote, and any folders or files a move left behind because they were too big |
+| `warpdrive show ID` | Brings the app a session went from to the front, with that session in it |
 | `warpdrive list --json` | Prints the remotes, the sessions on them and the agent terminals that could go, as JSON |
 | `warpdrive history --json [--limit N]` | Prints recent handovers and returns as JSON, newest first (50 unless you give `--limit`) |
 | `warpdrive pause` and `warpdrive resume` | Turn the lid trigger off and on again. While it is off, closing or opening the lid does nothing |
