@@ -7,6 +7,7 @@ All notable changes to warpdrive are in this file. The format follows [Keep a Ch
 ### Added
 
 - cmux can stand in for Herdr. Set `"harness": "cmux"` in the config: warpdrive then finds agents in cmux terminals on the Mac and runs moved sessions in tmux on the remote, which `hold` attaches to over ssh. Remotes need tmux, and cmux needs its socket set to password mode. Without the cmux agent hooks every agent reads as idle, so closing the lid moves nothing. See "Use cmux instead of Herdr" in the README for what does not work yet. Herdr stays the default.
+- Rex can stand in for Herdr too. Set `"harness": "rex"` in the config. It works as cmux does, with tmux on the remote, but needs no agent hooks, because Rex reads the state Claude Code and Codex report. It needs the `rex` command on your PATH. See "Use Rex instead of Herdr" in the README.
 
 ### Changed
 

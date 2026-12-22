@@ -181,7 +181,17 @@ What does not work yet with cmux:
 - `warpdrive list` shows no status for sessions away.
 - `warpdrive init` writes a Herdr config: add `harness` by hand. The Herdr mod does not apply.
 - cmux types a new terminal's command into its shell, so anything your shell start-up puts on the command line runs in front of it.
-- It has run against a real cmux on the Mac and a local tmux, not yet against a real remote.
+
+### Use Rex instead of Herdr
+
+warpdrive can work with [Rex](https://www.superlogical.com/rex) on the Mac too. Set `"harness": "rex"`; remotes are set up as for cmux.
+
+- warpdrive needs the `rex` command on your PATH. Rex adds it only to its own terminals, so link it: `ln -s "/Applications/Rex.app/Contents/Helpers/Rex Server.rex/Contents/MacOS/rex" ~/.local/bin/rex`. The Rex app must be running.
+- Each remote needs tmux, not Rex. Moved sessions run and detach as they do with cmux.
+- Claude Code and Codex tell Rex their state themselves, so you need no hooks, and closing the lid can pick the agents that are working.
+- A session brought back with no `hold` pane to take it opens in a new window in the Rex session it came from, or in a new session with that name.
+
+As with cmux, `back` stops the remote agent without interrupting it first, `remote_space` does nothing, `warpdrive list` shows no status for sessions away, and `warpdrive init` writes a Herdr config.
 
 ### Accounts and secrets
 

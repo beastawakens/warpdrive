@@ -309,14 +309,14 @@ def load_config():
     home = expand('~')
     top_pm = check_path_map(cfg.get('path_map') or [[home, home]], f'{p}: path_map')
     cfg.setdefault('harness', 'herdr')  # not in DEFAULTS: init writes those into a new config
-    if cfg['harness'] not in ('herdr', 'cmux'):
-        raise WdError(f'{p}: harness must be "herdr" or "cmux"')
+    if cfg['harness'] not in ('herdr', 'cmux', 'rex'):
+        raise WdError(f'{p}: harness must be "herdr", "cmux" or "rex"')
     herdr = cfg['harness'] == 'herdr'
     for r in rs:
         if not r.get('ssh') or herdr and not r.get('hc_machine'):
             raise WdError(f'{p}: every remote needs ssh' + (' and hc_machine' if herdr else ''))
         r.setdefault('name', r['hc_machine'] if herdr else r['ssh'])
-        if not herdr and '/' in str(r['name']):  # cmux addresses are name/session
+        if not herdr and '/' in str(r['name']):  # tmux addresses are name/session
             raise WdError(f'{p}: remote name {r["name"]!r} must not have a /')
         # It goes into argv (go --to=NAME), menu labels and state. 0.3.0 allowed any name, so only the
         # starts that would read as an option or break a line are refused.
@@ -794,8 +794,8 @@ class HcError(WdError):
 
 
 class Harness:
-    """What warpdrive needs from a terminal harness: HerdrHarness, or CmuxHarness (config "harness"). harness(cfg)
-    builds the one the config names; tests pass a fake. Addresses are strings the harness makes; only the harness
+    """What warpdrive needs from a terminal harness: HerdrHarness, CmuxHarness or RexHarness (config "harness").
+    harness(cfg) builds the one the config names; tests pass a fake. Addresses are strings the harness makes; only the harness
     parses them, except that a remote address has a slash and a local one has none. Methods raise HcError (a WdError)
     when the harness cannot answer.
 
@@ -809,6 +809,7 @@ class Harness:
     """
     cli = None  # the harness's command, as messages name it
     detach_keys = None  # what leaves attach, as hold tells the user
+    closes_on_exit = False  # a terminal started with the agent as its program closes with it, whatever leave_shell does
 
     def get(self, t):
         """The terminal's record (above), or None when it does not exist."""
@@ -1099,8 +1100,10 @@ class HerdrHarness(Harness):
 SHELLS = {'zsh', 'bash', 'fish', 'sh', 'dash', 'ksh', 'tcsh', 'nu'}
 HERDR_APP = 'herdr-app'  # the Herdr desktop app's CLI; tests point it elsewhere
 
-# ---------------------------------------------------------------- terminal harness (cmux here, tmux on the remotes)
+# ---------------------------------------------------------------- terminal harness (cmux or Rex, tmux on the remotes)
 CMUX = 'cmux'  # tests point it elsewhere
+REX = 'rex'  # tests point it elsewhere
+REX_TERMINAL = 'com.superlogical.terminal'  # creator of Rex's terminal blocks
 TMUX = ['tmux']  # tests add -L and a private socket
 # seconds a remote agent runs in its pane before it counts as started: a resume that fails says so within a few
 TMUX_SETTLE = 5
@@ -1118,13 +1121,14 @@ def last_line(p):
 
 def harness(cfg):
     """The terminal harness the config names."""
-    return CmuxHarness(cfg['remotes']) if cfg['harness'] == 'cmux' else HerdrHarness()
+    app = {'cmux': CmuxHarness, 'rex': RexHarness}.get(cfg['harness'])
+    return app(cfg['remotes']) if app else HerdrHarness()
 
 
 class TmuxTerminals:
     """Remote terminals as tmux sessions, reached over ssh with Remote's options (ssh "local" runs tmux here, for
     tests). Address: <remote name>/<session name>. The session name is the terminal's name; its labels are tmux user
-    options (@key). The remote half of CmuxHarness, kept apart so another harness can reuse it."""
+    options (@key). The remote half of LocalAppHarness."""
 
     def __init__(self, remotes):
         self.remotes = {r['name']: r for r in remotes}
@@ -1180,9 +1184,11 @@ class TmuxTerminals:
                 'status': {'app': app, 'state': state} if app else None, 'foreground': None}
 
     def agent_below(self, m, pid):
-        """The agent program (claude, codex) in the process tree under pid: below wrappers such as caffeinate."""
+        """The agent program (claude, codex) in the process tree under pid on m (None: here): below wrappers such as
+        caffeinate."""
         names, kids = {}, {}
-        ps = self.on(m, ['ps', '-A', '-o', 'pid=,ppid=,comm=']).stdout
+        argv = ['ps', '-A', '-o', 'pid=,ppid=,comm=']
+        ps = (run(argv, check=False) if m is None else self.on(m, argv)).stdout
         for f in (line.split(None, 2) for line in ps.splitlines()):
             if len(f) == 3:
                 names[f[0]] = os.path.basename(f[2])
@@ -1290,12 +1296,70 @@ class TmuxTerminals:
         check(ok, f'tmux works on {machine}', f'install tmux on {machine} (Ubuntu: sudo apt install tmux)')
 
 
-class CmuxHarness(TmuxTerminals, Harness):
+class LocalAppHarness(TmuxTerminals, Harness):
+    """A terminal app on this Mac and tmux sessions on the remotes: what CmuxHarness and RexHarness share. They give
+    local_get, local_interrupt, local_send, local_read, local_close and local_hint, all for a local address."""
+    detach_keys = 'Ctrl+B D'
+
+    def get(self, t):
+        return self.local_get(t) if self.is_local(t) else self.tmux_get(t)
+
+    def ls(self):
+        # shortcut: local terminals only (an ssh per remote is too slow for the menu bar), so list shows no
+        # remote_status under cmux or Rex.
+        return [{'address': r['address'], 'agent': (r['status'] or {}).get('app'), 'name': r['name'],
+                 'status': (r['status'] or {}).get('state'), 'where': r['where'], 'cwd': r['cwd']}
+                for r in self.records() if r['state'] == 'live']
+
+    def interrupt(self, t):
+        if self.is_local(t):
+            return self.local_interrupt(t)
+        self.tmux_ok(t, 'send-keys', '-t', f'={t.partition("/")[2]}:', 'Escape')
+
+    def send(self, t, text):
+        if self.is_local(t):
+            return self.local_send(t, text)
+        s = f'={t.partition("/")[2]}:'
+        self.tmux_ok(t, 'send-keys', '-t', s, '-l', text, ';', 'send-keys', '-t', s, 'Enter')
+
+    def read(self, t):
+        if self.is_local(t):
+            return self.local_read(t)
+        return self.tmux_ok(t, 'capture-pane', '-p', '-J', '-S', '-100', '-t', f'={t.partition("/")[2]}:')
+
+    def close(self, t, wait=10):
+        return self.local_close(t) if self.is_local(t) else self.tmux_close(t)
+
+    def close_hint(self, t):
+        return self.local_hint(t) if self.is_local(t) else super().close_hint(t)
+
+    def leave_shell(self, t, pid):
+        pass  # the terminal runs a login shell, and the agent under it: the shell is there when the agent goes
+
+    def attach(self, t, keep_status=True):
+        return self.tmux_attach(t)
+
+    def split_where(self, where):
+        return tuple(where) if where else (None, None)
+
+    def place(self, cfg, s):
+        return None  # shortcut: no space or tab on the remote yet; tmux has sessions only
+
+    def place_labels(self, place):
+        return {}
+
+    def name_place(self, cfg, place, deps, deadline):
+        pass
+
+    def check_app(self, check):
+        pass
+
+
+class CmuxHarness(LocalAppHarness):
     """cmux on this Mac, tmux sessions on the remotes. A local address is a cmux surface UUID. cmux tells no pid, cwd
     or agent state per surface, so they come from the surface's tty (ps, lsof) and, when its hooks are installed,
     cmux sessions list."""
     cli = 'cmux'
-    detach_keys = 'Ctrl+B D'
 
     def cmux(self, *args, json_out=False, timeout=30):
         argv = [CMUX, *(['--json', '--id-format', 'both'] if json_out else []), *args]
@@ -1380,17 +1444,8 @@ class CmuxHarness(TmuxTerminals, Harness):
                 found[pid] = line[1:]
         return found
 
-    def get(self, t):
-        if not self.is_local(t):
-            return self.tmux_get(t)
+    def local_get(self, t):
         return next((r for r in self.records() if r['address'] == t), None)
-
-    def ls(self):
-        # shortcut: local terminals only (an ssh per remote is too slow for the menu bar), so list shows no
-        # remote_status under cmux.
-        return [{'address': r['address'], 'agent': (r['status'] or {}).get('app'), 'name': r['name'],
-                 'status': (r['status'] or {}).get('state'), 'where': r['where'], 'cwd': r['cwd']}
-                for r in self.records()]
 
     def run(self, cmd, machine=None, name=None, cwd=None, labels=None, space=None):
         if machine is not None:
@@ -1409,52 +1464,25 @@ class CmuxHarness(TmuxTerminals, Harness):
             raise HcError(f'cmux new-workspace: no terminal in what it made ({out.strip()})')
         return sid
 
-    def interrupt(self, t):
-        if not self.is_local(t):
-            return self.tmux_ok(t, 'send-keys', '-t', f'={t.partition("/")[2]}:', 'Escape')
+    def local_interrupt(self, t):
         self.cmux('send-key', '--surface', t, 'escape')
 
-    def send(self, t, text):
-        if not self.is_local(t):
-            s = f'={t.partition("/")[2]}:'
-            return self.tmux_ok(t, 'send-keys', '-t', s, '-l', text, ';', 'send-keys', '-t', s, 'Enter')
+    def local_send(self, t, text):
         # shortcut: cmux send turns \n, \r and \t in the text into keys; warpdrive's own texts have none.
         self.cmux('send', '--surface', t, '--', text)
         self.cmux('send-key', '--surface', t, 'enter')
 
-    def read(self, t):
-        if not self.is_local(t):
-            return self.tmux_ok(t, 'capture-pane', '-p', '-J', '-S', '-100', '-t', f'={t.partition("/")[2]}:')
+    def local_read(self, t):
         return self.cmux('read-screen', '--surface', t)
 
-    def leave_shell(self, t, pid):
-        pass  # a cmux terminal runs a login shell, and the agent under it: the shell is there when the agent goes
-
-    def close(self, t, wait=10):
-        if not self.is_local(t):
-            return self.tmux_close(t)
+    def local_close(self, t):
         # close-surface wants the workspace with a surface UUID
         ws = next((w['id'] for w, ss in self.workspaces() for s in ss if s.get('id') == t), None)
         if ws:  # else it is gone already
             self.cmux('close-surface', '--workspace', ws, '--surface', t)
 
-    def close_hint(self, t):
-        return f'cmux close-surface --surface {t}' if self.is_local(t) else super().close_hint(t)
-
-    def attach(self, t, keep_status=True):
-        return self.tmux_attach(t)
-
-    def split_where(self, where):
-        return tuple(where) if where else (None, None)
-
-    def place(self, cfg, s):
-        return None  # shortcut: no space or tab on the remote yet; tmux has sessions only
-
-    def place_labels(self, place):
-        return {}
-
-    def name_place(self, cfg, place, deps, deadline):
-        pass
+    def local_hint(self, t):
+        return f'cmux close-surface --surface {t}'
 
     def check_installed(self, check):
         if not shutil.which(CMUX):
@@ -1469,8 +1497,132 @@ class CmuxHarness(TmuxTerminals, Harness):
                       'password mode' if denied else 'start the cmux app')
         return {m['name']: m for m in self.machines()}
 
-    def check_app(self, check):
-        pass
+
+class RexHarness(LocalAppHarness):
+    """Rex on this Mac, tmux sessions on the remotes. A local address is a block's full ID (block:UUID). Rex gives each
+    block's processes, and the state agents report themselves (OSC 7501), so it needs no agent hooks."""
+    cli = 'rex'
+    closes_on_exit = True
+
+    def rex(self, *args, input=None, timeout=30):
+        """rex args' output, or None when what they name is not there (exit 3)."""
+        try:
+            # no autostart: a question must not start a server the Rex app does not run
+            p = subprocess.run([REX, '--autostart=false', *args], capture_output=True, text=True, timeout=timeout,
+                               **({'input': input} if input is not None else {'stdin': subprocess.DEVNULL}))
+        except FileNotFoundError:
+            raise HcError('rex not found on PATH; install the Rex app and link its rex command')
+        except subprocess.TimeoutExpired:
+            raise HcError(f'rex {args[0]} did not answer within {timeout} s')
+        if p.returncode == 3 and 'not found' in p.stderr:
+            return None
+        if p.returncode != 0:
+            why = (p.stderr.strip().splitlines() or [f'exit {p.returncode}'])[0]  # usage follows the error
+            raise HcError(f'rex {" ".join(args[:2])}: {why}')
+        return p.stdout
+
+    def ask(self, *args):
+        return json.loads(self.rex(*args) or 'null')
+
+    def sessions(self):
+        return (self.ask('ls', '--json') or {}).get('sessions') or []
+
+    def blocks(self):
+        """[(session label, window, block)] of every terminal block."""
+        out = []
+        for s in self.sessions():
+            d = self.ask('window', 'ls', '-s', s['session_id'], '--json') or {}  # None: closed since
+            out += [(s.get('label'), w, b) for w in d.get('windows') or [] for y in w.get('layers') or []
+                    for b in y.get('blocks') or [] if b.get('creator_name') == REX_TERMINAL]
+        return out
+
+    def record(self, found):
+        """get's record of one of blocks(), or None when it closed since."""
+        space, w, b = found
+        t = b['block_id']
+        proc, said, title = (self.ask('block', 'call', '-b', t, m) for m in ('process', 'program_status', 'title'))
+        if proc is None or said is None or title is None:
+            return None
+        child, fg = proc.get('child') or {}, proc.get('foreground')
+        live = bool(child) and not proc.get('last_exit')
+        names = [os.path.basename(x.get(k) or '').lstrip('-') for x in [fg or {}] + (proc.get('ancestors') or [])
+                 for k in ('script', 'argv0', 'invoked_path', 'name')]
+        app, state = next((AGENT_APPS[n] for n in names if n in AGENT_APPS), None), 'idle'
+        # An agent's own report, the root one first. A done or error report outlives its agent, and one that came
+        # through ssh is owned by ssh here: count only those of an agent running on this Mac, under a wrapper or not.
+        for r in sorted(said.get('records') or [], key=lambda r: bool(r.get('id'))):
+            pid = (r.get('owner') or {}).get('pid') or 0
+            if r.get('effective_app') in AGENT_APPS.values() and pid_alive(pid):
+                app = app or AGENT_APPS.get(self.agent_below(None, str(pid)))
+                if app == r['effective_app']:
+                    state = r['state']
+                    break
+        named = w.get('label') if w.get('label') != f'Window {w["window_id"][-8:]}' else None  # Rex's own name for it
+        tab = named or title.get('title') or b.get('label')
+        return {'address': t, 'state': 'live' if live else 'finished', 'reason': None, 'pid': child.get('pid'),
+                'keep': False, 'name': b.get('label'), 'labels': {}, 'where': [space, tab],
+                'status': {'app': app, 'state': state} if app and live else None, 'cwd': (fg or {}).get('cwd'),
+                'foreground': {k: fg.get(k) for k in ('pid', 'name', 'cwd')} if fg else None}
+
+    def records(self):
+        with ThreadPoolExecutor(8) as ex:
+            return [r for r in ex.map(self.record, self.blocks()) if r]
+
+    def local_get(self, t):
+        found = next((x for x in self.blocks() if x[2]['block_id'] == t), None)
+        return self.record(found) if found else None
+
+    def run(self, cmd, machine=None, name=None, cwd=None, labels=None, space=None):
+        if machine is not None:
+            return self.tmux_run(cmd, machine, name, cwd, labels)
+        # An interactive shell runs cmd, so PATH set in .zshrc counts, and a shell stays when the agent exits.
+        sh = os.environ.get('SHELL') or '/bin/zsh'
+        at = (['--cwd', cwd] if cwd else []) + ['--json', '--shell=none', '--', sh, '-lic',
+                                                f'{cmd}; exec {shlex.quote(sh)} -l']
+        sid = next((s['session_id'] for s in self.sessions() if space and s.get('label') == space), None)
+        if sid:
+            made = self.ask('window', 'new', '-s', sid, '--focus=false', *at)
+        else:
+            label = (space or '').lstrip('-') or 'warpdrive'  # rex new would read a leading - as flags
+            made = ((self.ask('new', label, *at) or {}).get('initial_windows') or [None])[0]
+        if not made or not made.get('block_ids'):
+            raise HcError(f'rex made no terminal for {space or "warpdrive"}')
+        return made['block_ids'][0]
+
+    def must(self, t, *args, **kw):
+        out = self.rex(*args, **kw)
+        if out is None:
+            raise HcError(f'rex has no terminal {t}')
+        return out
+
+    def local_interrupt(self, t):
+        self.must(t, 'send-key', '-b', t, 'escape')
+
+    def local_send(self, t, text):
+        # Rex 1.0.1 has no send --submit, though its docs show one. By stdin: a text may start with a -.
+        self.must(t, 'send', '-b', t, input=text)
+        self.must(t, 'send-key', '-b', t, 'enter')
+
+    def local_read(self, t):
+        return self.must(t, 'capture', '-b', t, '--trim')
+
+    def local_close(self, t):
+        self.rex('block', 'close', t)
+
+    def local_hint(self, t):
+        return f'rex block close {t}'
+
+    def check_installed(self, check):
+        if not shutil.which(REX):
+            check(False, 'rex installed', 'install the Rex app, then: ln -s "/Applications/Rex.app/Contents/Helpers/'
+                  'Rex Server.rex/Contents/MacOS/rex" ~/.local/bin/rex')
+        else:
+            try:
+                self.rex('server', 'status', timeout=10)
+                check(True, 'rex answers')
+            except WdError as e:
+                check(False, f'rex answers ({e})', 'start the Rex app')
+        return {m['name']: m for m in self.machines()}
 
 
 # ---------------------------------------------------------------- hc status filter (HerdrHarness.attach, hold pane)
@@ -2741,6 +2893,9 @@ def finish_local(hc, s):
     deadline = time.time() + 5
     while True:
         info = hc.get(t) or {}
+        if not info and hc.closes_on_exit:
+            s['local_terminal'] = hc.run(f'warpdrive hold {s["id"]}', cwd=s['local_cwd'], space=s.get('space'))
+            return save_session(s)
         fg = info.get('foreground') or {}
         # The pane's own program, or any shell: a pane can run its shell inside another (zsh -lic "zsh -l").
         if info.get('state') == 'live' and info.get('pid') != s['pid'] and \
@@ -3340,10 +3495,15 @@ def resume_here(cfg, hc, s):
             time.sleep(0.2)
         if hold_running(sid):
             return
-    argv, env, unset = resume_command(cfg, s, s.pop('resume_prompt', None))
+    argv, env, unset = resume_command(cfg, s, s.get('resume_prompt'))
     prefix = ['env'] + [f'-u{u}' for u in unset] + [f'{k}={v}' for k, v in env.items()] if env else []
-    s['local_terminal'] = hc.run(' '.join(shlex.quote(a) for a in prefix + argv), cwd=s['local_cwd'],
-                                 space=s.get('space'))
+    try:
+        s['local_terminal'] = hc.run(' '.join(shlex.quote(a) for a in prefix + argv), cwd=s['local_cwd'],
+                                     space=s.get('space'))
+    except WdError as e:  # the other sessions of this back must still come home
+        notify(cfg, f'{sid[:8]} is back, but no terminal could be opened for it ({e}); run warpdrive hold {sid} in one')
+        return
+    s.pop('resume_prompt', None)
     event(s, f'resumed in new local terminal {s["local_terminal"]}')
 
 

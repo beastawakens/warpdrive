@@ -3983,12 +3983,11 @@ class FakeCmux(wd.CmuxHarness):
         return procs
 
 
-class CmuxTests(Base):
-    extra_config = {'harness': 'cmux'}
+class TmuxRemoteTests(Base):
+    """A harness with tmux on the remote: a private tmux server and a remote whose claude is sleep."""
 
     def setUp(self):
         super().setUp()
-        self.cx = FakeCmux(self.cfg['remotes'])
         tmux = ['tmux', '-S', os.path.join(self.tmp, 'tmux')]  # a private server, its socket gone with self.tmp
         p = mock.patch.object(wd, 'TMUX', tmux)
         p.start()
@@ -4005,6 +4004,14 @@ class CmuxTests(Base):
         """The warpdrive a tmux session on the local remote runs: launch runs the given shell, the rest do nothing."""
         write(os.path.join(self.rhome, '.local/bin/warpdrive'),
               f'#!/bin/sh\ncase "$2" in launch) {launch};; esac\nexit 0\n', 0o755)
+
+
+class CmuxTests(TmuxRemoteTests):
+    extra_config = {'harness': 'cmux'}
+
+    def setUp(self):
+        super().setUp()
+        self.cx = FakeCmux(self.cfg['remotes'])
 
     def test_listing_maps_surfaces_to_the_record_contract(self):
         agent = self.agent_process()
@@ -4139,7 +4146,9 @@ class CmuxTests(Base):
         d = os.path.join(self.tmp, 'a#{session_name}##H b;')
         os.makedirs(d)
         t = self.cx.run('cat', machine='spark', name='wd-path', cwd=d, labels={'warpdrive': 'x;'})
-        info = self.cx.get(t)
+        deadline = time.time() + 5
+        while (info := self.cx.get(t))['cwd'] != d and time.time() < deadline:
+            time.sleep(0.05)  # the pane's cd may not have run yet
         self.assertEqual((info['state'], info['cwd'], info['labels']), ('live', d, {'warpdrive': 'x;'}))
         t = self.cx.run(f'{shlex.quote(sys.executable)} -c "pass" -- --agent claude-code', machine='spark',
                         name='wd-nodir', cwd=os.path.join(self.tmp, 'not-there'))
@@ -4206,6 +4215,161 @@ class CmuxTests(Base):
         self.assertFalse(lines[0][0])
         self.assertIn('password mode', lines[0][2])
         self.assertEqual(lines[1], (True, 'cmux answers', None))
+
+
+class FakeRex(wd.RexHarness):
+    """Rex faked at its one command runner; the remote half is real tmux.
+    A block: {space, window label, title, shell pid, agent pid or None, said (its status records), exited}."""
+
+    def __init__(self, remotes):
+        super().__init__(remotes)
+        self.all, self.calls = {}, []
+
+    def block(self, t, space='daily', window=None, title='reviews', agent=None, prog=None, said=(), exited=None):
+        self.all[t] = {'space': space, 'window': window, 'title': title, 'shell': 990000 + len(self.all),
+                       'agent': agent, 'prog': prog or {'name': '2.1.355', 'argv0': 'claude'}, 'said': list(said),
+                       'exited': exited}
+
+    def rex(self, *args, input=None, timeout=30):
+        self.calls.append(args + ((input,) if input is not None else ()))
+        if args[0] == 'ls':
+            return json.dumps({'sessions': [{'session_id': 's-' + sp, 'label': sp}
+                                            for sp in dict.fromkeys(b['space'] for b in self.all.values())]})
+        if args[:2] == ('window', 'ls'):
+            return json.dumps({'windows': [
+                {'window_id': f'window:0000{i:08d}', 'label': b['window'] or f'Window {i:08d}', 'layers': [{'blocks': [
+                    {'block_id': t, 'label': 'shell', 'creator_name': 'com.superlogical.terminal'},
+                    {'block_id': 'web', 'label': 'web', 'creator_name': 'some.other.block'}]}]}
+                for i, (t, b) in enumerate(self.all.items()) if 's-' + b['space'] == args[3]]})
+        if args[:2] == ('block', 'call'):
+            b = self.all.get(args[3])
+            if not b:
+                return None
+            shell = {'pid': b['shell'], 'name': 'zsh', 'argv0': '-zsh', 'cwd': '/w'}
+            up = b['agent'] and wd.pid_alive(b['agent'])
+            return json.dumps({
+                'process': {'child': shell, 'last_exit': b['exited'], 'ancestors': [shell] if up else [],
+                            'foreground': dict(b['prog'], pid=b['agent'], cwd='/w') if up else shell},
+                'program_status': {'records': b['said']}, 'title': {'title': b['title']}}[args[4]])
+        if args[0] == 'new' or args[:2] == ('window', 'new'):
+            t = f'block:{len(self.all) + 1}'
+            self.block(t, space=args[1] if args[0] == 'new' else args[3][2:])
+            made = {'window_id': 'w', 'block_ids': [t]}
+            return json.dumps({'session_id': 's', 'initial_windows': [made]} if args[0] == 'new' else made)
+        return ''
+
+
+class RexTests(TmuxRemoteTests):
+    extra_config = {'harness': 'rex'}
+
+    def setUp(self):
+        super().setUp()
+        self.rx = FakeRex(self.cfg['remotes'])
+
+    def test_listing_maps_blocks_to_the_record_contract(self):
+        agent = self.agent_process().pid
+        gone = self.agent_process()
+        gone.kill()
+        gone.wait()
+        says = lambda state, pid, **k: dict({'state': state, 'effective_app': 'claude-code',  # noqa: E731
+                                             'owner': {'pid': pid}}, **k)
+        self.rx.block('block:1', agent=agent, said=[says('working', agent, id='sub'), says('blocked', agent)])
+        self.rx.block('block:2', window='my tab', agent=agent)  # no report: found by its program, reads as idle
+        self.rx.block('block:3', space='misc', title='', said=[says('done', gone.pid)])  # outlived its agent
+        self.rx.block('block:4', space='misc', agent=agent,
+                      prog={'name': 'node', 'script': '/opt/homebrew/bin/codex', 'argv0': 'node'})
+        self.rx.block('block:5', space='misc', exited={'exit_code': 0})
+        ls = {t['address']: t for t in self.rx.ls()}
+        self.assertEqual(ls['block:1'], {'address': 'block:1', 'agent': 'claude-code', 'name': 'shell',
+                                         'status': 'blocked', 'where': ['daily', 'reviews'], 'cwd': '/w'})
+        self.assertEqual({t: (r['agent'], r['status'], r['where'][1]) for t, r in ls.items() if t != 'block:1'},
+                         {'block:2': ('claude-code', 'idle', 'my tab'), 'block:3': (None, None, 'shell'),
+                          'block:4': ('codex', 'idle', 'reviews')})
+        info = self.rx.get('block:1')
+        self.assertEqual((info['state'], info['pid'], info['foreground']['pid']), ('live', 990000, agent))
+        self.assertEqual(self.rx.get('block:5')['state'], 'finished')
+        # Through ssh the remote agent's report is owned by the ssh here; under a wrapper here, by the wrapper.
+        ssh = self.agent_process().pid
+        self.rx.block('block:6', agent=ssh, prog={'name': 'ssh', 'argv0': 'ssh'}, said=[says('working', ssh)])
+        self.assertIsNone(self.rx.get('block:6')['status'])
+        with mock.patch.object(wd, 'run', return_value=types.SimpleNamespace(
+                stdout=f'{ssh} 1 /usr/bin/op\n{ssh + 1} {ssh} /opt/bin/claude\n')):
+            self.assertEqual(self.rx.get('block:6')['status'], {'app': 'claude-code', 'state': 'working'})
+        self.assertIsNone(self.rx.get('block:9'))
+
+    @unittest.skipUnless(shutil.which('tmux'), 'tmux not installed')
+    def test_go_and_back(self):
+        proj = self.make_repo('proj')
+        agent, _ = self.claude_session(proj)
+        self.rx.block('block:1', agent=agent.pid,
+                      said=[{'state': 'working', 'effective_app': 'claude-code', 'owner': {'pid': agent.pid}}])
+        self.assertEqual(wd.go(self.cfg, ['block:1'], hc=self.rx), 0)
+        s = wd.load_session(SID)
+        rt = s['remote_terminal']
+        self.assertEqual((s['owner'], rt, s['space'], s['tab']), ('remote', f'spark/wd-{SID[:8]}', 'daily', 'reviews'))
+        agent.wait(timeout=2)  # stopped here
+        esc = self.rx.calls.index(('send-key', '-b', 'block:1', 'escape'))  # it was working
+        hold = self.rx.calls.index(('send', '-b', 'block:1', f'warpdrive hold {SID}'))
+        self.assertLess(esc, hold)
+        self.assertEqual(self.rx.calls[hold + 1], ('send-key', '-b', 'block:1', 'enter'))
+        self.assertTrue(wd.is_ours(self.rx.get(rt), SID))
+
+        self.assertEqual(wd.back(self.cfg, [SID[:8]], hc=self.rx), 0)
+        self.assertIsNone(self.rx.get(rt))
+        s = wd.load_session(SID)
+        self.assertEqual((s['owner'], s['local_terminal']), ('local', 'block:2'))
+        new = [c for c in self.rx.calls if c[:2] == ('window', 'new')][-1]  # no hold ran: a new window, same session
+        self.assertEqual(new[new.index('-s') + 1], 's-daily')
+        self.assertIn(f'claude --resume {SID}', new[-1])
+        self.assertRegex(new[-1], r'; exec \S+ -l$', 'a shell stays when the agent exits')
+
+    @unittest.skipUnless(shutil.which('tmux'), 'tmux not installed')
+    def test_a_block_that_closes_with_its_agent_gets_a_new_window_on_hold(self):
+        agent, _ = self.claude_session(self.make_repo('proj'))
+        self.rx.block('block:1', space='-daily', agent=agent.pid)
+        real = self.rx.rex
+
+        def rex(*args, **kw):
+            if not wd.pid_alive(agent.pid):  # rex run -- claude: the block goes with its program
+                self.rx.all.pop('block:1', None)
+            return real(*args, **kw)
+        with mock.patch.object(self.rx, 'rex', rex):
+            self.assertEqual(wd.go(self.cfg, ['block:1'], hc=self.rx), 0)
+        new = [c for c in self.rx.calls if c[0] == 'new'][-1]
+        self.assertEqual(new[1], 'daily', 'a leading - would read as flags')
+        self.assertIn(f'warpdrive hold {SID};', new[-1])
+        self.assertEqual(new[new.index('--cwd') + 1], wd.load_session(SID)['local_cwd'])
+        self.assertIn(wd.load_session(SID)['local_terminal'], self.rx.all)
+
+    @unittest.skipUnless(shutil.which('tmux'), 'tmux not installed')
+    def test_back_goes_on_when_no_terminal_opens(self):
+        agent, _ = self.claude_session(self.make_repo('proj'))
+        self.rx.block('block:1', agent=agent.pid)
+        self.assertEqual(wd.go(self.cfg, ['block:1'], hc=self.rx), 0)
+        with mock.patch.object(self.rx, 'run', side_effect=wd.HcError('rex new: Error: no')):
+            wd.back(self.cfg, [SID[:8]], hc=self.rx)
+        self.assertEqual(wd.load_session(SID)['owner'], 'local')
+        self.assertTrue(all(r['owner'] == 'local' for r in wd.load_repos().values()), 'the end of back still ran')
+
+    def test_what_rex_itself_answers(self):
+        fake = os.path.join(self.tmp, 'rex')
+        write(fake, '#!/bin/sh\ncase "$2" in\n'
+              'block) echo "Error: block target \\"x\\" not found" >&2; exit 3;;\n'
+              'send) echo "Error: unknown flag: --submit" >&2; echo >&2; echo "Run rex send --help" >&2; exit 2;;\n'
+              'esac\nexit 0\n', 0o755)
+        h = wd.RexHarness(self.cfg['remotes'])
+        with mock.patch.object(wd, 'REX', fake):
+            h.close('block:x')  # gone already
+            self.assertRaisesRegex(wd.HcError, 'rex send -b: Error: unknown flag', h.send, 'block:x', 'hi')
+        with mock.patch.object(wd, 'REX', os.path.join(self.tmp, 'none')):
+            self.assertRaisesRegex(wd.HcError, 'rex not found on PATH', h.ls)
+
+    def test_config_names_it(self):
+        p = wd.config_path()
+        cfg = json.loads(read(p))
+        del cfg['remote']['hc_machine']
+        write(p, json.dumps(cfg))
+        self.assertIsInstance(wd.harness(wd.load_config()), wd.RexHarness)
 
 
 if __name__ == '__main__':
