@@ -846,6 +846,24 @@ class Harness:
         """Close remote terminal t for good, waiting up to wait seconds for its program to stop."""
         raise NotImplementedError
 
+    def before_stop(self, s):
+        """move: ready local pane s['local_terminal'] for its agent to be stopped, so this app does not start it again."""
+
+    def after_stop(self, s):
+        """move: the same, once the agent is dead. Never raises."""
+
+    def labels_in(self, space):
+        """Labels for run that put a new local terminal in space, when run's own space does not."""
+        return {}
+
+    def named_tab(self, t, tab):
+        """tab, from local terminal t's ls record, if someone gave it that name; None for a title a program set."""
+        return None
+
+    def name_here(self, t, space, tab):
+        """Name local terminal t's tab, and its space if labels_in made it. Best effort."""
+        raise NotImplementedError
+
     def close_hint(self, t):
         """The command a user runs to close t by hand."""
         raise NotImplementedError
@@ -913,6 +931,9 @@ class HerdrHarness(Harness):
     cli = 'hc'
     detach_keys = 'Ctrl+\\'
 
+    def __init__(self):
+        self.made = {}  # space name: the ID labels_in made for it
+
     def call(self, sub, *args, timeout=30):
         try:
             # Without HC_TERMINAL_ID: warpdrive acts for itself, so hc must not wrap what it types in
@@ -956,7 +977,7 @@ class HerdrHarness(Harness):
         args += (['--name', name] if name is not None else []) + ['--outlive-parent', '--no-parent']
         args += ['--cwd', cwd] if cwd is not None else []
         args += [a for k, v in (labels or {}).items() for a in ('--label', f'{k}={v}')]
-        info = self.call('run', *args, cmd)
+        info = self.call('run', *args, cmd if machine is not None else shlex.join(then_shell(cmd)))
         if machine is None:
             return info.get('address')
         addr = info['address']
@@ -977,6 +998,31 @@ class HerdrHarness(Harness):
         info = self.get(t) or {}
         if info.get('pid') == pid and not info.get('keep'):  # the agent is the terminal's program: no shell under it
             self.keep(t)
+
+    def before_stop(self, s):
+        info = self.get(s['local_terminal']) or {}
+        if info.get('pid') == s['pid'] and info.get('keep'):  # hc may resume a kept agent that a signal ended
+            self.keep(s['local_terminal'], False)
+
+    def labels_in(self, space):
+        """A new tab in the local space of that name, or in a new space that name_here names."""
+        sid = self.made.get(space)
+        for t in [] if sid else self.ls():
+            if self.is_local(t['address']) and self.split_where(t.get('where'))[0] == space:
+                sid = ((self.get(t['address']) or {}).get('labels') or {}).get('herdr.space')
+                if sid:
+                    break
+        if not sid:
+            sid = self.made[space] = 'sp' + uuid.uuid4().hex
+        return {'herdr.space': sid, 'herdr.tab': 'tb' + uuid.uuid4().hex}
+
+    def named_tab(self, t, tab):
+        return None if re.fullmatch(r'(tab )?\d+', tab or '') else tab  # Herdr's own names
+
+    def name_here(self, t, space, tab):
+        labels = (self.get(t) or {}).get('labels') or {}
+        names = [('space', labels.get('herdr.space'), space)] if labels.get('herdr.space') == self.made.get(space) else []
+        self.rename(names + [('tab', labels.get('herdr.tab'), tab)], time.time() + 5)
 
     def close(self, t, wait=10):
         info = self.get(t)
@@ -1074,17 +1120,21 @@ class HerdrHarness(Harness):
                     live.append(t)
             except WdError as e:
                 log(f'could not move {t} into the session\'s space: {e}')
+        names = [('space', place['space'], place['space_name']), ('tab', place['tab'], place['tab_name'])]
+        names += [('tab', place['deps_tab'], 'deps')] if live else []
+        self.rename([(kind, f'{m}/{pid}', name) for kind, pid, name in names], deadline)
+
+    def rename(self, names, deadline):
+        """Name spaces and tabs in the Herdr app: names is [('space' or 'tab', ID, name)]."""
         app = shutil.which(HERDR_APP)
         if not app:
             return
-        names = [('space', place['space'], place['space_name']), ('tab', place['tab'], place['tab_name'])]
-        names += [('tab', place['deps_tab'], 'deps')] if live else []
         for kind, pid, name in names:
             if not name:
                 continue
             while True:  # the app picks up a new terminal's space within about a second
                 try:
-                    p = subprocess.run([app, 'do', f'{kind}.rename', '--id', f'{m}/{pid}', '--name', name],
+                    p = subprocess.run([app, 'do', f'{kind}.rename', '--id', pid, '--name', name],
                                        capture_output=True, text=True, stdin=subprocess.DEVNULL,
                                        timeout=max(0.5, deadline - time.time()))
                     done, err = p.returncode == 0, (p.stdout or p.stderr).strip()
@@ -1135,6 +1185,12 @@ TMUX_NO_SOCKET = re.compile(r'error connecting to (.+) \(No such file or directo
 
 def last_line(p):
     return ((p.stderr or p.stdout or '').strip().splitlines() or [f'exit {p.returncode}'])[-1]
+
+
+def then_shell(cmd):
+    """argv for a local terminal: an interactive shell runs cmd, so PATH set in .zshrc counts, and a shell stays after it."""
+    sh = os.environ.get('SHELL') or '/bin/zsh'
+    return [sh, '-lic', f'{cmd}; exec {shlex.quote(sh)} -l']
 
 
 def open_app(name):
@@ -1534,6 +1590,25 @@ class CmuxHarness(LocalAppHarness):
             raise HcError(f'cmux new-workspace: no terminal in what it made ({out.strip()})')
         return sid
 
+    def in_workspace(self, t):
+        """--workspace and --surface for t: cmux takes a missing workspace for the caller's."""
+        ws = next((w['id'] for w, ss in self.workspaces() if any(s['id'] == t for s in ss)), None)
+        if not ws:
+            raise HcError(f'cmux has no terminal {t}')
+        return ['--workspace', ws, '--surface', t]
+
+    def after_stop(self, s):
+        # cmux keeps a command to resume the agent with, for when it next opens. Claude's exit hook clears it, but
+        # Codex's stays, as does any agent's that had to be killed.
+        try:
+            self.cmux('surface', 'resume', 'clear', *self.in_workspace(s['local_terminal']), '--checkpoint', s['id'])
+        except WdError as e:
+            say(f'{s["id"][:8]}: cmux may start it again when it next opens ({e}); close its old tab in cmux')
+
+    def name_here(self, t, space, tab):
+        if tab:
+            self.cmux('rename-tab', *self.in_workspace(t), '--', tab)
+
     def local_show(self, t):
         self.cmux('focus-panel', '--panel', t)  # with no --workspace it selects the panel's own
         open_app('cmux')
@@ -1598,6 +1673,9 @@ class RexHarness(LocalAppHarness):
                     for b in y.get('blocks') or [] if b.get('creator_name') == REX_TERMINAL]
         return out
 
+    def window_name(self, w):
+        return w.get('label') if w.get('label') != f'Window {w["window_id"][-8:]}' else None  # Rex's own name for it
+
     def record(self, found):
         """get's record of one of blocks(), or None when it closed since."""
         s, w, b = found
@@ -1619,8 +1697,7 @@ class RexHarness(LocalAppHarness):
                 if app == r['effective_app']:
                     state = r['state']
                     break
-        named = w.get('label') if w.get('label') != f'Window {w["window_id"][-8:]}' else None  # Rex's own name for it
-        tab = named or title.get('title') or b.get('label')
+        tab = self.window_name(w) or title.get('title') or b.get('label')
         return {'address': t, 'state': 'live' if live else 'finished', 'reason': None, 'pid': child.get('pid'),
                 'keep': False, 'name': b.get('label'), 'labels': {}, 'where': [s.get('label'), tab],
                 'status': {'app': app, 'state': state} if app and live else None, 'cwd': (fg or {}).get('cwd'),
@@ -1637,10 +1714,7 @@ class RexHarness(LocalAppHarness):
     def run(self, cmd, machine=None, name=None, cwd=None, labels=None, space=None):
         if machine is not None:
             return self.tmux_run(cmd, machine, name, cwd, labels)
-        # An interactive shell runs cmd, so PATH set in .zshrc counts, and a shell stays when the agent exits.
-        sh = os.environ.get('SHELL') or '/bin/zsh'
-        at = (['--cwd', cwd] if cwd else []) + ['--json', '--shell=none', '--', sh, '-lic',
-                                                f'{cmd}; exec {shlex.quote(sh)} -l']
+        at = (['--cwd', cwd] if cwd else []) + ['--json', '--shell=none', '--', *then_shell(cmd)]
         sid = next((s['session_id'] for s in self.sessions() if space and s.get('label') == space), None)
         if sid:
             made = self.ask('window', 'new', '-s', sid, '--focus=false', *at)
@@ -1650,6 +1724,14 @@ class RexHarness(LocalAppHarness):
         if not made or not made.get('block_ids'):
             raise HcError(f'rex made no terminal for {space or "warpdrive"}')
         return made['block_ids'][0]
+
+    def named_tab(self, t, tab):
+        return next((self.window_name(w) for _, w, b in self.blocks() if b['block_id'] == t), None)
+
+    def name_here(self, t, space, tab):
+        found = next(((s, w) for s, w, b in self.blocks() if b['block_id'] == t), None)
+        if tab and found:
+            self.rex('window', 'rename', '-s', found[0]['session_id'], found[1]['window_id'], '--', tab)
 
     def must(self, t, *args, **kw):
         out = self.rex(*args, **kw)
@@ -1840,6 +1922,9 @@ def stop_pid(pid, grace=5):
     if pid_alive(pid):
         with contextlib.suppress(ProcessLookupError):
             os.kill(pid, signal.SIGKILL)
+        deadline = time.time() + grace  # a big process takes a moment to go, and callers ask at once
+        while pid_alive(pid) and time.time() < deadline:
+            time.sleep(0.1)
 
 
 def settle(paths, quiet=0.5, limit=SETTLE_MAX):
@@ -2476,14 +2561,16 @@ def resolve_claude(cfg, info):
             raise WdError(f'session file for {sid[:8]} not found under {ldir}/projects')
         f = found[0]
     return {'id': sid, 'agent': 'claude-code', 'account': acc['name'], 'local_cwd': cwd,
-            'local_session_file': f, 'pid': pid}
+            'local_session_file': f, 'pid': pid, '_status': d.get('status')}
 
 
 def rollout_cwd(path):
+    """The folder of a Codex thread, or None for one no terminal shows: codex exec, a subagent, Codex's own reviewer."""
     try:
         with open(path) as f:
-            d = json.loads(f.readline())
-        return (d.get('payload') or {}).get('cwd')
+            d = json.loads(f.readline()).get('payload') or {}
+        hidden = d.get('source') == 'exec' or d.get('thread_source') in ('subagent', 'guardian_review')
+        return None if hidden else d.get('cwd')
     except (OSError, ValueError, AttributeError):
         return None
 
@@ -2501,12 +2588,12 @@ def codex_thread_path(cwd):
         con = sqlite3.connect('file:' + max(dbs, key=os.path.getmtime) + '?mode=ro', uri=True, timeout=1)
         try:
             rows = con.execute('SELECT rollout_path FROM threads WHERE cwd = ? AND archived = 0 '
-                               'ORDER BY updated_at DESC LIMIT 2', (cwd,)).fetchall()
+                               'ORDER BY updated_at DESC', (cwd,)).fetchall()
         finally:
             con.close()
     except (sqlite3.Error, OSError):
         return None
-    paths = [r[0] for r in rows if r[0] and os.path.isfile(r[0])]
+    paths = [r[0] for r in rows if r[0] and os.path.isfile(r[0]) and rollout_cwd(r[0])]
     return paths[0] if len(paths) == 1 else None
 
 
@@ -2527,6 +2614,7 @@ def resolve_codex(info):
     if len(found) > 1:
         raise WdError('codex has several rollouts open: ' + ', '.join(sorted(found)))
     cwd = fg.get('cwd') or info.get('cwd')
+    own = bool(found)  # before 0.177, or with --no-daemon: the terminal's own process runs the turns
     if found:
         path = found.pop()
     else:
@@ -2553,7 +2641,7 @@ def resolve_codex(info):
     if not m:
         raise WdError(f'cannot read a session id from {path}')
     return {'id': m.group(1), 'agent': 'codex', 'account': 'codex',
-            'local_cwd': rollout_cwd(path) or cwd, 'local_session_file': path, 'pid': pid}
+            'local_cwd': rollout_cwd(path) or cwd, 'local_session_file': path, 'pid': pid, '_daemon': not own}
 
 
 # ---------------------------------------------------------------- go 3: what to sync
@@ -2993,15 +3081,15 @@ def finish_local(hc, s):
     hc.send(t, f'warpdrive hold {s["id"]}')
 
 
-def carry_on(cfg, hc, s):
+def carry_on(hc, s, to, here):
     """After a failed move that interrupted the local agent: tell it to carry on, as nothing else would. Only an
     agent still running and idle: one someone has prompted since is left alone."""
     t = s['local_terminal']
     try:
         info = hc.get(t) or {}
         if pid_alive(s['pid']) and (info.get('status') or {}).get('state') in ('idle', 'done'):
-            hc.send(t, f'warpdrive could not move this session to {cfg["remote"]["name"]}, so it stays on '
-                       f'{local_name()}. Files and git state are as you left them. Carry on where you left off.')
+            hc.send(t, f'warpdrive could not move this session to {to}, so it stays '
+                       f'{here}. Files and git state are as you left them. Carry on where you left off.')
     except WdError as e:
         log(f'{s["id"][:8]}: could not tell the agent here to carry on: {e}')
 
@@ -3369,7 +3457,7 @@ def go(cfg, terminals=None, all_=False, trigger='manual', hc=None, states=None, 
         stays(s, e)
         stop_checkpoint(hc, s)
         if s['id'] in interrupted and not crash and not still:
-            carry_on(cfg, hc, s)
+            carry_on(hc, s, name, f'on {local_name()}')
     # Only a move that worked throughout and synced a repo measures what a lid close will cost.
     move = None if failed or crash or not stops or not todo else {
         'overhead': round(started_secs, 1), 'session': round(sum(stops) / len(stops), 1), 'repos': len(todo)}
@@ -3522,6 +3610,8 @@ def resume_command(cfg, s, prompt=None):
         d = expand(account(cfg, s['account'])['local_dir'])
         if d != expand('~/.claude'):
             env, unset = {'CLAUDE_CONFIG_DIR': d}, ['CLAUDE_CODE_OAUTH_TOKEN']
+        else:  # a terminal app started from another account's shell passes that account on
+            unset = ['CLAUDE_CONFIG_DIR']
     return argv + ([prompt] if prompt else []), env, unset
 
 
@@ -3589,7 +3679,7 @@ def resume_here(cfg, hc, s, home):
     if hold_running(sid):
         return True
     argv, env, unset = resume_command(cfg, s, s.get('resume_prompt'))
-    prefix = ['env'] + [f'-u{u}' for u in unset] + [f'{k}={v}' for k, v in env.items()] if env else []
+    prefix = ['env'] + [f'-u{u}' for u in unset] + [f'{k}={v}' for k, v in env.items()] if env or unset else []
     try:
         s['local_terminal'] = home.run(' '.join(shlex.quote(a) for a in prefix + argv), cwd=s['local_cwd'],
                                        space=s.get('space'))
@@ -3794,24 +3884,42 @@ def ask(prompt, timeout, default='a'):
     return (sys.stdin.readline().strip().lower() or default)[:1]
 
 
-def hold(cfg, sid, hc=None):
+def hold(cfg, sid, hc=None, moved=False):
+    """moved: in the pane move opened. It waits for the lock, then resumes the session or gives up, and never attaches."""
     home = hc or harness(cfg)
     s = find_session(sid)
     if not s:
         raise WdError(f'no handed-over session {sid}')
+    if moved:  # before move sees this pane is ready, and stops the agent
+        if not s.get('moving') or hold_running(sid):
+            print(f'The move of {sid[:8]} did not go ahead.')
+            return 1
+        agent = resume_command(cfg, s)[0][0]
+        if not shutil.which(agent):
+            raise WdError(f'{agent} is not on PATH in this terminal')
+        if not os.path.isdir(s['local_cwd']):
+            raise WdError(f'no folder {s["local_cwd"]}')
     sid, name, hc = s['id'], remote_name(cfg, s), harness_of(cfg, s, home)
     # back looks for this file to know the pane will resume the session itself.
     write_atomic(hold_file(sid), f'{os.getpid()}\n{pid_started(os.getpid())}\n')
     try:
-        return hold_loop(cfg, sid, name, hc, home)
+        return hold_loop(cfg, sid, name, hc, home, moved)
     finally:
+        drop_hold(sid)
+
+
+def drop_hold(sid):
+    if hold_pid(sid) == os.getpid():  # a later hold of the session may have written its own
         with contextlib.suppress(OSError):
             os.unlink(hold_file(sid))
 
 
-def hold_loop(cfg, sid, name, hc, home):
+def hold_loop(cfg, sid, name, hc, home, moved=False):
     while True:
         s = find_session(sid)
+        if moved and s.get('owner') == 'remote':
+            print(f'{sid[:8]} went to {name} instead.')
+            return 1
         if s.get('owner') != 'remote':
             # Decide under the lock back holds while it calls resume_here, so only one of us starts the agent.
             # exec closes the lock file (Python opens files close-on-exec), which releases it.
@@ -3819,14 +3927,20 @@ def hold_loop(cfg, sid, name, hc, home):
                 with locked():
                     s = find_session(sid)
                     if s.get('owner') != 'remote':
+                        old = s.pop('moving', None)
+                        if moved and not old:
+                            print(f'The move of {sid[:8]} did not go ahead; it stays where it was.')
+                            return 1
+                        if old and still_runs(old):  # a move that ended half way: never a second agent
+                            print(f'{sid[:8]} still runs in its old terminal, as process {old["pid"]}.')
+                            return 1
                         prompt = s.pop('resume_prompt', None)
                         save_session(s)
                         argv, env, unset = resume_command(cfg, s, prompt)
                         full = {k: v for k, v in os.environ.items() if k not in unset}
                         full.update(env)
                         os.chdir(s['local_cwd'])
-                        with contextlib.suppress(OSError):
-                            os.unlink(hold_file(sid))  # exec keeps the pid: the file would outlive hold
+                        drop_hold(sid)  # exec keeps the pid: the file would outlive hold
                         os.execvpe(argv[0], argv, full)
             except WdError as e:  # the lock: another warpdrive is still running
                 print(f'{e}; checking again.', flush=True)
@@ -3875,6 +3989,180 @@ def hold_loop(cfg, sid, name, hc, home):
                     return 0
             elif failed:
                 ask('Bringing it back failed (see above). Press Enter to attach again. ', 30)
+
+
+# ---------------------------------------------------------------- move (between terminal apps on this Mac)
+
+APPS = {'herdr': 'Herdr', 'cmux': 'cmux', 'rex': 'Rex'}
+HOLD_READY = 15  # seconds the new pane has to start its hold
+STOP_WAIT = 10  # seconds hold gives an agent that move was stopping when move itself ended
+RESUME_CHECK = 3  # seconds a resumed agent must last to count as started
+KEPT_FLAGS = {'--resume', '--continue', '--session-id', '--fork-session', '--model', '--permission-mode',
+              '-r', '-c'}  # Claude's: a resume picks the session, and brings back its model and mode
+
+
+def still_runs(old):
+    """Whether the agent a move was to stop (s['moving']) still runs."""
+    deadline = time.time() + (STOP_WAIT if old.get('stopping') else 0)
+    while pid_alive(old['pid']) and pid_started(old['pid']) == old['started']:
+        if time.time() > deadline:
+            return True
+        time.sleep(0.2)
+    return False
+
+
+def movable(cfg, src, t):
+    """resolve(t), or a WdError when stopping its agent would lose something or could resume the wrong session."""
+    s = resolve(cfg, src, t)
+    if (s['_term'].get('status') or {}).get('state') == 'blocked':
+        raise WdError('it is waiting for an answer; answer it first')
+    if s['agent'] == 'codex':
+        # The daemon holds every thread, so a pane's thread is told by its folder: two panes there are a guess.
+        out = run(['lsof', '-a', '-c', 'codex', '-d', 'cwd', '-Fpn'], check=False).stdout
+        cwds = dict(re.findall(r'^p(\d+)\n(?:f.*\n)?n(.*)$', out, re.M))
+        mine = parents(s['pid']) | set(descendants(s['pid']))
+        for pid, cwd in cwds.items():
+            tty_of = run(['ps', '-o', 'tty=', '-p', pid], check=False).stdout.strip() if int(pid) not in mine else ''
+            if tty_of.strip('?') and os.path.realpath(cwd) == os.path.realpath(s['local_cwd']):
+                raise WdError(f'another Codex runs in {cwd} (process {pid}), so which session is whose is a guess')
+        # A resumed terminal writes nothing until its next turn, so another session there can look like its own.
+        args = run(['ps', '-ww', '-o', 'args=', '-p', str(s['pid'])], check=False).stdout
+        began = re.search(r' resume (?:.* )?([0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12})', args)
+        if began and began[1] != s['id']:
+            raise WdError(f'it was started on session {began[1][:8]}, but {s["id"][:8]} is the one written since')
+        return s
+    status = s['_status']
+    if status not in (None, 'idle', 'busy'):
+        raise WdError('it runs a background command, which would stop with it' if status == 'shell' else
+                      f'Claude says it is {status}')
+    s['was_working'] = s['was_working'] or status == 'busy'  # cmux without its hooks calls every agent idle
+    if s['pid'] in parents(os.getpid()):
+        raise WdError('this command runs inside it; run it from another terminal')
+    return s
+
+
+def lost_flags(pid, agent, app):
+    """The names of the options the agent was started with that a resume does not bring back. ps does not quote, so
+    an option's name in an opening prompt counts too."""
+    args = run(['ps', '-ww', '-o', 'args=', '-p', str(pid)], check=False).stdout
+    kept = KEPT_FLAGS if agent == 'claude-code' else set()
+    ours = {'--settings', '--mcp-config'} if app == 'cmux' else set()  # its claude wrapper adds these
+    return sorted(set(re.findall(r'(?<=\s)(?:--[a-z][a-z-]+|-[a-zA-Z])(?=[\s=]|$)', args)) - kept - ours)
+
+
+@shows_progress
+def move(cfg, to, terminals=None, space=None, frm=None, src=None, dst=None):
+    """Move agent sessions from one terminal app on this Mac to another. No files move: the new app resumes them."""
+    frm = frm or cfg['harness']
+    if frm == to:
+        raise WdError(f'the sessions are in {APPS[to]} already; name another app with --from')
+    if bool(terminals) == bool(space):
+        raise WdError('name the terminals to move, or use --space')
+    src, dst = src or harness(dict(cfg, harness=frm)), dst or harness(dict(cfg, harness=to))
+    dst.ls()  # it must answer before any agent stops
+    terms = src.ls()
+    if space:
+        terminals = [t['address'] for t in here_terminals(cfg, src, terms, all_sessions())
+                     if src.split_where(t.get('where'))[0] == space]
+        if not terminals:
+            raise WdError(f'no agent terminals in {APPS[frm]} in space {space}')
+    where = {t['address']: src.split_where(t.get('where')) for t in terms}
+    done, problems = set(), 0
+    for t in terminals:
+        try:
+            move_one(cfg, src, dst, frm, to, t, where.get(t) or (None, None), done)
+        except WdError as e:
+            problems += 1
+            say(f'{t}: not moved: {e}')
+    if done and to != cfg['harness']:
+        say(f'Closing the lid and the menu bar see only {APPS[cfg["harness"]]}, the harness in {config_path()}: '
+            f'they leave sessions in {APPS[to]} alone.')
+    return 1 if problems else 0
+
+
+def move_one(cfg, src, dst, frm, to, t, where, done):
+    # The lock is per session: the new pane's hold resumes the session once it gets the lock.
+    with locked():
+        s = movable(cfg, src, t)
+        sid = s['id']
+        id8 = sid[:8]
+        old = load_session(sid) or {}
+        if old.get('owner') == 'remote':
+            raise WdError(f'session {id8} is on {remote_name(cfg, old)}; run warpdrive back {id8} first')
+        if sid in done:
+            raise WdError(f'session {id8} ran in two terminals, and the other one moved')
+        progress('step', f'Moving {id8} to {APPS[to]}')
+        space = where[0] or os.path.basename(s['local_cwd']) or 'warpdrive'
+        # cmux cannot say who named a tab, but one still as an earlier move named it keeps its name.
+        tab = src.named_tab(t, where[1]) or (where[1] if where[1] == old.get('tab') else None)
+        s = dict(old, **s, space=space, tab=tab, owner='local', harness=frm,
+                 moving={'pid': s['pid'], 'started': pid_started(s['pid'])})
+        s.pop('resume_prompt', None)
+        flags = lost_flags(s['pid'], s['agent'], frm)
+        interrupted = False
+
+        def undo():
+            s.pop('moving')  # so the new pane, however late, gives up
+            s.pop('resume_prompt', None)
+            save_session(s)
+            if interrupted:
+                carry_on(src, s, APPS[to], f'in {APPS[frm]}')
+
+        save_session(s)
+        try:
+            new = dst.run(f'{shlex.quote(SCRIPT)} hold {sid} --moved', cwd=s['local_cwd'], space=space,
+                          labels=dst.labels_in(space))
+            deadline = time.time() + HOLD_READY
+            while not hold_running(sid):
+                if time.time() > deadline:
+                    raise WdError(f'{APPS[to]} opened {new}, but nothing answered from it within {HOLD_READY} s')
+                time.sleep(0.1)
+            # Opening the pane took seconds: the agent may have a new turn, a question or another session by now.
+            now = movable(cfg, src, t)
+            if (now['id'], now['pid']) != (sid, s['pid']):
+                raise WdError('its session changed during the move')
+            # Codex's daemon runs its turns and commands: they outlive the pane, and the resume joins them again.
+            if now['was_working'] and not now.get('_daemon'):
+                src.interrupt(t)
+                interrupted = True
+                settle([s['local_session_file']])
+                # Mid-turn, Claude says busy even with a command in the background: ask again now it has stopped.
+                deadline = time.time() + SETTLE_MAX
+                while movable(cfg, src, t).get('_status') == 'busy':
+                    if time.time() > deadline:
+                        raise WdError('its turn did not stop')
+                    time.sleep(0.2)
+                s['resume_prompt'] = (f'warpdrive moved this session from {APPS[frm]} to {APPS[to]} while you were '
+                                      'working. Files and git state are as you left them. Carry on where you left off.')
+            src.before_stop(s)
+            s['moving']['stopping'] = True
+            save_session(s)
+        except BaseException:
+            undo()
+            raise
+        # Once the agent has its signal, 'moving' stays until a hold takes it: the agent may die at any moment.
+        pane = hold_pid(sid)
+        stop_pid(s['pid'])
+        if not pid_alive(s['pid']):
+            src.after_stop(s)
+            event(s, f'moved from {APPS[frm]} to {APPS[to]} as {new}')
+        s.update(harness=to, local_terminal=new)
+        save_session(s)
+        done.add(sid)
+    try:
+        dst.name_here(new, space, tab)
+    except WdError as e:
+        log(f'{id8}: could not name its tab in {APPS[to]}: {e}')
+    while (load_session(sid) or {}).get('moving') and pane and pid_alive(pane):
+        time.sleep(0.2)  # another warpdrive can hold the lock first
+    time.sleep(RESUME_CHECK)
+    if (load_session(sid) or {}).get('moving') and pid_alive(s['pid']):  # said only once the new pane gave up
+        raise WdError(f'the agent of {id8} (process {s["pid"]}) does not stop; kill it, then run warpdrive hold {id8}')
+    if not pane or not pid_alive(pane):  # hold becomes the agent, under the same pid
+        raise WdError(f'{id8} stopped in {APPS[frm]} but did not start in {APPS[to]} ({new}); run warpdrive hold {id8} '
+                      'in any terminal to resume it')
+    say(f'{id8}: moved from {APPS[frm]} to {APPS[to]} ({space})'
+        + (f'; started again without {", ".join(flags)}' if flags else ''))
 
 
 def paused_path():
@@ -5269,6 +5557,12 @@ def main(argv=None):
     sp.add_argument('--all', action='store_true')
     sp.add_argument('--trigger', default='manual')
     sp.add_argument('ids', nargs='*')
+    sp = cmd('move', lambda a: move(load_config(), a.to, a.terminals, a.space, a.frm),
+             'move sessions to another terminal app on this Mac')  # no lock here: move_one takes it
+    sp.add_argument('--to', required=True, choices=list(APPS))
+    sp.add_argument('--from', dest='frm', choices=list(APPS), help='the app they are in (default: harness in the config)')
+    sp.add_argument('--space', help='every agent terminal in this space (a cmux workspace, a Rex session)')
+    sp.add_argument('terminals', nargs='*')
     sp = cmd('status', lambda a: status(load_config(), a.json), 'who owns what')
     sp.add_argument('--json', action='store_true')
     sp = cmd('list', lambda a: print(json.dumps(listing(load_config()))), 'sessions away and here, as JSON')
@@ -5289,8 +5583,9 @@ def main(argv=None):
     sp.add_argument('action', choices=['install', 'uninstall'])
     cmd('pause', lambda a: pause(True), 'turn the lid trigger off')
     cmd('resume', lambda a: pause(False), 'turn the lid trigger back on')
-    sp = cmd('hold', lambda a: hold(load_config(), a.id), 'run in the local pane while the remote owns ID')
+    sp = cmd('hold', lambda a: hold(load_config(), a.id, moved=a.moved), 'run in the local pane while the remote owns ID')
     sp.add_argument('id')
+    sp.add_argument('--moved', action='store_true', help=argparse.SUPPRESS)  # move types it
     sp = cmd('lid', lambda a: lid(load_config(), a.state, a.external_display, started=started), 'called by lidwatch',
              lock=True)
     sp.add_argument('state', choices=['closed', 'open'])

@@ -4,6 +4,19 @@ All notable changes to warpdrive are in this file. The format follows [Keep a Ch
 
 ## [Unreleased]
 
+### Added
+
+- `warpdrive move --to herdr|cmux|rex` moves agent sessions from one terminal app to another on the same Mac: the terminals you name, or every agent in a space with `--space`. `--from` names the app they are in, when it is not the `harness` in your config. warpdrive opens the new terminal first, so the old agent stops only once the new one is ready to take over. See "Move sessions between Herdr, cmux and Rex" in the README for what moves and what does not.
+
+### Fixed
+
+- warpdrive finds a Codex session when `codex exec`, a subagent or Codex's own approval reviewer also wrote a session in the same folder. Before, it could not tell which session the terminal used, or took the wrong one.
+- A session of the default Claude account no longer resumes under another account when the terminal app was started from that account's shell.
+
+### Changed
+
+- When `back` opens a new terminal in Herdr, a shell stays in it after the agent exits, as in cmux and Rex.
+
 ## [0.19.0] - 2026-12-22
 
 ### Added
