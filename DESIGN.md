@@ -613,9 +613,9 @@ nothing else.
 ## list and history (for the menu bar app)
 
 `warpdrive list --json` prints
-`{remote: {name, hc_machine}, remotes: [{name, hc_machine}], lid: {paused, state: open|closed|unknown}, away: [...], here: [...], hc_error}`.
-`remotes` is every remote in priority order; `remote` is the first, for apps from 0.3.0.
-`away` has one entry per remote-owned session: id, agent, account, space, tab, local_terminal,
+`{remote: {name, hc_machine}, remotes: [{name, hc_machine}], lid: {paused, state: open|closed|unknown}, away: [...], here: [...], hc_error, harness}`.
+`harness` is the config's; each `away` entry has its own, the one it went with. `remotes` is every remote in priority order; `remote` is the first, for apps from 0.3.0.
+`away` has one entry per remote-owned session: id, harness, agent, account, space, tab, local_terminal,
 remote_terminal, remote_status (the remote terminal's status in `hc ls`, or null when it is not
 live), handed_at, trigger, cwd, remote (the name of the remote it is on), not_copied (the local paths
 it left behind, as in the session file; an empty list when none). `here` has one entry per terminal `go --all` would pick, before
@@ -695,7 +695,7 @@ menu would close the submenu under the pointer.
 ```
 <remote>, <remote>...: N away · lid trigger on|off
 Away on <remote>                              one section per remote with sessions on it
-  <space> / <tab>  <status> · <time away>  >  Bring back | Show in herdr
+  <space> / <tab>  <status> · <time away>  >  Bring back | Show in <app>
                     (with not_copied: "· N not copied" ends the title, and the submenu adds one greyed line per path)
                     (no space: the local terminal, or the first 8 characters of the id)
   Bring all back                              (disabled when none)
@@ -722,15 +722,15 @@ action that would start another is disabled. While an action or lid command runs
 `~/.local/state/warpdrive/progress.json` every 0.3 s and shows its lines as headers at the end of the
 header block, changing them in place so an open menu stays open. It ignores the file when its `pid`
 is no longer running. A non-zero exit shows the last 8 lines of output
-in an alert, stdout then stderr: warpdrive gives most failure reasons on stdout. "Show in herdr" opens Herdr.app; it does not pick the terminal (`hc` has no focus command).
+in an alert, stdout then stderr: warpdrive gives most failure reasons on stdout. "Show in <app>" runs `warpdrive show ID`, beside whatever else runs, and alerts only when that fails.
 
 Commands the app runs: `back ID`, `back --all`, `go [--to=NAME] TERMINAL...`, `go [--to=NAME] --space=NAME`, `sync-config`, `doctor`,
-`pause`, `resume`, `list --json`, `history --json --limit N`.
+`pause`, `resume`, `show ID`, `list --json`, `history --json --limit N`.
 
 ### What the app reads
 
 From `warpdrive list --json`: the names in `remotes` (or `remote.name` from an older CLI); `lid.paused` (the lid trigger is on when false); each
-`away` entry's `id`, `space`, `tab`, `local_terminal`, `remote_status`, `remote` (the first remote when missing) and `handed_at` (time away is now minus
+`away` entry's `id`, `harness` (Herdr when missing, as at the top level), `space`, `tab`, `local_terminal`, `remote_status`, `remote` (the first remote when missing) and `handed_at` (time away is now minus
 `handed_at`) and `not_copied` (absent from an older CLI: nothing shown); and the `here` list of agent terminals (`space`, `tab`, `terminal`, `status`),
 which the app groups by `space`. From `warpdrive history --json --limit 15`: `at`, `event`, `space`,
 `tab`. Any of `space` and `tab` may be null. Menu actions run `back ID`, `back --all`, `go [--to=NAME] TERMINAL`,
@@ -923,6 +923,8 @@ A harness provides what `Harness` lists:
 - what go, back and hold want done, not how: `leave_shell(t, pid)` (leave a shell in the local pane once the agent
   goes), `close(t)` (close a remote terminal for good) and `attach(t)` (show the remote terminal in this pane until
   it ends or the user detaches)
+- `show(s)`: bring the harness's app to the front with away session s in it. Herdr focuses the remote terminal; cmux
+  and Rex the local pane `hold` runs in, because the remote's tmux session has none of its own
 - `may_run(t)`: whether a `run` that raised may have started t all the same, so go's rollback must stop it or leave
   the local agent idle
 - words for messages: `cli`, `detach_keys`, `close_hint(t)` and `wait_hint(t)` (the command an agent runs to wait

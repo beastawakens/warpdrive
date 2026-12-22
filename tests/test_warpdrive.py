@@ -2018,7 +2018,7 @@ class EndToEndTests(Base):
         self.assertEqual(out['lid'], {'paused': False, 'state': 'unknown'})
         rt = wd.load_session(SID)['remote_terminal']
         self.assertEqual(out['away'], [{
-            'id': SID, 'agent': 'claude-code', 'account': 'default', 'space': 'daily', 'tab': 'infosec',
+            'id': SID, 'harness': 'herdr', 'agent': 'claude-code', 'account': 'default', 'space': 'daily', 'tab': 'infosec',
             'local_terminal': 't1', 'remote_terminal': rt, 'remote_status': 'idle',
             'handed_at': wd.load_session(SID)['handed_at'], 'trigger': 'manual', 'cwd': proj, 'remote': 'spark',
             'not_copied': []}])
@@ -2028,6 +2028,24 @@ class EndToEndTests(Base):
         self.assertIsNone(out['hc_error'])
         self.hc.terms[rt]['state'] = 'finished'
         self.assertIsNone(wd.listing(self.cfg, hc=self.hc)['away'][0]['remote_status'])
+
+    def test_show_focuses_the_remote_terminal_in_herdr(self):
+        s = {'id': SID, 'remote_terminal': 'spark/t5'}
+        with mock.patch.object(wd, 'open_app') as opened:
+            self.hc.show(s)
+            self.assertEqual(read(self.herdr_log), b'do agent.focus --terminal spark/t5\n')
+            write(wd.HERDR_APP, '#!/bin/sh\necho no running terminal; exit 1\n', 0o755)
+            self.assertRaisesRegex(wd.HcError, 'did not show spark/t5: no running terminal', self.hc.show, s)
+            os.unlink(wd.HERDR_APP)
+            self.assertRaisesRegex(wd.WdError, 'not found on PATH', self.hc.show, s)
+            self.assertEqual(opened.mock_calls, [mock.call('Herdr')] * 3, 'Herdr comes to the front all the same')
+            self.assertRaisesRegex(wd.HcError, 'run warpdrive back', self.hc.show, dict(s, remote_terminal=None))
+
+    def test_list_names_the_harness_of_each_session(self):
+        wd.save_session({'id': SID, 'owner': 'remote', 'remote_terminal': 'spark/t5'})  # from before 0.19
+        wd.save_session({'id': SID[:-1] + '0', 'owner': 'remote', 'remote_terminal': 'spark/wd-1', 'harness': 'rex'})
+        out = wd.listing(self.cfg, hc=self.hc)
+        self.assertEqual((out['harness'], sorted(a['harness'] for a in out['away'])), ('herdr', ['herdr', 'rex']))
 
     def test_list_gives_what_an_away_session_left_behind(self):
         notes = os.path.join(self.work, 'notes')
@@ -2202,6 +2220,13 @@ class EndToEndTests(Base):
             with self.assertRaises(SystemExit):
                 wd.main(['--version'])
             self.assertEqual(os.environ['PATH'], '/opt/x:/bin:/usr/bin:/usr/sbin:/sbin')
+            with mock.patch('sys.stdout', new_callable=io.StringIO):
+                wd.main(['remote', 'exists', '/'])
+            self.assertEqual(os.environ['PATH'], '/opt/x:/bin:/usr/bin:/usr/sbin:/sbin', 'tool_path adds the rest there')
+            with mock.patch('sys.stdout', new_callable=io.StringIO):
+                wd.main(['history'])
+            self.assertEqual(os.environ['PATH'], '/opt/x:/bin:/usr/bin:/usr/sbin:/sbin:' + wd.expand('~/.local/bin')
+                             + ':/opt/homebrew/bin:/usr/local/bin')
 
     def test_run_names_a_missing_tool_instead_of_a_traceback(self):
         with self.assertRaisesRegex(wd.WdError, 'no-such-tool-xyz: not found on PATH'):
@@ -4235,6 +4260,21 @@ class CmuxTests(TmuxRemoteTests):
         self.assertEqual(self.cx.run('cat', machine='spark', name='wd-deps-1'), t)
         self.assertEqual(self.cx.get(t)['state'], 'live')
 
+    def test_show_focuses_the_panel(self):
+        self.cx.surface('S1')
+        with mock.patch.object(wd, 'open_app') as opened:
+            self.cx.show({'id': SID, 'local_terminal': 'S1'})
+            self.assertRaisesRegex(wd.HcError, 'the cmux terminal that showed it is closed', self.cx.show,
+                                   {'id': SID, 'local_terminal': None})
+            opened.assert_called_once_with('cmux')
+            self.assertIn(('focus-panel', '--panel', 'S1'), self.cx.calls)
+            # hold runs in another terminal by now: that one shows it
+            self.cx.surface('S2')
+            self.cx.surfaces['S2']['shell'] = os.getppid()
+            write(wd.hold_file(SID), f'{os.getpid()}\n{wd.pid_started(os.getpid())}\n')
+            self.cx.show({'id': SID, 'local_terminal': 'S1'})
+        self.assertEqual(self.cx.calls[-1], ('focus-panel', '--panel', 'S2'))
+
     def test_harness_comes_from_config_and_herdr_is_the_default(self):
         p = wd.config_path()
         cfg = json.loads(read(p))
@@ -4424,6 +4464,28 @@ class RexTests(TmuxRemoteTests):
         self.assertEqual((s['owner'], s['harness']), ('local', 'cmux'))
         self.assertIn(s['local_terminal'], cx.surfaces, 'it opens where the config says')
         self.assertIsInstance(wd.harness_of(self.cfg, {}, self.rx), wd.HerdrHarness, 'older state is Herdr\'s')
+
+    def test_show_brings_the_hold_pane_to_the_front(self):
+        wd.save_session({'id': SID, 'owner': 'remote', 'harness': 'rex', 'local_terminal': 'block:1',
+                         'remote_terminal': f'spark/wd-{SID[:8]}'})
+        cfg = wd.load_config()
+        ran, ok = [], types.SimpleNamespace(returncode=0, stdout='', stderr='')
+        with mock.patch.object(wd, 'harness', return_value=self.rx), \
+                mock.patch.object(wd, 'run', side_effect=lambda cmd, **kw: ran.append(cmd) or ok):
+            self.assertRaisesRegex(wd.HcError, f'is closed; run warpdrive hold {SID[:8]}', wd.show, cfg, SID[:8])
+            self.assertEqual(ran, [])
+            self.rx.block('block:1')
+            self.assertEqual(wd.show(cfg, SID[:8]), 0)
+            self.assertIn(('focus', 'block:1'), self.rx.calls)
+            self.assertEqual((ran[0][0], ran[0][-1], ran[1]), ('osascript', 's-daily', ['open', '-a', 'Rex']))
+            ok.returncode, ok.stderr = 1, 'execution error: Not authorized to send Apple events to Rex. (-1743)\n'
+            self.assertRaisesRegex(wd.HcError, 'Privacy & Security > Automation', wd.show, cfg, SID)
+            self.assertEqual(ran[-1], ['open', '-a', 'Rex'], 'the app still comes to the front')
+        s = wd.load_session(SID)
+        s['owner'] = 'local'
+        wd.save_session(s)
+        self.assertRaisesRegex(wd.WdError, 'is not away', wd.show, cfg, SID)
+        self.assertRaisesRegex(wd.WdError, 'no such handed-over session', wd.show, cfg, 'nope')
 
     def test_what_rex_itself_answers(self):
         fake = os.path.join(self.tmp, 'rex')

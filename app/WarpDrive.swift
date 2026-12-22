@@ -66,7 +66,8 @@ func lastLines(_ s: String, _ n: Int = 1) -> String {
 
 // ---- Data from `warpdrive list --json` and `warpdrive history --json` (shapes: DESIGN.md)
 
-struct Away { var id = "", space = "", tab = "", local = "", remote = "", status = "", machine = ""; var handed: Date?; var notCopied: [String] = [] }   // remote: its terminal; machine: the remote's name
+let harnessNames = ["herdr": "Herdr", "cmux": "cmux", "rex": "Rex"]
+struct Away { var harness = "Herdr", id = "", space = "", tab = "", local = "", remote = "", status = "", machine = ""; var handed: Date?; var notCopied: [String] = [] }   // remote: its terminal; machine: the remote's name
 struct Term { var id = "", tab = "", status = "" }
 struct Space { var name = ""; var terminals: [Term] = [] }
 struct Event { var at: Date?; var event = "", space = "", tab = "" }
@@ -78,6 +79,7 @@ func parseUpdate(_ u: Any?) -> Update? {
 }
 struct Snapshot {
     var update: Update?    // from the last update check (the app keeps it between refreshes; --dump-menu reads it from the fixture)
+    var harness = "Herdr"  // the terminal app the config names
     var remotes = ["remote"], lidTrigger = true   // in priority order
     var away: [Away] = [], spaces: [Space] = [], history: [Event] = []
     var error: String?     // list failed: nothing to show
@@ -92,19 +94,21 @@ let wdTime: DateFormatter = { let f = DateFormatter(); f.locale = Locale(identif
 func parse(list: Any?, history: Any?, update: Any? = nil) -> Snapshot {
     var s = Snapshot()
     func str(_ d: [String: Any], _ k: String) -> String { d[k] as? String ?? "" }   // JSON null counts as empty
+    func app(_ d: [String: Any]) -> String { harnessNames[str(d, "harness")] ?? "Herdr" }   // an older warpdrive names none
     if let l = list as? [String: Any] {
         // "remotes" since 0.4.0; an older warpdrive gives only "remote"
         if let rs = l["remotes"] as? [[String: Any]], !rs.isEmpty { s.remotes = rs.map { str($0, "name") } }
         else if let r = l["remote"] as? [String: Any] { s.remotes = [str(r, "name")] }
         s.lidTrigger = !((l["lid"] as? [String: Any])?["paused"] as? Bool ?? false)
         s.hcError = l["hc_error"] as? String
+        s.harness = app(l)
         for a in l["away"] as? [[String: Any]] ?? [] {
-            s.away.append(Away(id: str(a, "id"), space: str(a, "space"), tab: str(a, "tab"), local: str(a, "local_terminal"), remote: str(a, "remote_terminal"),
+            s.away.append(Away(harness: app(a), id: str(a, "id"), space: str(a, "space"), tab: str(a, "tab"), local: str(a, "local_terminal"), remote: str(a, "remote_terminal"),
                                status: str(a, "remote_status"), machine: str(a, "remote"),
                                handed: wdTime.date(from: str(a, "handed_at")), notCopied: a["not_copied"] as? [String] ?? []))
         }
         for i in s.away.indices where s.away[i].machine.isEmpty { s.away[i].machine = s.remotes[0] }
-        for t in l["here"] as? [[String: Any]] ?? [] {   // flat list; group by space, keeping herdr's order
+        for t in l["here"] as? [[String: Any]] ?? [] {   // flat list; group by space, keeping the order
             let name = str(t, "space")
             let term = Term(id: str(t, "terminal"), tab: str(t, "tab"), status: str(t, "status"))
             if let i = s.spaces.firstIndex(where: { $0.name == name }) { s.spaces[i].terminals.append(term) }
@@ -152,7 +156,7 @@ func readProgress() -> [String] {
 
 enum Action {
     case run(label: String, args: [String])
-    case showHerdr(terminal: String)
+    case show(id: String)
     case doctor, openConfig, openLog, quit
     case checkUpdate, update, updateHelp(how: String)
 }
@@ -210,7 +214,7 @@ func buildMenu(_ s: Snapshot, busy: String?) -> [Item] {
     var m: [Item] = []
     if let e = s.error { m.append(.header("warpdrive: \(e)")) }
     else { m.append(.header("\(s.remotes.joined(separator: ", ")): \(s.away.count) away · lid trigger \(s.lidTrigger ? "on" : "off")")) }
-    if let e = s.hcError { m.append(.header("herdr: \(e)")) }
+    if let e = s.hcError { m.append(.header("\(s.harness): \(e)")) }
     let up = s.update.flatMap { $0.available ? $0 : nil }
     if let u = up { m.append(.header("Update available: v\(u.latest)")) }
     if let b = busy { m.append(.header("Working: \(b)...")) }
@@ -231,7 +235,7 @@ func buildMenu(_ s: Snapshot, busy: String?) -> [Item] {
             let left = a.notCopied.isEmpty ? "" : " · \(a.notCopied.count) not copied"   // warpdrive status lists them too
             m.append(Item(title: ([name] + (a.status.isEmpty ? [] : [a.status])).joined(separator: "  ") + " · \(minutes(a.handed))" + left, children: [
                 Item(title: "Bring back", enabled: idle, action: .run(label: "bring back \(name)", args: ["back", a.id])),
-                Item(title: "Show in herdr", enabled: !a.remote.isEmpty, action: .showHerdr(terminal: a.remote))]
+                Item(title: "Show in \(a.harness)", enabled: !a.remote.isEmpty, action: .show(id: a.id))]
                 + (a.notCopied.isEmpty ? [] : [.sep, .header("Not copied")] + a.notCopied.map { Item(title: $0, enabled: false) })))
         }
     }
@@ -256,7 +260,7 @@ func buildMenu(_ s: Snapshot, busy: String?) -> [Item] {
         }
         m.append(Item(title: sp.name.isEmpty ? "(no space)" : sp.name, children: kids))
     }
-    if s.spaces.isEmpty { m.append(Item(title: "No herdr spaces", enabled: false)) }
+    if s.spaces.isEmpty { m.append(Item(title: "No agents in \(s.harness)", enabled: false)) }
 
     m.append(.sep)
     m.append(Item(title: "Recent", children: recentItems(s.history)))
@@ -299,7 +303,7 @@ func dump(_ items: [Item], _ depth: Int = 0) {
             case .updateHelp(let how): line += "  -> alert: \(updateCommand(how))"
             case .openConfig: line += "  -> open -t \(configPath)"
             case .openLog: line += "  -> open \(logPath)"
-            case .showHerdr(let t): line += "  -> herdr-app do agent.focus --terminal \(t)"
+            case .show(let id): line += "  -> warpdrive show \(id)"
             case .quit, nil: break
             }
             print(line)
@@ -587,7 +591,7 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
         guard let a = actions[sender] else { return }
         switch a {
         case .run(let label, let args): run(label, args)
-        case .doctor: run("doctor", ["doctor", "--no-launch"])   // no launch check from here: busy would hold a lid close { out, err in self.show("warpdrive doctor", out + err) }
+        case .doctor: run("doctor", ["doctor", "--no-launch"]) { out, err in self.show("warpdrive doctor", out + err) }   // no launch check from here: busy would hold a lid close
         case .checkUpdate: checkUpdate(manual: true)
         case .update: update()
         case .updateHelp(let how):
@@ -600,15 +604,13 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 show("No config yet", "There is no \(configPath). Run this in Terminal to write one, with your remote's ssh name for HOST:\n\nwarpdrive init --remote HOST")
             }
         case .openLog: NSWorkspace.shared.open(URL(fileURLWithPath: logPath))
-        case .showHerdr(let t):
-            // Focus the remote agent's pane, then bring Herdr to the front.
-            let p = Process()
-            p.executableURL = URL(fileURLWithPath: "/usr/bin/env")
-            p.arguments = ["herdr-app", "do", "agent.focus", "--terminal", t]
-            p.environment = ProcessInfo.processInfo.environment.merging(
-                ["PATH": NSHomeDirectory() + "/.local/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin"]) { _, new in new }
-            try? p.run()
-            NSWorkspace.shared.open(URL(fileURLWithPath: "/Applications/Herdr.app"))
+        case .show(let id):   // not run(): it changes nothing, so it need not wait for a move or hold up a lid close
+            log("run: \(warpdrive) show \(id)\(dryRun ? " (dry run)" : "")")
+            if dryRun { return }
+            DispatchQueue.global().async {
+                let r = runProgram([warpdrive, "show", id])
+                if r.status != 0 { DispatchQueue.main.async { self.show("Could not show it", lastLines(r.out + "\n" + r.err, 8)) } }
+            }
         case .quit: if busy == nil { NSApp.terminate(nil) }
         }
     }
@@ -673,6 +675,12 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     func show(_ title: String, _ text: String) {
+        // Not in the caller's main queue block: the queue stands still while one runs, so a move that ends behind an
+        // open alert would never clear busy.
+        RunLoop.main.perform { self.alert(title, text) }
+    }
+
+    func alert(_ title: String, _ text: String) {
         if holdingSleep { DispatchQueue.main.asyncAfter(deadline: .now() + 1) { self.show(title, text) }; return }
         let alert = NSAlert()
         alert.messageText = title

@@ -21,6 +21,7 @@ cat > "$app/Contents/Info.plist" <<EOF
   <key>CFBundleVersion</key><string>$version</string>
   <key>LSMinimumSystemVersion</key><string>11.0</string>
   <key>LSUIElement</key><true/>
+  <key>NSAppleEventsUsageDescription</key><string>WarpDrive asks Rex to show the session you pick from its menu.</string>
 </dict>
 </plist>
 EOF
