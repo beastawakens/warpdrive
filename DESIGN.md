@@ -904,6 +904,25 @@ the terminal, also on failure or Ctrl-C. It opens a terminal on the remote for a
 doctor runs it only when a version changed; it catches a new start-up prompt before a real move rolls back
 on it.
 
+## Terminal harness
+
+All terminal work goes through one object, `HC`, an instance of a `Harness` subclass, passed down as `hc`.
+`HerdrHarness` is the only one: it alone runs `hc` and `herdr-app`, and it alone reads terminal addresses
+(remote ones are `machine/tN`). Tests put `FakeHc`, a `HerdrHarness` with `hc` faked, in its place.
+
+A new harness (cmux or Rex, say) is one more subclass. It must provide what `Harness` lists:
+
+- terminals: `get`, `ls`, `run(cmd, machine, name, cwd, labels)` (returns the new address), `interrupt`,
+  `kill`, `keep`, `send`, `rm`, `read` and `attach`
+- addresses: `is_local(t)` and `machine_of(t)`, so nothing else parses them
+- machines: `machines()`, with the states pick_remote skips on (`needs_login`, `unreachable`)
+- placing: `split_where` (space and tab from an `ls` record), `place` (kept in the session's
+  `herdr_place` field), `place_labels` and `name_place`
+- doctor: `check_installed`, `check_machine` and `check_app`
+
+`get` and `ls` return Herdr's records as they are. The `Harness` docstring lists the keys warpdrive reads:
+a new harness must return those keys, with the same meanings.
+
 ## Safety rules
 
 - Never write to the local working tree except the verified fast-forward in back 3c.

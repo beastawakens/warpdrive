@@ -390,7 +390,7 @@ def remote_name(cfg, s):
     """The remote a session went to. State from 0.3.0 has no 'remote': match its terminal's machine, else the first."""
     if s.get('remote'):
         return s['remote']
-    m = (s.get('remote_terminal') or '').partition('/')[0]
+    m = (s.get('remote_terminal') or '').partition('/')[0]  # state from 0.3.0 is Herdr's
     return next((r['name'] for r in cfg['remotes'] if r['hc_machine'] == m), cfg['remotes'][0]['name'])
 
 
@@ -781,14 +781,109 @@ def push_mapped(remote, src_root, items, dst_root, transform=None, pairs=None, u
         push_files(remote, td, [b for _, b in items], dst_root, update)
 
 
-# ---------------------------------------------------------------- hc (herdr-core)
+# ---------------------------------------------------------------- terminal harness (Herdr: hc and herdr-app)
 
 class HcError(WdError):
     kind = None
 
 
-class Hc:
-    """Thin wrapper over the hc CLI. Tests swap HC for a fake."""
+class Harness:
+    """What warpdrive needs from a terminal harness; HerdrHarness is the one there is. Tests swap HC for a fake.
+    Addresses are strings the harness makes; only the harness parses them. Methods raise HcError (a WdError)
+    when the harness cannot answer.
+
+    The records get and ls return are Herdr's, kept as they are; a new harness must produce the same keys:
+      get: {address, state ('live' or not), reason, pid, keep, name, cwd, labels {k: v},
+            status {app ('claude-code' or 'codex'), state (idle, working, done, blocked, error)} or None,
+            foreground {pid, name, cwd} or None}, or None when there is no such terminal
+      ls: [{address, agent (status.app), name, status (status.state), where, cwd}], live terminals only,
+          here and on every machine
+    """
+
+    def get(self, t):
+        """The terminal's record (above), or None when it does not exist."""
+        raise NotImplementedError
+
+    def ls(self):
+        """Records (above) of every live terminal."""
+        raise NotImplementedError
+
+    def run(self, cmd, machine=None, name=None, cwd=None, labels=None):
+        """Start shell command cmd in a new background terminal, on machine or here, that outlives warpdrive and
+        its parent; labels: {k: v} as get shows them. Returns its address."""
+        raise NotImplementedError
+
+    def interrupt(self, t):
+        """Press Esc in t."""
+        raise NotImplementedError
+
+    def kill(self, t):
+        """Stop t's program; t stays, not live, until rm."""
+        raise NotImplementedError
+
+    def keep(self, t, on=True):
+        """Keep t open, a shell in its place, when its program exits. Only a live t."""
+        raise NotImplementedError
+
+    def send(self, t, text):
+        """Type text and Enter into t."""
+        raise NotImplementedError
+
+    def rm(self, t):
+        """Remove t."""
+        raise NotImplementedError
+
+    def read(self, t):
+        """t's screen as text."""
+        raise NotImplementedError
+
+    def attach(self, t, keep_status=True):
+        """Show t in this terminal until detach or exit; keep_status=False hides agent status reports."""
+        raise NotImplementedError
+
+    def machines(self, timeout=30):
+        """[{name, state}]: state is connected, connecting, needs_login or unreachable."""
+        raise NotImplementedError
+
+    def is_local(self, t):
+        """True when t is on this machine."""
+        raise NotImplementedError
+
+    def machine_of(self, t):
+        """The machine t is on, or None when t is local."""
+        raise NotImplementedError
+
+    def split_where(self, where):
+        """(space, tab) from an ls record's where; None for either it does not have."""
+        raise NotImplementedError
+
+    def place(self, cfg, s):
+        """Where session s shows on the remote, as JSON kept in s['herdr_place'], or None."""
+        raise NotImplementedError
+
+    def place_labels(self, place):
+        """Labels for run that put a terminal in place."""
+        raise NotImplementedError
+
+    def name_place(self, cfg, place, deps, deadline):
+        """Move terminals deps beside the session and name its space and tabs. Best effort, until deadline."""
+        raise NotImplementedError
+
+    def check_installed(self, check):
+        """doctor: check(good, what, fix) that the harness is installed. Returns machines() by name, {} on error."""
+        raise NotImplementedError
+
+    def check_machine(self, check, machine, ms):
+        """doctor: check that machine is connected; ms: check_installed's result."""
+        raise NotImplementedError
+
+    def check_app(self, check):
+        """doctor: checks of the harness's app, if it has one."""
+        raise NotImplementedError
+
+
+class HerdrHarness(Harness):
+    """Herdr through the hc CLI (herdr-core) and the Herdr app's CLI. Remote addresses are machine/tN."""
 
     def call(self, sub, *args, timeout=30):
         try:
@@ -828,8 +923,16 @@ class Hc:
         d = self.call('ls')
         return d if isinstance(d, list) else d.get('terminals', [])
 
-    def run(self, args):
-        return self.call('run', *args)
+    def run(self, cmd, machine=None, name=None, cwd=None, labels=None):
+        args = (['--on', machine] if machine is not None else []) + ['--bg']
+        args += (['--name', name] if name is not None else []) + ['--outlive-parent', '--no-parent']
+        args += ['--cwd', cwd] if cwd is not None else []
+        args += [a for k, v in (labels or {}).items() for a in ('--label', f'{k}={v}')]
+        info = self.call('run', *args, cmd)
+        if machine is None:
+            return info.get('address')
+        addr = info['address']
+        return addr if '/' in addr else f'{machine}/{addr}'
 
     def interrupt(self, t):
         # hc watches 10 s for an effect by default; the lid gives us about 28 s for everything.
@@ -862,19 +965,98 @@ class Hc:
             return subprocess.call(['hc', 'attach', t])
         return run_without_status(['hc', 'attach', t])
 
+    def is_local(self, t):
+        return '/' not in t
 
-HC = Hc()
+    def machine_of(self, t):
+        return None if self.is_local(t) else t.partition('/')[0]
+
+    def split_where(self, where):
+        """hc ls gives "where" as "space / tab". It has no space IDs, so a space named "a / b" reads as space a."""
+        space, _, tab = (where or '').partition(' / ')
+        return space or None, tab or None
+
+    def place(self, cfg, s):
+        """Where the session shows in Herdr on the remote: the Mac's tab name, in a space named by remote_space.
+        Herdr groups terminals by the herdr.space label, so IDs made from the names put sessions from
+        one Mac space, moved together or not, in one remote space."""
+        if not s.get('space'):
+            return None
+        names = {'space': s['space'], 'tab': s.get('tab') or '', 'from': local_name(), 'to': cfg['remote']['name']}
+        try:
+            space = cfg['remote_space'].format(**names)
+        except (KeyError, IndexError, ValueError) as e:  # never fail a lid-close handover on a config typo
+            log(f'remote_space is not a valid template ({e!r}); using the space name on this Mac')
+            space = names['space']
+        tab = names['tab']
+        h = lambda x: hashlib.sha1(x.encode()).hexdigest()[:32]  # noqa: E731
+        sp = 'sp' + h('space:' + space)
+        return {'space': sp, 'tab': 'tb' + h(f'tab:{sp}:{s["id"]}'), 'deps_tab': 'tb' + h('deps:' + sp),
+                'space_name': space, 'tab_name': tab}
+
+    def place_labels(self, place):
+        return {'herdr.space': place['space'], 'herdr.tab': place['tab']} if place else {}
+
+    def name_place(self, cfg, place, deps, deadline):
+        """Put the dependency terminals beside the session and name the space and tabs in the Herdr app.
+        Best effort, and only until deadline: without the app, Herdr names the space after the folder."""
+        m = cfg['remote']['hc_machine']
+        live = []
+        for t in deps or []:
+            try:
+                if (self.get(t) or {}).get('state') == 'live':  # a finished one has no pane to move
+                    self.label(t, {'herdr.space': place['space'], 'herdr.tab': place['deps_tab']})
+                    live.append(t)
+            except WdError as e:
+                log(f'could not move {t} into the session\'s space: {e}')
+        app = shutil.which(HERDR_APP)
+        if not app:
+            return
+        names = [('space', place['space'], place['space_name']), ('tab', place['tab'], place['tab_name'])]
+        names += [('tab', place['deps_tab'], 'deps')] if live else []
+        for kind, pid, name in names:
+            if not name:
+                continue
+            while True:  # the app picks up a new terminal's space within about a second
+                try:
+                    p = subprocess.run([app, 'do', f'{kind}.rename', '--id', f'{m}/{pid}', '--name', name],
+                                       capture_output=True, text=True, stdin=subprocess.DEVNULL,
+                                       timeout=max(0.5, deadline - time.time()))
+                    done, err = p.returncode == 0, (p.stdout or p.stderr).strip()
+                except (OSError, subprocess.TimeoutExpired) as e:
+                    done, err = False, str(e)
+                if done:
+                    break
+                if time.time() + 0.5 > deadline:
+                    log(f'could not name the {kind} "{name}" in Herdr: {err}')
+                    break
+                time.sleep(0.5)
+
+    def check_installed(self, check):
+        check(bool(shutil.which('hc')), 'hc installed', 'install herdr-core')
+        try:
+            return {m['name']: m for m in self.machines()}
+        except WdError:
+            return {}
+
+    def check_machine(self, check, machine, ms):
+        check((ms.get(machine) or {}).get('state') == 'connected', f'hc machine {machine} connected',
+              f'hc machine add {machine}')
+
+    def check_app(self, check):
+        stale = herdr_mod_stale()
+        if stale is not None:  # only once someone installed it
+            check(not stale, 'Herdr mod matches this warpdrive', 'warpdrive herdr-mod install', warn=True)
+
+
+HC = HerdrHarness()
 
 
 SHELLS = {'zsh', 'bash', 'fish', 'sh', 'dash', 'ksh', 'tcsh', 'nu'}
 HERDR_APP = 'herdr-app'  # the Herdr desktop app's CLI; tests point it elsewhere
 
 
-def qualify(machine, addr):
-    return addr if '/' in addr else f'{machine}/{addr}'
-
-
-# ---------------------------------------------------------------- hc status filter (hold pane)
+# ---------------------------------------------------------------- hc status filter (HerdrHarness.attach, hold pane)
 # OSC 7501 is how an agent tells herdr-core its state: ESC ] 7501 ; state=working BEL (or ESC \ ends it).
 OSC_7501 = re.compile(rb'\x1b\]7501;[^\x07\x1b]*(?:\x07|\x1b\\)')
 OSC_7501_CUT = re.compile(rb'\x1b(?:\]7501;[^\x07\x1b]*\x1b?|\](?:7(?:5(?:0(?:1)?)?)?)?)?$')
@@ -1572,16 +1754,10 @@ def history(limit):
     return [x for x in out if isinstance(x, dict)]
 
 
-def split_where(where):
-    """hc ls gives "where" as "space / tab". It has no space IDs, so a space named "a / b" reads as space a."""
-    space, _, tab = (where or '').partition(' / ')
-    return space or None, tab or None
-
-
-def here_terminals(cfg, terms, sessions):
+def here_terminals(cfg, hc, terms, sessions):
     """Live local agent terminals from hc ls that warpdrive could hand over."""
     away = {s.get('local_terminal') for s in sessions if s.get('owner') == 'remote'}
-    return [t for t in terms if '/' not in t['address'] and t.get('agent') in cfg['agents']
+    return [t for t in terms if hc.is_local(t['address']) and t.get('agent') in cfg['agents']
             and not (t.get('name') or '').startswith('wd-') and t['address'] not in away]
 
 
@@ -1907,12 +2083,10 @@ def start_deps(cfg, hc, rpath):
     m = cfg['remote']['hc_machine']
     name = 'wd-deps-' + hashlib.sha1(rpath.encode()).hexdigest()[:8]
     try:
-        info = hc.run(['--on', m, '--bg', '--name', name, '--outlive-parent', '--no-parent',
-                       '--cwd', rpath, remote_cmd(['install-deps', rpath])])
+        return hc.run(remote_cmd(['install-deps', rpath]), machine=m, name=name, cwd=rpath)
     except WdError as e:
         log(f'dependencies not started for {rpath}: {e}')
         return None
-    return qualify(m, info['address'])
 
 
 def sync_plain(cfg, remote, d, skipped=None):
@@ -2048,60 +2222,6 @@ def dest_lock(path):
         return _dest_locks.setdefault(path, threading.Lock())
 
 
-def herdr_place(cfg, s):
-    """Where the session shows in Herdr on the remote: the Mac's tab name, in a space named by remote_space. Herdr groups terminals by the herdr.space label, so IDs made from the names put sessions from
-    one Mac space, moved together or not, in one remote space."""
-    if not s.get('space'):
-        return None
-    names = {'space': s['space'], 'tab': s.get('tab') or '', 'from': local_name(), 'to': cfg['remote']['name']}
-    try:
-        space = cfg['remote_space'].format(**names)
-    except (KeyError, IndexError, ValueError) as e:  # never fail a lid-close handover on a config typo
-        log(f'remote_space is not a valid template ({e!r}); using the space name on this Mac')
-        space = names['space']
-    tab = names['tab']
-    h = lambda x: hashlib.sha1(x.encode()).hexdigest()[:32]  # noqa: E731
-    sp = 'sp' + h('space:' + space)
-    return {'space': sp, 'tab': 'tb' + h(f'tab:{sp}:{s["id"]}'), 'deps_tab': 'tb' + h('deps:' + sp),
-            'space_name': space, 'tab_name': tab}
-
-
-def name_place(cfg, hc, place, deps, deadline):
-    """Put the dependency terminals beside the session and name the space and tabs in the Herdr app.
-    Best effort, and only until deadline: without the app, Herdr names the space after the folder."""
-    m = cfg['remote']['hc_machine']
-    live = []
-    for t in deps or []:
-        try:
-            if (hc.get(t) or {}).get('state') == 'live':  # a finished one has no pane to move
-                hc.label(t, {'herdr.space': place['space'], 'herdr.tab': place['deps_tab']})
-                live.append(t)
-        except WdError as e:
-            log(f'could not move {t} into the session\'s space: {e}')
-    app = shutil.which(HERDR_APP)
-    if not app:
-        return
-    names = [('space', place['space'], place['space_name']), ('tab', place['tab'], place['tab_name'])]
-    names += [('tab', place['deps_tab'], 'deps')] if live else []
-    for kind, pid, name in names:
-        if not name:
-            continue
-        while True:  # the app picks up a new terminal's space within about a second
-            try:
-                p = subprocess.run([app, 'do', f'{kind}.rename', '--id', f'{m}/{pid}', '--name', name],
-                                   capture_output=True, text=True, stdin=subprocess.DEVNULL,
-                                   timeout=max(0.5, deadline - time.time()))
-                done, err = p.returncode == 0, (p.stdout or p.stderr).strip()
-            except (OSError, subprocess.TimeoutExpired) as e:
-                done, err = False, str(e)
-            if done:
-                break
-            if time.time() + 0.5 > deadline:
-                log(f'could not name the {kind} "{name}" in Herdr: {err}')
-                break
-            time.sleep(0.5)
-
-
 def launch(cfg, hc, s, deps):
     m = cfg['remote']['hc_machine']
     args = ['launch', '--agent', s['agent'], '--id', s['id'], '--account', s['account']]
@@ -2118,13 +2238,9 @@ def launch(cfg, hc, s, deps):
         args += ['--prompt', prompt]
     # No --keep (the spec has it): with keep, hc swaps an agent that exits for a shell, so the terminal
     # never finishes and hold cannot see that the remote agent ended.
-    place = s['herdr_place'] = herdr_place(cfg, s)
-    labels = ['--label', 'warpdrive=' + s['id']]
-    if place:
-        labels += ['--label', 'herdr.space=' + place['space'], '--label', 'herdr.tab=' + place['tab']]
-    info = hc.run(['--on', m, '--bg', '--name', 'wd-' + s['id'][:8], '--outlive-parent', '--no-parent',
-                   '--cwd', s['remote_cwd'], *labels, remote_cmd(args)])
-    t = qualify(m, info['address'])
+    place = s['herdr_place'] = hc.place(cfg, s)
+    t = hc.run(remote_cmd(args), machine=m, name='wd-' + s['id'][:8], cwd=s['remote_cwd'],
+               labels={'warpdrive': s['id'], **hc.place_labels(place)})
     s['remote_terminal'] = t
     wait_started(cfg, hc, t)
     if cfg['checkpoint_every'] > 0:
@@ -2161,8 +2277,7 @@ def start_checkpoint(cfg, hc, s):
     loop = ('while :; do ' + remote_cmd(['checkpoint', '--id', s['id'], *rpaths])
             + f'; sleep {max(1, int(cfg["checkpoint_every"] * 60))}; done')
     try:
-        info = hc.run(['--on', m, '--bg', '--name', 'wd-ckpt-' + s['id'][:8], '--outlive-parent', '--no-parent', loop])
-        s['checkpoint_terminal'] = qualify(m, info['address'])
+        s['checkpoint_terminal'] = hc.run(loop, machine=m, name='wd-ckpt-' + s['id'][:8])
         save_session(s)
     except (WdError, HcError) as e:
         log(f'{s["id"][:8]}: could not start the checkpoint loop on {cfg["remote"]["name"]}: {e}')
@@ -2287,11 +2402,11 @@ def go(cfg, terminals=None, all_=False, trigger='manual', hc=None, states=None, 
         raise WdError('name the terminals to hand over, or use --all or --space')
     terms = hc.ls()
     if all_:
-        terminals = [t['address'] for t in here_terminals(cfg, terms, all_sessions())
+        terminals = [t['address'] for t in here_terminals(cfg, hc, terms, all_sessions())
                      if states is None or t.get('status') in states]
     if space:
-        terminals = [t['address'] for t in here_terminals(cfg, terms, all_sessions())
-                     if split_where(t.get('where'))[0] == space]
+        terminals = [t['address'] for t in here_terminals(cfg, hc, terms, all_sessions())
+                     if hc.split_where(t.get('where'))[0] == space]
         if not terminals:
             raise WdError(f'no agent terminals here in space {space}')
     where = {t['address']: t.get('where') for t in terms}
@@ -2299,7 +2414,7 @@ def go(cfg, terminals=None, all_=False, trigger='manual', hc=None, states=None, 
     for t in terminals or []:
         try:
             s = resolve(cfg, hc, t)
-            s['space'], s['tab'] = split_where(where.get(t))
+            s['space'], s['tab'] = hc.split_where(where.get(t))
             old = load_session(s['id'])
             if old and old.get('owner') == 'remote':
                 raise WdError(f'session {s["id"][:8]} is already on {remote_name(cfg, old)}')
@@ -2584,7 +2699,7 @@ def go(cfg, terminals=None, all_=False, trigger='manual', hc=None, states=None, 
     deadline = time.time() + 3
     for s in ok:
         if s.get('herdr_place'):
-            name_place(cfg, hc, s['herdr_place'], s.get('deps_terminals'), deadline)
+            hc.name_place(cfg, s['herdr_place'], s.get('deps_terminals'), deadline)
 
     # Repos synced only for sessions that failed (repos.json kept their old record): old baseline pinned, deps stopped.
     used = {r for s in ok for r in s['repos']}
@@ -2826,9 +2941,7 @@ def resume_here(cfg, hc, s):
             return
     argv, env, unset = resume_command(cfg, s, s.pop('resume_prompt', None))
     prefix = ['env'] + [f'-u{u}' for u in unset] + [f'{k}={v}' for k, v in env.items()] if env else []
-    info = hc.run(['--bg', '--outlive-parent', '--no-parent', '--cwd', s['local_cwd'],
-                   ' '.join(shlex.quote(a) for a in prefix + argv)])
-    s['local_terminal'] = info.get('address')
+    s['local_terminal'] = hc.run(' '.join(shlex.quote(a) for a in prefix + argv), cwd=s['local_cwd'])
     event(s, f'resumed in new local terminal {s["local_terminal"]}')
 
 
@@ -3184,8 +3297,9 @@ def wait_for_remote(remote, limit=45, every=5):
 def listing(cfg, hc=None):
     """What the menu bar app shows. One hc ls and the state files only: the app calls it often.
     Without hc it still lists what is away, from the state files alone, and says why in hc_error."""
+    hc = hc or HC
     try:
-        terms, hc_error = (hc or HC).ls(), None
+        terms, hc_error = hc.ls(), None
     except WdError as e:
         terms, hc_error = [], str(e)
     by_addr = {t['address']: t for t in terms}
@@ -3197,9 +3311,9 @@ def listing(cfg, hc=None):
              'handed_at': s.get('handed_at'), 'trigger': s.get('trigger'), 'cwd': s.get('local_cwd'),
              'remote': remote_name(cfg, s), 'not_copied': s.get('not_copied', [])}
             for s in rows if s.get('owner') == 'remote']
-    here = [dict(zip(('space', 'tab'), split_where(t.get('where'))), terminal=t['address'], agent=t.get('agent'),
+    here = [dict(zip(('space', 'tab'), hc.split_where(t.get('where'))), terminal=t['address'], agent=t.get('agent'),
                  status=t.get('status'), cwd=t.get('cwd'))
-            for t in here_terminals(cfg, terms, rows)]
+            for t in here_terminals(cfg, hc, terms, rows)]
     lid_state = (read_json(os.path.join(state_dir(), 'lid.json')) or {}).get('state')
     remotes = [{'name': r['name'], 'hc_machine': r['hc_machine']} for r in cfg['remotes']]
     return {'remote': remotes[0], 'remotes': remotes,  # remote: the first, for menus from 0.3.0
@@ -3817,15 +3931,11 @@ def doctor(cfg, hc=None, only=None, launch=False, auto=True):
     remotes = [Remote(v) for v in views]
     ms = {}
     if not all(r.local for r in remotes):
-        check(bool(shutil.which('hc')), 'hc installed', 'install herdr-core')
-        try:
-            ms = {m['name']: m for m in hc.machines()}
-        except WdError:
-            pass
+        ms = hc.check_installed(check)
     for v, remote in zip(views, remotes):
         if len(views) > 1:
             print(f'== {remote.name}')
-        r = doctor_remote(v, remote, ms, check)
+        r = doctor_remote(v, remote, hc, ms, check)
         if not r:
             continue
         last = last_launch(remote.name)
@@ -3854,9 +3964,7 @@ def doctor(cfg, hc=None, only=None, launch=False, auto=True):
         check(bool(p and p.returncode == 0), 'lid angle sensor readable', 'run ./install.sh (see README)', warn=True)
         p = run(['launchctl', 'list', 'dev.warpdrive.app'], check=False)
         check(p.returncode == 0, 'WarpDrive launchd agent loaded', 'run ./install.sh', warn=True)
-    stale = herdr_mod_stale()
-    if stale is not None:  # only once someone installed it
-        check(not stale, 'Herdr mod matches this warpdrive', 'warpdrive herdr-mod install', warn=True)
+    hc.check_app(check)
     return 1 if bad else 0
 
 
@@ -3888,11 +3996,10 @@ def record_launch(name, versions):
         write_json(launch_path(), recs)
 
 
-def doctor_remote(cfg, remote, ms, check):
-    """doctor's checks of one remote (cfg is its view); ms: hc machine ls by name."""
+def doctor_remote(cfg, remote, hc, ms, check):
+    """doctor's checks of one remote (cfg is its view); ms: hc.check_installed's result."""
     if not remote.local:
-        m = cfg['remote']['hc_machine']
-        check((ms.get(m) or {}).get('state') == 'connected', f'hc machine {m} connected', f'hc machine add {m}')
+        hc.check_machine(check, cfg['remote']['hc_machine'], ms)
         p = run(['ssh', *SSH_OPTS, remote.ssh, 'true'], check=False, timeout=30)
         check(p.returncode == 0, f'ssh {remote.ssh} works without a prompt', f'ssh-copy-id {remote.ssh}')
         p = run(['ssh', *SSH_OPTS, remote.ssh,
@@ -3945,9 +4052,7 @@ def probe_launch(cfg, remote, hc, versions, check):
             if agent == 'claude-code':
                 remote.run(['trust', a['remote_json'], rreal])  # as place_session does for a move
                 args += ['--config-dir', a['remote_dir']]
-            info = hc.run(['--on', m, '--bg', '--name', 'wd-probe-' + prog, '--outlive-parent', '--no-parent',
-                           '--cwd', rreal, remote_cmd(args)])
-            t = qualify(m, info['address'])
+            t = hc.run(remote_cmd(args), machine=m, name='wd-probe-' + prog, cwd=rreal)
             wait_started(cfg, hc, t)
             check(True, f'{prog} starts cleanly on {remote.name}')
         except WdError as e:
