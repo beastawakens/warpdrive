@@ -3995,9 +3995,10 @@ class TmuxRemoteTests(Base):
         p = mock.patch.object(wd, 'TMUX_SETTLE', 0.5)
         p.start()
         self.addCleanup(p.stop)
-        # sleep under the agent's name: a started agent is a claude or codex process in the pane
-        self.remote_agent('echo "agent up $*"; exec "$HOME/.local/bin/claude" 300')
-        os.symlink(shutil.which('sleep'), os.path.join(self.rhome, '.local/bin/claude'))
+        # bash under the agent's name: a started agent is a claude or codex process in the pane. Not a link to sleep:
+        # where that is one coreutils binary (Ubuntu 26.04), it fails under another name.
+        self.remote_agent('echo "agent up $*"; exec "$HOME/.local/bin/claude" -c "sleep 300; :"')
+        os.symlink(shutil.which('bash'), os.path.join(self.rhome, '.local/bin/claude'))
 
     def remote_agent(self, launch):
         """The warpdrive a tmux session on the local remote runs: launch runs the given shell, the rest do nothing."""
@@ -4091,7 +4092,7 @@ class CmuxTests(TmuxRemoteTests):
     @unittest.skipUnless(shutil.which('tmux'), 'tmux not installed')
     def test_ownership_send_read_and_close_through_tmux(self):
         t = self.cx.run('cat', machine='spark', name=f'wd-{SID[:8]}', cwd=self.tmp, labels={'warpdrive': SID})
-        info = self.cx.get(t)
+        info = self.get_in(t, self.tmp)
         self.assertEqual((info['name'], info['labels'], info['state'], info['cwd']),
                          (f'wd-{SID[:8]}', {'warpdrive': SID}, 'live', self.tmp))
         self.assertTrue(wd.is_ours(info, SID))
@@ -4111,6 +4112,12 @@ class CmuxTests(TmuxRemoteTests):
         with self.assertRaisesRegex(wd.WdError, "is not warpdrive's terminal"):
             wd.stop_remote(self.cfg, self.remote, self.cx, {'id': SID, 'remote_terminal': t})
         self.assertEqual(self.cx.get(t)['state'], 'live')
+
+    def get_in(self, t, cwd):
+        deadline = time.time() + 5
+        while (info := self.cx.get(t))['cwd'] != cwd and time.time() < deadline:
+            time.sleep(0.05)  # the pane's cd may not have run yet
+        return info
 
     def until_dead(self, t):
         deadline = time.time() + 5
@@ -4186,10 +4193,10 @@ class CmuxTests(TmuxRemoteTests):
         with mock.patch.object(wd, 'START_WAIT', 1.5):  # a wrapper with nothing under it never starts
             t = cx.run('sh -c "exec sleep 300" -- --agent claude-code', machine='spark', name='wd-wrap')
             self.assertRaisesRegex(wd.WdError, 'showed no running agent', wd.wait_started, self.cfg, cx, t)
-        t = cx.run(f"sh -c '{claude} 300; true' -- --agent claude-code", machine='spark', name='wd-under')
+        t = cx.run(f"sh -c '{claude} -c \"sleep 300; :\"; true' -- --agent claude-code", machine='spark', name='wd-under')
         wd.wait_started(self.cfg, cx, t)  # claude below the wrapper, as under caffeinate or systemd-inhibit
         self.assertEqual(cx.get(t)['status'], {'app': 'claude-code', 'state': 'idle'})
-        t = cx.run(f"sh -c '{claude} 0.2; exit 1' -- --agent claude-code", machine='spark', name='wd-dies')
+        t = cx.run(f"sh -c '{claude} -c \"sleep 0.2; :\"; exit 1' -- --agent claude-code", machine='spark', name='wd-dies')
         self.assertRaisesRegex(wd.WdError, r'ended at start \(exit 1\)', wd.wait_started, self.cfg, cx, t)
 
     @unittest.skipUnless(shutil.which('tmux'), 'tmux not installed')
@@ -4197,9 +4204,7 @@ class CmuxTests(TmuxRemoteTests):
         d = os.path.join(self.tmp, 'a#{session_name}##H b;')
         os.makedirs(d)
         t = self.cx.run('cat', machine='spark', name='wd-path', cwd=d, labels={'warpdrive': 'x;'})
-        deadline = time.time() + 5
-        while (info := self.cx.get(t))['cwd'] != d and time.time() < deadline:
-            time.sleep(0.05)  # the pane's cd may not have run yet
+        info = self.get_in(t, d)
         self.assertEqual((info['state'], info['cwd'], info['labels']), ('live', d, {'warpdrive': 'x;'}))
         t = self.cx.run(f'{shlex.quote(sys.executable)} -c "pass" -- --agent claude-code', machine='spark',
                         name='wd-nodir', cwd=os.path.join(self.tmp, 'not-there'))
