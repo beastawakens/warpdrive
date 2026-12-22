@@ -202,6 +202,8 @@ warpdrive sync-config [--account NAME] [--remote NAME]
 warpdrive go [--all | --space NAME | TERMINAL...] [--to NAME] [--trigger T]
                                                      hand sessions over to a remote
 warpdrive back [--all | ID...] [--trigger T]         bring sessions back
+warpdrive move --to APP [--from APP] (--space NAME | TERMINAL...)
+                                                     move sessions to another terminal app on this Mac
 warpdrive status [--json]                            who owns what
 warpdrive list [--json]                              sessions away and agents here, as JSON (menu bar app)
 warpdrive history [--json] [--limit N]               recent session events, newest first, as JSON
@@ -216,7 +218,7 @@ warpdrive remote <subcommand> ...                    runs ON the remote (same sc
 
 Exit 0 on success; non-zero with a one-line reason on stderr. `--json` where useful.
 All mutating commands take an exclusive lock (`fcntl.flock` on
-`~/.local/state/warpdrive/lock`). Logs append to `~/.local/state/warpdrive/warpdrive.log`.
+`~/.local/state/warpdrive/lock`); move takes it once per session. Logs append to `~/.local/state/warpdrive/warpdrive.log`.
 URLs in logged or printed text lose any `user:token@` part.
 
 ## State
@@ -574,6 +576,37 @@ longer in config fails with a message saying to add it back.
 5. owner=local, returned_at. If the local terminal is gone, start the agent in a new local
    terminal with `hc run --bg --outlive-parent --no-parent --cwd <cwd> ...`. Otherwise the
    hold loop in that pane resumes it.
+
+## move: between terminal apps on this Mac
+
+`move --to APP` stops a session's agent in one app and resumes it in another. No files move. The rule is that two
+agents never run one session, and a session is never left without a way back. For each session, under the lock:
+
+1. Resolve it, and refuse if it is away, blocked, running a background command (Claude's `sessions/<pid>.json` says
+   `shell`), running this command, or a Codex session with another Codex terminal in its folder or started on another
+   session than the one found. `busy` in Claude's file also counts as working, because cmux without its hooks calls
+   every agent idle.
+2. Save `moving: {pid, started}`, the old agent's process, in the session's state.
+3. Open a terminal in the new app with `warpdrive hold ID --moved`, by the running script's own path. It checks that
+   the agent program and the folder exist, writes its hold file and waits for the lock. No hold file within 15 s: undo.
+4. Resolve again, as the agent may have started a turn or changed session meanwhile. Interrupt a working Claude, let
+   its file settle, check it again (mid-turn, Claude says `busy` even with a background command) and save a prompt to
+   carry on. Codex runs turns and commands in its daemon, where they outlive the terminal, and a resume joins them
+   again: no interrupt, no prompt. A Codex that holds its session file open itself (`--no-daemon`, or before 0.177)
+   is treated as Claude is.
+5. `before_stop`, save `moving.stopping`, stop the agent, `after_stop`, save the new `harness` and `local_terminal`.
+6. Release the lock. The waiting hold takes it, drops `moving` and execs the resume. move then checks that the
+   process lasts 3 s.
+
+Undo, before the agent is sent a signal, drops `moving` and tells an interrupted agent to carry on. A `hold --moved`
+that finds no `moving` gives up, so a late terminal starts nothing. After the signal `moving` stays until a hold takes
+it. Any hold that finds the old process still there gives up (after 10 s if move was stopping it), so a move that dies
+half way leaves either the old agent or `warpdrive hold ID`, never two agents.
+
+`before_stop` and `after_stop` keep the old app from starting the agent again. Herdr can resume a kept terminal whose own
+program was ended by a signal, so keep goes off first. cmux keeps a resume command for each agent and runs it when
+cmux next opens. Claude's exit hook clears it but Codex's stays, so warpdrive clears it. Rex resumes nothing unless
+you install its agent hook.
 
 ## Checkpoints
 
@@ -933,6 +966,8 @@ A harness provides what `Harness` lists:
 - machines: `machines()`, with the states pick_remote skips on (`needs_login`, `unreachable`)
 - placing: `split_where` (space and tab from an `ls` record), `place` (kept in the session's
   `herdr_place` field), `place_labels` and `name_place`
+- move: `before_stop(s)` and `after_stop(s)` (keep this app from starting a stopped agent again), `labels_in(space)` (labels
+  that put a new local terminal in a space; only Herdr needs them) and `name_here` (name the new tab and space)
 - doctor: `check_installed`, `check_machine` and `check_app`
 
 `get` and `ls` return Herdr's records. The `Harness` docstring lists the keys warpdrive reads, and every harness

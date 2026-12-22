@@ -194,6 +194,38 @@ warpdrive can work with [Rex](https://www.superlogical.com/rex) on the Mac too. 
 
 As with cmux, `back` stops the remote agent without interrupting it first, `remote_space` does nothing, `warpdrive list` shows no status for sessions away, and `warpdrive init` writes a Herdr config.
 
+### Move sessions between Herdr, cmux and Rex
+
+`warpdrive move` moves running sessions from one app to another on the same Mac. Both apps must be open.
+
+```sh
+warpdrive move --to cmux --space portal         # every agent in the space
+warpdrive move --to rex t67                     # one terminal, by its address
+warpdrive move --from cmux --to herdr --space portal
+```
+
+`--from` defaults to the `harness` in your config. `warpdrive list` shows the addresses of terminals in that app only. For another app, use `--space`, or the app's own ID: the surface ID in cmux, the block ID in Rex.
+
+For each session, warpdrive opens a terminal in the new app, stops the old agent, then resumes the session in the new terminal. If the new terminal does not open, the old agent carries on. The old terminal keeps its shell, so you can close it yourself, unless the agent was started as the terminal's own program: then it closes.
+
+What moves:
+
+- the conversation, folder and account, and Claude's model and permission mode
+- the space, as a Herdr space, a cmux workspace or a Rex session with the same name, and the tab's name if someone gave it one (cmux cannot tell, so a tab you named there loses its name)
+- a turn in progress: warpdrive interrupts Claude and tells it to carry on. Codex runs turns in a background server, so the new terminal joins the same turn; with `--no-daemon` it is interrupted like Claude
+
+What does not move: split layouts, terminals with no agent, text you have not sent, and other options you started the agent with. warpdrive lists those options.
+
+warpdrive does not move a session that:
+
+- is away on a remote: run `warpdrive back` first
+- is waiting for an answer
+- is running a background command in Claude, which would stop with it
+- is in Codex, when warpdrive cannot be sure which session the terminal shows, for example with two Codex terminals in one folder
+- runs the `warpdrive move` command itself, in Claude
+
+Closing the lid and the menu bar app see only the app your config names. warpdrive says so when it moves a session to another one. To use the new app for everything, change `harness`.
+
 ### Accounts and secrets
 
 List each Claude account in `accounts`. If you keep a setup token in the Keychain, set `keychain_token` to its service name and `setup-remote` copies it to `~/.config/warpdrive/tokens/<account>` on the remote, readable only by you. `env_vars` lists variables to copy from your login shell into `~/.config/warpdrive/env.sh` on the remote, also readable only by you.
@@ -208,6 +240,7 @@ List each Claude account in `accounts`. If you keep a setup token in the Keychai
 | `warpdrive sync-config [--account NAME] [--remote NAME]` | Copies agent settings, hooks, skills, commands, memory and one-off consents to each remote, and has it install the same plugins from their marketplaces |
 | `warpdrive go [--all \| --space NAME \| TERMINAL...] [--to NAME]` | Hands sessions over to the first remote that is ready, or the one `--to` names. `--space` takes every agent terminal in that Herdr space |
 | `warpdrive back [--all \| ID...]` | Brings sessions back |
+| `warpdrive move --to herdr\|cmux\|rex [--from APP] [--space NAME \| TERMINAL...]` | Moves sessions to another terminal app on this Mac |
 | `warpdrive herdr-mod install\|uninstall` | Copies the Herdr app mod to `~/.config/herdr-app/mods/warpdrive/` and checks it, or removes it |
 | `warpdrive update [--check] [--json] [--yes] [--no-launch-check]` | Checks for a newer release and installs it, then runs `doctor --launch` on each remote it updated. `--check` only reports |
 | `warpdrive status [--json]` | Shows which machine owns each session, its remote, and any folders or files a move left behind because they were too big |

@@ -3,12 +3,14 @@ import argparse
 import datetime
 import fcntl
 import functools
+import glob
 import hashlib
 import http.server
 import importlib.machinery
 import collections
 import io
 import importlib.util
+import itertools
 import json
 import os
 import select
@@ -111,6 +113,7 @@ class FakeHc(wd.HerdrHarness):
     Only hc run goes through the real HerdrHarness, which builds its argv."""
 
     def __init__(self):
+        super().__init__()
         self.terms, self.calls, self.n = {}, [], 100
         self.lock = threading.Lock()  # go starts agents from several threads
         self.start_state = 'live'
@@ -2266,6 +2269,11 @@ class EndToEndTests(Base):
         con = sqlite3.connect(db)
         con.execute('CREATE TABLE threads (id TEXT, rollout_path TEXT, cwd TEXT, archived INT, updated_at INT)')
         con.execute('INSERT INTO threads VALUES (?, ?, ?, 0, 1)', (CODEX_ID, roll, proj))
+        for n, meta in enumerate(({'thread_source': 'guardian_review'}, {'thread_source': 'subagent'}, {'source': 'exec'})):
+            other = roll.replace(CODEX_ID, f'{n}' * 8 + CODEX_ID[8:])  # newer, but none is the terminal's
+            write(other, json.dumps({'payload': dict(meta, cwd=proj)}) + '\n')
+            os.utime(other, (1, 1))
+            con.execute('INSERT INTO threads VALUES (?, ?, ?, 0, 2)', (other, other, proj))
         con.commit()
         con.close()
         self.hc.add('t1', pid=999999, foreground={'pid': agent.pid, 'cwd': proj}, cwd=proj,
@@ -3518,11 +3526,13 @@ class TrustTests(Base):
         with mock.patch.object(h, 'call', return_value={'address': 't7'}) as call:
             self.assertEqual(h.run('cmd', machine='spark', name='wd-x', cwd='/w',
                                    labels={'warpdrive': 'id', 'herdr.space': 'sp1'}), 'spark/t7')
-            self.assertEqual(h.run('cmd', cwd='/w'), 't7')
+            with mock.patch.dict(os.environ, {'SHELL': '/bin/zsh'}):
+                self.assertEqual(h.run('cmd', cwd='/w'), 't7')
         self.assertEqual(call.call_args_list, [
             mock.call('run', '--on', 'spark', '--bg', '--name', 'wd-x', '--outlive-parent', '--no-parent',
                       '--cwd', '/w', '--label', 'warpdrive=id', '--label', 'herdr.space=sp1', 'cmd'),
-            mock.call('run', '--bg', '--outlive-parent', '--no-parent', '--cwd', '/w', 'cmd')])
+            mock.call('run', '--bg', '--outlive-parent', '--no-parent', '--cwd', '/w',
+                      "/bin/zsh -lic 'cmd; exec /bin/zsh -l'")])  # a shell stays after a local one
 
     def rsync_exits(self, *codes):
         """Remote.rsync with rsync exiting with codes in turn; returns the rsync calls."""
@@ -4416,7 +4426,7 @@ class RexTests(TmuxRemoteTests):
         self.assertEqual((s['owner'], s['local_terminal']), ('local', 'block:2'))
         new = [c for c in self.rx.calls if c[:2] == ('window', 'new')][-1]  # no hold ran: a new window, same session
         self.assertEqual(new[new.index('-s') + 1], 's-daily')
-        self.assertIn(f'claude --resume {SID}', new[-1])
+        self.assertIn(f'env -uCLAUDE_CONFIG_DIR claude --resume {SID}', new[-1], 'the default account')
         self.assertRegex(new[-1], r'; exec \S+ -l$', 'a shell stays when the agent exits')
 
     @unittest.skipUnless(shutil.which('tmux'), 'tmux not installed')
@@ -4507,6 +4517,399 @@ class RexTests(TmuxRemoteTests):
         del cfg['remote']['hc_machine']
         write(p, json.dumps(cfg))
         self.assertIsInstance(wd.harness(wd.load_config()), wd.RexHarness)
+
+
+class MoveTests(Base):
+    """move between two faked apps. The pane it opens is real: the hold it types runs as a process here, with a fake
+    claude and codex on PATH that log how they were started and then stay up."""
+
+    def setUp(self):
+        super().setUp()
+        self.log = os.path.join(self.tmp, 'agents.log')
+        for a in ('claude', 'codex'):
+            write(os.path.join(self.lhome, '.local/bin', a),
+                  f'#!/bin/sh\necho "{a} $*|$PWD|${{CLAUDE_CONFIG_DIR-none}}" >> {self.log}\n[ -e {self.tmp}/fail ] && exit 1\nexec sleep 300\n', 0o755)
+        p = mock.patch.dict(os.environ, {'PATH': os.path.join(self.lhome, '.local/bin') + os.pathsep + os.environ['PATH']})
+        p.start()
+        self.addCleanup(p.stop)
+        for name, v in (('RESUME_CHECK', 0.3), ('HOLD_READY', 10), ('STOP_WAIT', 1)):
+            p = mock.patch.object(wd, name, v)
+            p.start()
+            self.addCleanup(p.stop)
+        self.apps = {'herdr': self.hc, 'cmux': FakeCmux(self.cfg['remotes']), 'rex': FakeRex(self.cfg['remotes'])}
+        self.panes = []
+        for h in self.apps.values():
+            self.opens(h)
+
+    def opens(self, h, ready=True):
+        """h's new local terminals really run their command."""
+        real = h.run
+
+        def run(cmd, machine=None, **kw):
+            t = real(cmd, machine=machine, **kw)
+            if ready:
+                p = subprocess.Popen(['sh', '-c', 'exec ' + cmd], cwd=kw['cwd'], stdout=subprocess.PIPE,
+                                     stderr=subprocess.STDOUT, text=True)
+                self.panes.append(p)
+                self.addCleanup(lambda: (p.kill(), p.wait(), p.stdout.close()))
+            return t
+        h.run = run
+
+    def source(self, app, cwd, sid=SID, term='t1', space='daily', tab='reviews', **kw):
+        agent, _ = self.claude_session(cwd, sid=sid, term=term, **kw)
+        if app == 'herdr':
+            self.hc.terms[term].update(where=f'{space} / {tab}')
+            return agent, term
+        del self.hc.terms[term]
+        t = {'cmux': 'S-', 'rex': 'block:src-'}[app] + term
+        if app == 'cmux':
+            self.apps['cmux'].surface(t, space=space, title=tab, agent=agent.pid)
+        else:
+            self.apps['rex'].block(t, space=space, window=tab, agent=agent.pid, said=[
+                {'state': 'working' if kw.get('working', True) else 'idle', 'effective_app': 'claude-code',
+                 'owner': {'pid': agent.pid}}])
+        return agent, t
+
+    def move(self, frm, to, *terms, **kw):
+        return wd.move(self.cfg, to, list(terms), frm=frm, src=self.apps[frm], dst=self.apps[to], **kw)
+
+    def started(self):
+        return read(self.log).decode().splitlines() if os.path.exists(self.log) else []
+
+    def status(self, agent, status, home='.claude'):
+        p = os.path.join(self.lhome, home, 'sessions', f'{agent.pid}.json')
+        write(p, json.dumps(dict(json.loads(read(p)), status=status)))
+
+    def test_every_direction(self):
+        for n, (frm, to) in enumerate(itertools.permutations(self.apps, 2)):
+            with self.subTest(frm=frm, to=to):
+                proj = self.make_repo(f'proj{n}')
+                sid = f'{n}' * 8 + SID[8:]
+                agent, t = self.source(frm, proj, sid=sid, term=f't{n + 1}', working=False, account_dir='.claude-personal')
+                self.assertEqual(self.move(frm, to, t), 0, sys.stdout.getvalue())
+                agent.wait(timeout=2)
+                self.assertEqual(self.started()[-1],
+                                 f'claude --resume {sid}|{proj}|{self.lhome}/.claude-personal', 'no prompt: it was idle')
+                self.assertIsNone(self.panes[-1].poll())
+                s = wd.load_session(sid)
+                self.assertEqual((s['owner'], s['harness'], s['space']), ('local', to, 'daily'))
+                self.assertEqual(s['tab'], None if frm == 'cmux' else 'reviews', 'cmux cannot say who named it')
+                self.assertNotIn('moving', s)
+                self.assertIsNotNone(self.apps[to].get(s['local_terminal']))
+        self.assertEqual(len(self.started()), 6)
+
+    def test_a_working_agent_is_interrupted_and_told_to_carry_on(self):
+        agent, t = self.source('herdr', self.make_repo())
+        self.assertEqual(self.move('herdr', 'rex', t), 0)
+        self.assertIn(('interrupt', 't1'), self.hc.calls)
+        self.assertRegex(self.started()[0], f'claude --resume {SID} warpdrive moved this session from Herdr to Rex .*Carry on')
+        self.assertTrue(self.started()[0].endswith('|none'), 'the default account: no other account leaks in')
+        self.assertNotIn('resume_prompt', wd.load_session(SID))
+
+    def test_claude_says_it_is_busy_when_the_app_cannot_tell(self):
+        agent, t = self.source('cmux', self.make_repo())  # no cmux hooks: reads as idle
+        self.status(agent, 'busy')
+        self.on_interrupt(self.apps['cmux'], lambda: self.status(agent, 'idle'))
+        self.assertEqual(self.move('cmux', 'herdr', t), 0)
+        self.assertIn(('send-key', '--surface', t, 'escape'), self.apps['cmux'].calls)
+        self.assertIn('Carry on', self.started()[0])
+        self.assertIn(('surface', 'resume', 'clear', '--workspace', 'ws-daily', '--surface', t, '--checkpoint', SID),
+                      self.apps['cmux'].calls, 'cmux must not start it again')
+
+    def on_interrupt(self, h, then):
+        real = h.interrupt
+        h.interrupt = lambda t: (real(t), then())
+
+    def test_a_background_command_that_shows_after_the_interrupt_stops_the_move(self):
+        for status, why in (('shell', 'background command'), ('busy', 'turn did not stop')):
+            with self.subTest(status=status), mock.patch.object(wd, 'SETTLE_MAX', 0.3):
+                agent, t = self.source('herdr', self.make_repo(status))
+                self.status(agent, 'busy')
+
+                def then():
+                    self.status(agent, status)
+                    self.hc.terms['t1']['status']['state'] = 'idle'
+                with mock.patch.object(self.hc, 'interrupt'):
+                    self.hc.interrupt.side_effect = lambda t: then()
+                    self.assertEqual(self.move('herdr', 'rex', t), 1)
+                self.assertIn(why, sys.stdout.getvalue())
+                self.assertIsNone(agent.poll())
+                self.assertIn('so it stays in Herdr', self.hc.calls[-1][2])
+        self.assertEqual(self.started(), [])
+
+    def test_an_agent_slow_to_die_is_waited_for(self):
+        gone = []  # when the process goes: 0.3 s after SIGKILL
+        alive = lambda pid: not gone or time.time() < gone[0]  # noqa: E731
+        with mock.patch.object(wd, 'pid_alive', alive), mock.patch.object(
+                os, 'kill', lambda pid, sig: gone.append(time.time() + 0.3) if sig == signal.SIGKILL else None):
+            wd.stop_pid(1, grace=1)
+        self.assertFalse(alive(1))
+
+    def test_an_agent_that_never_dies_is_reported_once_the_new_pane_gave_up(self):
+        agent, t = self.source('herdr', self.make_repo(), working=False)
+        with mock.patch.object(wd, 'stop_pid'):
+            self.assertEqual(self.move('herdr', 'cmux', t), 1)
+        self.assertIsNotNone(self.panes[0].poll(), 'or a hold by hand would be a second one')
+        self.assertIn(f'(process {agent.pid}) does not stop; kill it, then run', sys.stdout.getvalue())
+        self.assertEqual(self.started(), [])
+        self.assertFalse([c for c in self.hc.calls if c[0] == 'keep'])
+
+    def test_ctrl_c_before_the_signal_undoes_the_move(self):
+        agent, t = self.source('herdr', self.make_repo())
+        self.hc.interrupt = lambda x: self.hc.terms['t1']['status'].update(state='idle')
+        with mock.patch.object(self.hc, 'before_stop', side_effect=KeyboardInterrupt):
+            self.assertRaises(KeyboardInterrupt, self.move, 'herdr', 'cmux', t)
+        self.assertIsNone(agent.poll())
+        self.assertIn('so it stays in Herdr', self.hc.calls[-1][2])
+        self.assertNotIn('moving', wd.load_session(SID))
+
+    def test_a_leftover_pane_leaves_the_hold_file_of_another(self):
+        other = self.agent_process()
+        mine = f'{other.pid}\n{wd.pid_started(other.pid)}\n'
+        s = {'id': SID, 'agent': 'claude-code', 'account': 'default', 'local_cwd': self.work, 'owner': 'local',
+             'moving': {'pid': other.pid, 'started': 'x'}}
+        wd.save_session(s)
+        write(wd.hold_file(SID), mine)
+        self.assertEqual(wd.hold(self.cfg, SID, moved=True), 1, 'started late')
+        self.assertEqual(read(wd.hold_file(SID)).decode(), mine)
+        os.unlink(wd.hold_file(SID))
+
+        def loop(*a):  # go won the lock, and the pane it typed into wrote its own
+            write(wd.hold_file(SID), mine)
+            return 1
+        with mock.patch.object(wd, 'hold_loop', loop):
+            wd.hold(self.cfg, SID, moved=True)
+        self.assertTrue(wd.hold_running(SID))
+
+    def test_refusals_leave_the_agent_alone(self):
+        agent, t = self.source('herdr', self.make_repo(), working=False)
+
+        def refused(why, app='rex'):
+            sys.stdout.truncate(0)
+            self.assertEqual(self.move('herdr', app, t), 1)
+            self.assertRegex(sys.stdout.getvalue(), why)
+            self.assertIsNone(agent.poll())
+            self.assertEqual((self.panes, self.started()), ([], []))
+        self.hc.terms['t1']['status']['state'] = 'blocked'
+        refused('waiting for an answer')
+        self.hc.terms['t1']['status']['state'] = 'idle'
+        self.status(agent, 'shell')
+        refused('background command')
+        self.status(agent, 'idle')
+        with mock.patch.object(wd, 'parents', return_value={agent.pid}):
+            refused('runs inside it')
+        wd.save_session({'id': SID, 'owner': 'remote', 'remote': 'spark'})
+        refused('is on spark; run warpdrive back')
+        self.assertEqual(wd.load_session(SID), {'id': SID, 'owner': 'remote', 'remote': 'spark'})
+        self.assertRaisesRegex(wd.WdError, 'in Herdr already', self.move, 'herdr', 'herdr', t)
+
+    def test_a_pane_that_never_answers_undoes_the_move(self):
+        agent, t = self.source('herdr', self.make_repo())
+        self.apps['rex'] = FakeRex(self.cfg['remotes'])
+        self.opens(self.apps['rex'], ready=False)
+        with mock.patch.object(wd, 'HOLD_READY', 0.3):
+            self.assertEqual(self.move('herdr', 'rex', t), 1)
+        self.assertIsNone(agent.poll())
+        self.assertNotIn(('interrupt', 't1'), self.hc.calls)
+        self.assertNotIn('moving', wd.load_session(SID))
+        self.assertEqual(wd.hold(self.cfg, SID, moved=True), 1, 'the pane answers at last: it gives up')
+        self.assertIn('did not go ahead', sys.stdout.getvalue())
+
+    def test_an_error_after_the_interrupt_tells_the_agent_to_carry_on(self):
+        agent, t = self.source('herdr', self.make_repo())
+        real = self.hc.interrupt
+
+        def interrupt(x):
+            real(x)
+            self.hc.terms['t1']['status']['state'] = 'idle'
+        with mock.patch.object(self.hc, 'interrupt', interrupt), \
+                mock.patch.object(self.hc, 'before_stop', side_effect=wd.HcError('hc is restarting')):
+            self.assertEqual(self.move('herdr', 'cmux', t), 1)
+        self.assertIsNone(agent.poll())
+        self.assertIn('could not move this session to cmux, so it stays in Herdr', self.hc.calls[-1][2])
+        self.panes[0].wait(timeout=5)
+        self.assertEqual(self.started(), [], 'the new pane gave up')
+
+    def test_a_move_that_dies_half_way_never_leaves_two_agents(self):
+        agent = self.agent_process()
+        proj = self.make_repo()
+        s = {'id': SID, 'agent': 'claude-code', 'account': 'default', 'local_cwd': proj, 'owner': 'local',
+             'moving': {'pid': agent.pid, 'started': wd.pid_started(agent.pid), 'stopping': True}}
+        wd.save_session(s)
+        for moved in (True, False):  # the pane move opened, and a hold typed by hand
+            self.assertEqual(wd.hold(self.cfg, SID, moved=moved), 1)
+        self.assertIn('still runs in its old terminal', sys.stdout.getvalue())
+        self.assertIn('moving', wd.load_session(SID), 'kept, so a later hold checks again')
+        agent.kill()
+        with mock.patch.object(os, 'chdir'), mock.patch.object(os, 'execvpe', side_effect=SystemExit) as ex:
+            self.assertRaises(SystemExit, wd.hold, self.cfg, SID, None, True)
+        self.assertEqual(ex.call_args.args[1], ['claude', '--resume', SID])
+        self.assertNotIn('moving', wd.load_session(SID))
+
+    def test_an_agent_that_will_not_start_is_reported(self):
+        agent, t = self.source('herdr', self.make_repo(), working=False)
+        write(os.path.join(self.tmp, 'fail'), '')
+        self.assertEqual(self.move('herdr', 'cmux', t), 1)
+        self.assertIn(f'did not start in cmux (S1); run warpdrive hold {SID[:8]}', sys.stdout.getvalue())
+
+    def test_a_space_moves_as_one_and_one_refusal_does_not_stop_the_rest(self):
+        a1, _ = self.source('cmux', self.make_repo('a'), working=False)
+        a2, t2 = self.source('cmux', self.make_repo('b'), sid=self.SID2, term='t2', tab='2', working=False)
+        a3, _ = self.source('cmux', self.make_repo('c'), sid=self.SID3, term='t3', working=False)
+        other, _ = self.source('cmux', self.make_repo('d'), sid='4' + SID[1:], term='t4', space='misc', working=False)
+        self.status(a2, 'shell')
+        self.hc.add('t9', where='daily / x', labels={'herdr.space': 'spdaily'})
+        self.assertEqual(self.move('cmux', 'herdr', space='daily'), 1)
+        self.assertEqual([p.poll() is None for p in (a1, a2, a3, other)], [False, True, False, True])
+        new = [self.hc.terms[wd.load_session(s)['local_terminal']]['labels'] for s in (SID, self.SID3)]
+        self.assertEqual([x['herdr.space'] for x in new], ['spdaily'] * 2, 'the space there is')
+        self.assertNotEqual(new[0]['herdr.tab'], new[1]['herdr.tab'])
+        self.assertFalse(os.path.exists(self.herdr_log), 'nothing renamed: the space has its name, and cmux knew none for the tab')
+        self.assertRaisesRegex(wd.WdError, 'no agent terminals in cmux in space nope', self.move, 'cmux', 'herdr', space='nope')
+
+    def test_a_new_herdr_space_is_made_once(self):
+        self.source('rex', self.make_repo('a'), working=False)
+        self.source('rex', self.make_repo('b'), sid=self.SID2, term='t2', working=False)
+        self.assertEqual(self.move('rex', 'herdr', space='daily'), 0)
+        ids = {self.hc.terms[wd.load_session(s)['local_terminal']]['labels']['herdr.space'] for s in (SID, self.SID2)}
+        self.assertEqual(len(ids), 1)
+        log = read(self.herdr_log).decode()
+        self.assertIn(f'space.rename --id {ids.pop()} --name daily', log)
+        self.assertIn('--name reviews', log, 'the tab, as named in Rex')
+
+    def test_herdr_must_not_resume_an_agent_that_is_its_own_program(self):
+        agent, t = self.source('herdr', self.make_repo(), working=False)
+        self.hc.terms['t1']['pid'] = agent.pid
+        self.assertEqual(self.move('herdr', 'cmux', t), 0)
+        self.assertIn(('keep', 't1', False), self.hc.calls)
+
+    def codex(self, cwd, **meta):
+        write(os.path.join(self.lhome, '.codex/sessions/2026/12/22', f'rollout-2026-12-22T09-00-00-{CODEX_ID}.jsonl'),
+              json.dumps({'type': 'session_meta', 'payload': dict({'id': CODEX_ID, 'cwd': cwd}, **meta)}) + '\n')
+        agent = self.agent_process()
+        os.utime(glob.glob(os.path.join(self.lhome, '.codex/sessions/2026/12/22/*'))[0])
+        self.hc.add('t1', pid=999999, foreground={'pid': agent.pid, 'cwd': cwd}, cwd=cwd, where='daily / 1',
+                    status={'app': 'codex', 'state': 'working'})
+        return agent
+
+    def test_codex_moves_without_an_interrupt(self):
+        proj = self.make_repo()
+        agent = self.codex(proj)
+        reviewer = CODEX_ID[:-1] + ('0' if CODEX_ID[-1] != '0' else '1')
+        write(os.path.join(self.lhome, '.codex/sessions/2026/12/22', f'rollout-2026-12-22T09-00-01-{reviewer}.jsonl'),
+              json.dumps({'payload': {'id': reviewer, 'cwd': proj, 'thread_source': 'guardian_review'}}) + '\n')
+        self.assertEqual(self.move('herdr', 'rex', 't1'), 0, sys.stdout.getvalue())
+        agent.wait(timeout=2)
+        self.assertNotIn(('interrupt', 't1'), self.hc.calls)
+        self.assertTrue(self.started()[0].startswith(f'codex resume {CODEX_ID}|{proj}|'), 'no prompt')
+
+    def test_codex_exec_in_the_folder_is_not_the_terminals_session(self):
+        proj = self.make_repo()
+        agent = self.codex(proj, source='exec')
+        self.assertEqual(self.move('herdr', 'rex', 't1'), 1)
+        self.assertIn('no started Codex session', sys.stdout.getvalue())
+        self.assertIsNone(agent.poll())
+
+    def test_codex_resumed_on_another_session_is_refused(self):
+        agent = self.codex(self.make_repo())
+        real = wd.run
+
+        def run(cmd, **kw):
+            if cmd[:2] == ['ps', '-ww']:
+                return types.SimpleNamespace(stdout=f'codex resume {began}\n')
+            return real(cmd, **kw)
+        with mock.patch.object(wd, 'run', run):
+            began = SID
+            self.assertEqual(self.move('herdr', 'rex', 't1'), 1)
+            self.assertIn('it was started on session 11111111', sys.stdout.getvalue())
+            self.assertIsNone(agent.poll())
+            began = CODEX_ID
+            self.assertEqual(self.move('herdr', 'rex', 't1'), 0)
+
+    def test_codex_beside_another_in_the_same_folder_is_refused(self):
+        proj = self.make_repo()
+        agent = self.codex(proj)
+        real = wd.run
+
+        def run(cmd, **kw):
+            if cmd[0] == 'lsof' and '-c' in cmd:
+                return types.SimpleNamespace(stdout=f'p{agent.pid}\nfcwd\nn{proj}\np777\nfcwd\nn{proj}\np778\nfcwd\nn{proj}\n')
+            if cmd[:3] == ['ps', '-o', 'tty='] and cmd[-1] in ('777', '778'):
+                return types.SimpleNamespace(stdout='ttys001\n' if cmd[-1] == tty else '??\n')
+            return real(cmd, **kw)
+        with mock.patch.object(wd, 'run', run):
+            tty = '777'
+            self.assertEqual(self.move('herdr', 'rex', 't1'), 1)
+            self.assertIn('another Codex runs in', sys.stdout.getvalue())
+            self.assertIsNone(agent.poll())
+            tty = None  # the daemon has no terminal
+            self.assertEqual(self.move('herdr', 'rex', 't1'), 0)
+
+    def test_lost_flags_are_named(self):
+        out = types.SimpleNamespace(stdout='claude --model haiku --settings x --allowed-tools a -c -r y -p\n')
+        with mock.patch.object(wd, 'run', return_value=out):
+            self.assertEqual(wd.lost_flags(1, 'claude-code', 'cmux'), ['--allowed-tools', '-p'])
+            self.assertEqual(wd.lost_flags(1, 'claude-code', 'rex'), ['--allowed-tools', '--settings', '-p'])
+            out.stdout = 'codex -a never -c model=x --model=y resume z\n'
+            self.assertEqual(wd.lost_flags(1, 'codex', 'rex'), ['--model', '-a', '-c'])
+
+    def test_what_changes_while_the_pane_opens_stops_the_move(self):
+        def blocked(agent):
+            self.hc.terms['t1']['status']['state'] = 'blocked'
+
+        def cleared(agent):  # /clear: another session under the same process
+            p = os.path.join(self.lhome, '.claude/sessions', f'{agent.pid}.json')
+            write(p, json.dumps(dict(json.loads(read(p)), sessionId=self.SID2)))
+            write(os.path.join(self.lhome, '.claude/projects/x', f'{self.SID2}.jsonl'), '')
+        for n, (change, why) in enumerate(((blocked, 'waiting for an answer'), (cleared, 'session changed'))):
+            with self.subTest(why):
+                agent, t = self.source('herdr', self.make_repo(f'p{n}'), working=False)
+                rx = self.apps['rex']
+                real = rx.run
+                with mock.patch.object(rx, 'run', lambda *a, **k: (real(*a, **k), change(agent))[0]):
+                    self.assertEqual(self.move('herdr', 'rex', t), 1)
+                self.assertIn(why, sys.stdout.getvalue())
+                self.assertIsNone(agent.poll())
+                self.assertNotIn('moving', wd.load_session(SID))
+        self.assertEqual(self.started(), [])
+
+    def test_the_state_says_stopping_before_the_signal(self):
+        agent, t = self.source('herdr', self.make_repo(), working=False)
+        seen, real = [], wd.stop_pid
+        with mock.patch.object(wd, 'stop_pid', lambda pid: (seen.append(wd.load_session(SID)['moving']), real(pid))):
+            self.assertEqual(self.move('herdr', 'rex', t), 0)
+        self.assertTrue(seen[0]['stopping'])
+
+    def test_only_a_name_someone_gave_a_tab_moves(self):
+        proj = self.make_repo()
+        renames = lambda app: [c for c in self.apps[app].calls if 'rename' in c or 'rename-tab' in c]  # noqa: E731
+        _, t = self.source('herdr', proj, working=False)
+        self.assertEqual(self.move('herdr', 'cmux', t), 0)
+        self.assertEqual(renames('cmux'), [('rename-tab', '--workspace', 'ws-daily', '--surface', 'S1', '--', 'reviews')])
+        cx, rx = self.apps['cmux'], self.apps['rex']
+        cx.surface('S1', title='reviews', agent=self.claude_session(proj, working=False)[0].pid)
+        self.assertEqual(self.move('cmux', 'rex', 'S1'), 0)
+        self.assertEqual(renames('rex')[0][-1], 'reviews', 'as the first move named it')
+        cx.surface('S1', title='Fix the login', agent=self.claude_session(proj, working=False)[0].pid)
+        self.assertEqual(self.move('cmux', 'rex', 'S1'), 0)
+        rx.block('block:1', title='Fix the login', agent=self.claude_session(proj, working=False)[0].pid)
+        self.assertEqual(self.move('rex', 'cmux', 'block:1'), 0)
+        self.assertEqual((len(renames('rex')), len(renames('cmux'))), (1, 1), 'titles the agent set stay live')
+        self.assertIsNone(wd.load_session(SID)['tab'])
+
+    def test_codex_without_its_daemon_is_interrupted_like_claude(self):
+        self.codex(self.make_repo())
+        roll = glob.glob(os.path.join(self.lhome, '.codex/sessions/2026/12/22/*'))[0]
+        real = wd.run
+
+        def run(cmd, **kw):
+            if cmd[:2] == ['lsof', '-p']:  # its own process has the rollout open
+                return types.SimpleNamespace(stdout=f'n{roll}\n')
+            return real(cmd, **kw)
+        with mock.patch.object(wd, 'run', run):
+            self.assertEqual(self.move('herdr', 'rex', 't1'), 0)
+        self.assertIn(('interrupt', 't1'), self.hc.calls)
+        self.assertIn('Carry on', self.started()[0])
 
 
 if __name__ == '__main__':
