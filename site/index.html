@@ -4,1089 +4,485 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>warpdrive: close the lid, your agents keep working</title>
-<meta name="description" content="warpdrive moves your running Claude Code and Codex sessions to another machine you own when you close your MacBook, and brings them back when you open it.">
-<meta name="color-scheme" content="light dark">
-<meta name="theme-color" content="#f6f7f9" media="(prefers-color-scheme: light)">
-<meta name="theme-color" content="#000000" media="(prefers-color-scheme: dark)">
-<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='1.9 0.5 13.4 13.4'%3E%3Cstyle%3Epath%7Bfill:%2314171c%7D.a%7Bfill:%231a5fd0%7D@media(prefers-color-scheme:dark)%7Bpath%7Bfill:%23eceef1%7D.a%7Bfill:%238cc4ff%7D%7D%3C/style%3E%3Cg transform='rotate(-28 8 8)'%3E%3Cpath d='M4 4L12.5 2.5A1.5 1.5 0 0 1 12.5 5.5Z'/%3E%3Cpath class='a' d='M1 8.5L13.8 6.7A1.8 1.8 0 0 1 13.8 10.3Z'/%3E%3Cpath d='M5.5 13L11 11.6A1.4 1.4 0 0 1 11 14.4Z'/%3E%3C/g%3E%3C/svg%3E">
-<script>try{var t=localStorage.getItem('warpdrive-theme');if(t==='light'||t==='dark')document.documentElement.dataset.theme=t}catch(e){}</script>
+<meta name="description" content="warpdrive moves your running Claude Code and Codex sessions to another machine you own when you close your MacBook, and brings them back when you open it. It works with Herdr, cmux and Rex.">
+<meta name="theme-color" content="#dce5ee">
+<meta property="og:type" content="website">
+<meta property="og:title" content="Close the lid. The movers take it from here.">
+<meta property="og:description" content="warpdrive moves your running Claude Code and Codex sessions to another machine you own, and brings them back when you open your MacBook.">
+<meta property="og:url" content="https://beastawakens.github.io/warpdrive/">
+<meta property="og:image" content="https://beastawakens.github.io/warpdrive/og.jpg">
+<meta property="og:image:alt" content="An open MacBook running a coding agent, under the words: Close the lid.">
+<meta name="twitter:card" content="summary_large_image">
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='1.9 0.5 13.4 13.4'%3E%3Cstyle%3Epath%7Bfill:%230a1030%7D.a%7Bfill:%23f0451f%7D@media(prefers-color-scheme:dark)%7Bpath%7Bfill:%23eef2ff%7D.a%7Bfill:%23ff6a45%7D%7D%3C/style%3E%3Cg transform='rotate(-28 8 8)'%3E%3Cpath d='M4 4L12.5 2.5A1.5 1.5 0 0 1 12.5 5.5Z'/%3E%3Cpath class='a' d='M1 8.5L13.8 6.7A1.8 1.8 0 0 1 13.8 10.3Z'/%3E%3Cpath d='M5.5 13L11 11.6A1.4 1.4 0 0 1 11 14.4Z'/%3E%3C/g%3E%3C/svg%3E">
+<link rel="preload" href="archivo.woff2" as="font" type="font/woff2" crossorigin>
+<link rel="modulepreload" href="three.js">
 <style>
+@font-face{font-family:Archivo;src:url(archivo.woff2) format("woff2");font-weight:100 900;font-stretch:62% 125%;font-display:swap}
+/* Colour follows the physics: light from something leaving shifts red, light from something coming home shifts blue. */
 :root{
-  color-scheme:light dark;
-  --bg:light-dark(#f6f7f9,#000);
-  --panel:light-dark(#fff,#000);
-  --raise:light-dark(#eef0f3,#0f1114);
-  --line:light-dark(#d5d9df,#262a31);
-  --line-2:light-dark(#858d98,#5c636d);
-  --text:light-dark(#0e1116,#eceef1);
-  --muted:light-dark(#4b535e,#9aa3ae);
-  --accent:light-dark(#1a5fd0,#8cc4ff);
-  --accent-ink:light-dark(#fff,#000);
-  --warm:light-dark(#9a4d00,#ffb454);
-  --ok:light-dark(#17703f,#6fd39a);
-  --ship:light-dark(#14171c,#e6e9ee);
-  --ship-2:light-dark(#7a838f,#6f7987);
-  --sans:system-ui,-apple-system,"Segoe UI",Roboto,"Helvetica Neue",Arial,sans-serif;
-  --mono:ui-monospace,"SF Mono",Menlo,Consolas,"DejaVu Sans Mono","Liberation Mono",monospace;
+  --dayc:#dce5ee; --ink:#0a1030; --night:#060820; --star:#eef2ff;
+  --leaving:#ff6a45; --leaving-ink:#b8330f; --homing:#86b2ff; --homing-ink:#1f55d6;
+  --day:1;
+  --fg:color-mix(in oklab,var(--ink) calc(var(--day)*100%),var(--star));
+  --mono:ui-monospace,"SF Mono",Menlo,Consolas,"DejaVu Sans Mono",monospace;
+  --edge:clamp(1.25rem,4.5vw,5rem);
 }
-:root[data-theme=light]{color-scheme:light}
-:root[data-theme=dark]{color-scheme:dark}
 *{box-sizing:border-box}
-html{background:var(--bg);color:var(--text);font:400 1.0625rem/1.6 var(--sans);-webkit-text-size-adjust:100%}
+html{background:var(--night);-webkit-text-size-adjust:100%;font:430 1.125rem/1.55 Archivo,system-ui,sans-serif;color:var(--star)}
 body{margin:0;overflow-x:clip}
-a{color:var(--accent);text-underline-offset:.2em;text-decoration-thickness:1px}
+h1,h2,h3,p,dl,dd,ol,ul,figure{margin:0;padding:0}
+ol,ul{list-style:none}
+h2{font-size:clamp(2.4rem,5.6vw,5.4rem);line-height:.98;font-weight:760;font-stretch:112%;letter-spacing:-.035em;text-wrap:balance}
+h3{font-size:1.25rem;line-height:1.25;font-weight:680;font-stretch:106%;letter-spacing:-.01em}
+p{max-width:58ch;text-wrap:pretty}
+code{font-family:var(--mono);font-size:.9em}
+a{color:inherit;text-underline-offset:.2em;text-decoration-thickness:1px}
 a:hover{text-decoration-thickness:2px}
-:focus-visible{outline:2px solid var(--accent);outline-offset:3px;border-radius:4px}
-.skip{position:absolute;left:1rem;top:-4rem;background:var(--accent);color:var(--accent-ink);padding:.5rem 1rem;border-radius:6px;font-weight:600;z-index:70}
+:focus-visible{outline:3px solid var(--homing);outline-offset:3px;border-radius:4px}
+.day :focus-visible,.hero :focus-visible{outline-color:var(--homing-ink)}
+.vh{position:absolute!important;width:1px;height:1px;overflow:hidden;clip-path:inset(50%);white-space:nowrap}
+.skip{position:fixed;left:1rem;top:-5rem;z-index:20;background:var(--star);color:var(--ink);padding:.7rem 1.1rem;border-radius:8px;font-weight:650}
 .skip:focus{top:1rem}
-.wrap{max-width:1280px;margin:0 auto;padding:0 clamp(1rem,3vw,2.5rem)}
-h1,h2,h3{font-family:var(--sans);font-weight:600;line-height:1.1;letter-spacing:-.02em;margin:0}
-p{margin:0 0 1rem;max-width:64ch}
-code{font-family:var(--mono);font-size:.92em}
-.vh{position:absolute!important;width:1px;height:1px;overflow:hidden;clip:rect(0 0 0 0);white-space:nowrap}
-section[id]{scroll-margin-top:5rem}
 
-/* header */
-.top{position:sticky;top:0;z-index:30;background:color-mix(in srgb,var(--bg) 88%,transparent);-webkit-backdrop-filter:blur(12px);backdrop-filter:blur(12px);border-bottom:1px solid var(--line)}
-.topin{display:flex;align-items:center;gap:1.5rem;padding-top:.65rem;padding-bottom:.65rem}
-.mark{display:flex;align-items:center;gap:.55rem;font:650 1.25rem/1 var(--sans);color:var(--text);text-decoration:none;letter-spacing:-.025em;margin-right:auto}
-.mark svg{width:24px;height:24px;flex:none}
-.top nav{display:flex;gap:1.3rem;font-size:.95rem}
-.top nav a{color:var(--text);text-decoration:none;padding:.2rem 0;border-bottom:1px solid transparent}
-.top nav a:hover{border-color:currentColor}
-.theme{display:flex;border:1px solid var(--line);border-radius:8px;padding:2px;margin:0;gap:2px}
-.theme input{position:absolute;opacity:0;pointer-events:none}
-.theme label{display:flex;align-items:center;gap:.35rem;padding:.3rem .55rem;border-radius:6px;font-size:.85rem;color:var(--muted);cursor:pointer}
-.theme label:hover{color:var(--text)}
-.theme svg{width:16px;height:16px;flex:none;fill:none;stroke:currentColor;stroke-width:1.6;stroke-linecap:round}
-.theme input:checked+label{background:var(--raise);color:var(--text);box-shadow:inset 0 0 0 1px var(--line)}
-.theme input:focus-visible+label{outline:2px solid var(--accent);outline-offset:1px}
+.top{position:fixed;inset:0 0 auto;z-index:10;display:flex;align-items:center;gap:1.6rem;padding:.9rem var(--edge);color:var(--star);background:var(--night)}
+.top.day{color:var(--ink);background:var(--dayc)}
+.top.clear{color:var(--fg);background:none}
+.mark{display:flex;align-items:center;gap:.55rem;font-weight:740;font-stretch:112%;font-size:1.2rem;letter-spacing:-.03em;text-decoration:none;margin-right:auto}
+.mark svg{width:26px;height:26px}
+.top nav{display:flex;gap:1.5rem;font-size:1rem;font-weight:540}
+.top nav a{text-decoration:none;padding:.35rem 0}
+.top nav a:hover{text-decoration:underline}
 
-/* the ship, drawn once and reused */
-.sh{fill:var(--ship)}.sw{fill:var(--ship-2)}.sd{fill:var(--accent)}
-.sl{stroke:var(--bg);stroke-width:1.2;fill:none}
-.sx{stroke:var(--accent);stroke-width:3;stroke-linecap:round;opacity:.85}
+#space{display:none}
+.btn{display:inline-flex;align-items:center;min-height:3rem;font:660 1.05rem/1 Archivo,system-ui,sans-serif;font-stretch:104%;padding:.4rem 1.35rem;border-radius:999px;border:2px solid var(--ink);background:var(--ink);color:var(--star);text-decoration:none;cursor:pointer}
+.btn:hover{background:#26305f;border-color:#26305f}
+.btn.line{background:none;color:var(--ink)}
+.btn.line:hover{background:color-mix(in srgb,var(--ink) 10%,transparent);border-color:var(--ink)}
 
-/* hero */
-.hero{display:grid;grid-template-columns:minmax(0,1.15fr) minmax(0,1fr);grid-template-areas:"h h" "copy flight";gap:1.2rem 4rem;align-items:center;padding:2.5rem 0 2rem}
-.hero h1{grid-area:h;font-size:clamp(2.5rem,5vw,4.6rem);line-height:1;letter-spacing:-.04em;font-weight:650;text-wrap:balance}
+/* the scroll scenes. Without .go they are plain sections, one after another. */
+.stage{position:relative}
+.hero{background:var(--dayc);color:var(--ink);min-height:100svh;padding:6rem var(--edge) 3rem;display:flex;flex-direction:column;justify-content:space-between;gap:3rem}
+.hero h1{font-size:clamp(3rem,min(10.6vw,16.5svh),11.5rem);line-height:.86;font-weight:820;font-stretch:125%;letter-spacing:-.055em}
 .hero h1 span{display:block}
-.flight{grid-area:flight;width:100%;max-width:560px;justify-self:end}
-.flight svg{display:block;width:100%;height:auto;overflow:hidden;-webkit-mask-image:linear-gradient(90deg,transparent,#000 12%,#000 88%,transparent);mask-image:linear-gradient(90deg,transparent,#000 12%,#000 88%,transparent)}
-.streams line{stroke:var(--text);stroke-linecap:round}
-.streams line.hot{stroke:var(--accent)}
-.go .streams line{animation:pass 3s linear infinite}
-@keyframes pass{from{transform:translateX(300px)}to{transform:translateX(-460px)}}
-.go .cruise{animation:arrive 1.6s cubic-bezier(.2,.75,.25,1) both}
-@keyframes arrive{from{transform:translateX(-70vw);opacity:0}30%{opacity:1}to{transform:none}}
-.hero-copy{grid-area:copy}
-.lede{font-size:1.2rem;line-height:1.55}
-.ctas{display:flex;flex-wrap:wrap;gap:.75rem;margin-top:1.4rem}
-.btn{font:600 .98rem/1 var(--sans);padding:.8rem 1.15rem;border-radius:8px;border:1px solid var(--accent);background:var(--accent);color:var(--accent-ink);text-decoration:none;cursor:pointer;display:inline-flex;align-items:center;gap:.5rem}
-.btn:hover{background:color-mix(in srgb,var(--accent) 85%,var(--text));color:var(--accent-ink)}
-.btn.ghost{background:transparent;color:var(--text);border-color:var(--line-2)}
-.btn.ghost:hover{border-color:var(--text);color:var(--text)}
+.hero h1 #shut{width:fit-content;transform-origin:50% 88%}
+.hero h1 .then{font-size:.265em;line-height:1.05;font-weight:620;font-stretch:112%;letter-spacing:-.03em;margin-top:.55em}
+.lede{font-size:clamp(1.1rem,1.45vw,1.4rem);line-height:1.45;max-width:min(23em,max(31vw,20em))}
+.ctas{display:flex;flex-wrap:wrap;gap:.7rem;margin-top:1.5rem}
+.cue{display:none}
+.cap{padding:3.5rem var(--edge)}
+.cap h2{max-width:12ch;margin-bottom:1.2rem}
+.cap p{font-size:clamp(1.1rem,1.4vw,1.35rem);max-width:27em}
+.cap p+p{margin-top:.8rem}
+.cap .small{font-size:1rem;color:color-mix(in oklab,var(--star) 78%,var(--night))}
+.degrees{display:none}
 
-/* console */
-.console{position:relative;border:1px solid var(--line);border-radius:14px;background:var(--panel);
-  display:grid;grid-template-columns:260px minmax(0,1fr) 300px;grid-template-areas:"dial scene telem";overflow:hidden}
-.bay{padding:1.4rem 1.2rem 1.2rem}
-.bay h3{font:600 .9rem/1.2 var(--sans);color:var(--muted);letter-spacing:0;margin-bottom:.5rem}
-.dial{grid-area:dial;border-right:1px solid var(--line);display:flex;flex-direction:column}
-.dial > svg{width:100%;height:auto;display:block}
-.tk{stroke:var(--line-2);stroke-width:1.5}
-.tk45{stroke:var(--warm);stroke-width:3;stroke-linecap:round}
-.t45{fill:var(--warm);font:600 12px var(--sans)}
-#arcHot{stroke:var(--warm)}
-.base{fill:var(--line-2)}.lidr{fill:var(--text)}.glow{fill:var(--accent)}.hinge{fill:var(--text)}
-.dialrow{display:flex;align-items:center;justify-content:space-between;gap:.6rem}
-.angle{font:500 3rem/1 var(--mono);min-width:4ch;font-variant-numeric:tabular-nums;letter-spacing:-.04em;color:var(--text);display:flex;flex-direction:column}
-.angle small{font:500 .9rem/1.3 var(--sans);color:var(--muted);letter-spacing:0}
-.angle.hot{color:var(--warm)}
-.hold{display:flex;flex-direction:column;align-items:center;gap:.15rem;font-size:.8rem;color:var(--muted);text-align:center;width:88px;flex:none;white-space:nowrap}
-.ring{width:64px;height:64px}
-.ring circle{fill:none;stroke-width:4}
-.ring .bg{stroke:var(--line)}
-.ring .arc{stroke:var(--warm);transform:rotate(-90deg);transform-origin:32px 32px}
-.ring text{fill:var(--text);font:500 12px var(--mono);text-anchor:middle}
-.hold.on{color:var(--warm)}
-.slider label{display:block;font-weight:500;margin:.8rem 0 .3rem}
-input[type=range]{-webkit-appearance:none;appearance:none;width:100%;height:36px;background:transparent;cursor:grab;margin:0}
-input[type=range]::-webkit-slider-runnable-track{height:4px;border-radius:4px;background:linear-gradient(90deg,var(--warm) 0 34.6%,var(--line-2) 34.6% 100%)}
-input[type=range]::-moz-range-track{height:4px;border-radius:4px;background:linear-gradient(90deg,var(--warm) 0 34.6%,var(--line-2) 34.6% 100%)}
-input[type=range]::-webkit-slider-thumb{-webkit-appearance:none;width:22px;height:22px;margin-top:-9px;border-radius:50%;background:var(--panel);border:2px solid var(--text)}
-input[type=range]::-moz-range-thumb{width:18px;height:18px;border-radius:50%;background:var(--panel);border:2px solid var(--text)}
-.scale{position:relative;display:flex;justify-content:space-between;font-size:.8rem;color:var(--muted);margin-top:.1rem}
-.scale span:nth-child(2){position:absolute;left:34.6%;transform:translateX(-50%);color:var(--warm);font-weight:600}
-.dial .demo{margin-top:auto;padding-top:1rem}
-.prio{margin-top:1.4rem}
-.prio p{font-size:.85rem;color:var(--muted);margin:0 0 .5rem}
-.rems{list-style:none;margin:0;padding:0;counter-reset:r;display:grid;gap:.4rem}
-.rems li{counter-increment:r;display:flex;align-items:center;gap:.3rem;padding:.35rem .3rem .35rem .4rem;border:1px solid var(--line);border-radius:8px;background:var(--raise)}
-.rems li::before{content:counter(r);flex:none;width:20px;height:20px;border-radius:50%;background:var(--text);color:var(--bg);font:600 .72rem/20px var(--mono);text-align:center}
-.rems li.to{border-color:var(--accent)}
-.rems li.to::before{background:var(--accent);color:var(--accent-ink)}
-.rname{flex:1;min-width:0;font:500 .86rem/1.2 var(--sans)}
-.rname small{display:block;font-size:.74rem;font-weight:400;color:var(--muted)}
-.rems li.to small{color:var(--accent)}
-.rems li.nap .rname{color:var(--muted)}
-.rems .btn{padding:.4rem .45rem;font-size:.8rem;border-radius:6px}
-.rems .btn[aria-pressed=true]{border-color:var(--warm);color:var(--warm)}
-.rems .btn:disabled{opacity:.35;cursor:default;border-color:var(--line-2)}
-.scene{grid-area:scene;position:relative;display:flex;flex-direction:column;min-width:0}
-.sky{position:relative;flex:1;min-height:410px}
-.sky canvas{position:absolute;inset:0;width:100%;height:100%;display:block}
+.go #space{display:block;position:fixed;inset:0;width:100%;height:100lvh;z-index:0;background:color-mix(in oklab,var(--dayc) calc(var(--day)*100%),var(--night))}
+:root:not(.go):not(.still) .hero{background:var(--dayc) url(laptop.webp) no-repeat right 4vw bottom 8svh/min(58vw,92svh)}
+.go .stage,.go main>.band,.go footer{z-index:1}
+.go #leave{height:820vh}
+.go #return{height:330vh}
+.go .pin{position:sticky;top:0;height:100svh;overflow:hidden;overflow:clip}
+.go .hero{position:absolute;inset:0;background:none}
+.go .hero .btn:not(.line){color:var(--dayc)}
+.go .cap{position:absolute;left:0;bottom:0;top:0;display:flex;flex-direction:column;justify-content:center;width:min(48vw,46rem);padding:5rem 0 3rem var(--edge);opacity:0;pointer-events:none;color:var(--fg)}
+.go .cap.lidcap{justify-content:space-between;width:100%;padding:6.5rem var(--edge) 3rem}
+.go .lidcap div:last-child{display:flex;justify-content:space-between;align-items:end;gap:3rem;flex-wrap:wrap}
+.go .degrees{display:block;font-size:clamp(6rem,21vw,23rem);line-height:.74;font-weight:820;font-stretch:125%;letter-spacing:-.035em;font-variant-numeric:tabular-nums}
+.degrees{transition:color .15s}
+.go .degrees.gone{color:var(--leaving)}
+.go .homecap{width:min(40vw,46rem)}
+.go .cue{display:block;align-self:end;font-weight:600}
+.go .foot{display:flex;justify-content:space-between;gap:2rem}
+.still #space{display:block;position:absolute;inset:0;width:100%;height:100svh;z-index:1;pointer-events:none}
+.still .hero>*{position:relative;z-index:2}
 
-/* arrival terminal on the other machine */
-.arrive{position:relative;margin:0 1rem 1rem;border:1px solid var(--line);border-radius:10px;background:var(--raise);overflow:hidden}
-.tbar{display:flex;justify-content:space-between;gap:1rem;padding:.35rem .8rem;border-bottom:1px solid var(--line);font:500 .78rem/1.3 var(--sans);color:var(--muted)}
-.tbar b{color:var(--text);font-weight:600}
-.term{list-style:none;margin:0;padding:.55rem .8rem;height:10.6rem;overflow:hidden;font:400 .8rem/1.5 var(--mono);color:var(--text)}
-.term li{white-space:pre-wrap;overflow-wrap:anywhere}
-.term .m{color:var(--accent)}.term .a{color:var(--warm)}.term .c{color:var(--ok)}.term .dim{color:var(--muted)}
-.term li.new{animation:type .35s steps(12) both}
-@keyframes type{from{clip-path:inset(0 100% 0 0)}to{clip-path:inset(0 0 0 0)}}
-.delivered{position:absolute;right:.8rem;bottom:.7rem;margin:0;border:1px solid var(--ok);color:var(--ok);background:var(--raise);border-radius:6px;padding:.25rem .6rem;font:500 .8rem/1.3 var(--sans);opacity:0;visibility:hidden;transition:opacity .3s,visibility .3s;z-index:3}
-.delivered.on{opacity:1;visibility:visible}
+/* night sections */
+.band{position:relative;padding:clamp(6rem,12vw,11rem) var(--edge);background:var(--night);color:var(--star)}
+.band.day{background:var(--dayc);color:var(--ink)}
+.band>p,.lead{margin-top:1.5rem;font-size:clamp(1.1rem,1.4vw,1.35rem)}
+.soft{color:color-mix(in oklab,var(--star) 78%,var(--night))}
+.day .soft{color:color-mix(in oklab,var(--ink) 82%,var(--dayc))}
+.band+.band{padding-top:0;scroll-margin-top:7rem}
 
-.telem{grid-area:telem;position:relative;border-left:1px solid var(--line);display:flex;flex-direction:column;gap:.8rem}
-.readout{margin:0;display:grid;grid-template-columns:auto 1fr;gap:.35rem .8rem;font-size:.92rem}
-.readout dt{color:var(--muted)}
-.readout dd{margin:0;font-weight:500;text-align:right}
-.status{font:600 1.2rem/1.2 var(--sans);letter-spacing:-.01em;color:var(--text);min-height:3rem;margin:0}
-.bar{height:6px;border-radius:6px;background:var(--line);overflow:hidden}
-.bar i{display:block;height:100%;width:0;background:var(--accent)}
-.barcap{display:flex;justify-content:space-between;font:400 .82rem/1.3 var(--mono);color:var(--muted);margin-top:.45rem;font-variant-numeric:tabular-nums}
-.log{list-style:none;margin:0;padding:.7rem .8rem;background:var(--raise);border:1px solid var(--line);border-radius:10px;font-size:.82rem;line-height:1.4;height:12rem;overflow-y:auto;display:flex;flex-direction:column;gap:.35rem;scrollbar-width:thin;scrollbar-color:var(--line-2) transparent}
-.log li{color:var(--muted)}
-.log li b{color:var(--accent);font:500 .78rem var(--mono);font-variant-numeric:tabular-nums;margin-right:.45rem}
-.log li:last-child{color:var(--text)}
-.edited{display:flex;gap:.55rem;align-items:flex-start;font-size:.88rem;color:var(--text);cursor:pointer}
-.edited input{accent-color:var(--accent);width:1.1rem;height:1.1rem;margin-top:.15rem;flex:none}
-.mini-branch{width:100%;height:auto;display:block}
-.mini-branch[hidden]{display:none}
-.mini-branch text{fill:var(--muted);font:500 11px var(--sans)}
-.b-main{stroke:var(--text)}.b-away{stroke:var(--accent)}.d-main{fill:var(--text)}.d-away{fill:var(--accent)}.d-open{fill:var(--panel);stroke:var(--text)}
+/* move between apps */
+.apps{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:clamp(.8rem,1.8vw,1.8rem);margin-top:clamp(2.5rem,5vw,4.5rem)}
+.app{position:relative;display:flex;flex-direction:column;min-height:19rem;border-radius:16px;background:#0f1336;color:var(--star)}
+.app header{display:flex;align-items:center;gap:.9rem;padding:.85rem 1rem;font-weight:680;font-stretch:108%;font-size:1.15rem}
+.app header i{display:flex;gap:6px}
+.app header i::before,.app header i::after{content:""}
+.app header i,.app header i::before,.app header i::after{width:10px;height:10px;border-radius:50%;background:#3a4274}
+.app header i{margin-right:28px;position:relative}
+.app header i::before,.app header i::after{position:absolute;left:16px}
+.app header i::after{left:32px}
+.app .slot{position:relative;flex:1;margin:0 .6rem .6rem;border-radius:10px;background:#080b26;padding:1rem;font:500 .84rem/1.6 var(--mono);color:#9aa4cf}
+.app button{position:absolute;left:1rem;bottom:1rem;border-color:var(--leaving);background:var(--leaving);color:var(--ink)}
+.app button:hover{background:var(--star);border-color:var(--star);color:var(--ink)}
+.app.has button{display:none}
+.sess{position:absolute;inset:0;z-index:2;border-radius:10px;padding:1rem;background:#1a2156;color:var(--star);overflow:hidden}
+.sess b{color:#f0cf8a;font-weight:500}.sess em{color:#7fdcaa;font-style:normal}.sess s{color:#a8b1d8;text-decoration:none}
+.sess span{display:block;min-height:1.6em}
+.cmdline{margin-top:1.4rem;font:500 clamp(.95rem,1.75vw,1.6rem)/1.4 var(--mono);overflow-wrap:anywhere}
+.trio{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:1.5rem clamp(1.5rem,4vw,4rem);margin-top:3rem}
+.trio p{margin-top:.4rem}
 
-/* full-screen warp tunnel */
-.warp{position:fixed;inset:0;pointer-events:none;z-index:40;display:none}
-.warp.on{display:block}
-.warp canvas{position:absolute;inset:0;width:100%;height:100%}
-.warpship{position:absolute;left:0;top:0;width:300px;height:150px;transform-origin:50% 50%;opacity:0}
-.flash{position:absolute;inset:0;background:light-dark(#fff,#eaf3ff);opacity:0}
+/* which machine */
+.pick{display:grid;grid-template-columns:minmax(0,1.35fr) minmax(0,1fr);gap:3rem clamp(2rem,6vw,7rem);align-items:end}
+.goes{font-size:clamp(2.4rem,5.6vw,5.4rem);line-height:1;font-weight:760;font-stretch:112%;letter-spacing:-.035em;max-width:none;min-height:4em;text-wrap:balance}
+.goes strong{font-weight:inherit;color:var(--leaving)}
+.goes.none strong{color:var(--homing)}
+.rems{display:grid;gap:.6rem;counter-reset:r}
+.rems label{display:grid;grid-template-columns:auto 1fr auto;align-items:center;gap:1rem;padding:1rem 1.1rem;border-radius:14px;background:#0f1336;cursor:pointer}
+.rems li{counter-increment:r}
+.rems label::before{content:counter(r);font-weight:760;font-stretch:120%;font-size:1.7rem;line-height:1;width:1.2em}
+.rems b{display:block;font-weight:660;font-size:1.15rem}
+.rems small{font-size:.98rem;color:#a8b1d8}
+.rems input{appearance:none;width:54px;height:32px;border-radius:99px;background:#3a4274;position:relative;margin:0;cursor:pointer}
+.rems input::after{content:"";position:absolute;left:4px;top:4px;width:24px;height:24px;border-radius:50%;background:var(--star);transition:translate .2s}
+.rems input:checked{background:var(--homing-ink)}
+.rems input:checked::after{translate:22px}
+.rems .gets label{background:var(--leaving);color:var(--ink)}
+.rems .gets small{color:var(--ink)}
+.rems .gets input:checked{background:var(--ink)}
 
-/* sections */
-.rule{height:1px;background:var(--line);margin:5rem 0 0;border:0}
-section.band{padding:4.5rem 0 1rem}
-.band h2{font-size:clamp(1.9rem,3.4vw,2.9rem);letter-spacing:-.03em;margin-bottom:1rem;max-width:22ch}
-.intro{color:var(--muted);font-size:1.1rem}
-.steps{list-style:none;padding:0;margin:2.4rem 0 0;display:grid;grid-template-columns:repeat(5,minmax(0,1fr));gap:1.6rem;counter-reset:s;position:relative}
-.steps::before{content:"";position:absolute;left:24px;right:2rem;top:24px;border-top:1px solid var(--line)}
-.steps li{position:relative;counter-increment:s}
-.steps .ico{width:48px;height:48px;border-radius:10px;background:var(--panel);border:1px solid var(--line);display:grid;place-items:center;margin-bottom:1rem;position:relative;color:var(--accent)}
-.steps .ico::after{content:counter(s);position:absolute;right:-9px;top:-9px;width:20px;height:20px;border-radius:50%;background:var(--text);color:var(--bg);font:600 .72rem/20px var(--mono);text-align:center}
-.steps .ico svg{width:26px;height:26px;fill:none;stroke:currentColor;stroke-width:2;stroke-linecap:round;stroke-linejoin:round}
-.steps h3{font-size:1.1rem;margin-bottom:.45rem}
-.steps p{color:var(--muted);font-size:.98rem}
+/* what if */
+.ifs{margin-top:clamp(2.5rem,5vw,4.5rem);display:grid;gap:0}
+.ifs div{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1.25fr);gap:.4rem clamp(1.5rem,5vw,6rem);padding:1.5rem 0;border-top:1px solid #2b3364}
+.ifs dt{font-size:clamp(1.25rem,2.1vw,2rem);line-height:1.15;font-weight:660;font-stretch:108%;letter-spacing:-.02em;text-wrap:balance}
+.ifs dd{max-width:52ch}
 
 /* manifest */
-.manifest{margin-top:2.2rem;border:1px solid var(--line);border-radius:14px;background:var(--panel);padding:1.6rem clamp(1rem,3vw,2rem) 1.4rem;max-width:1000px}
-.man-top{display:flex;flex-wrap:wrap;justify-content:space-between;align-items:baseline;gap:.5rem 1.5rem;padding-bottom:.9rem;border-bottom:1px solid var(--line)}
-.man-title{font:600 1.3rem/1.2 var(--sans);letter-spacing:-.01em;margin:0}
-.man-meta{font-size:.92rem;color:var(--muted);margin:0}
-.manifest table{width:100%;border-collapse:collapse;font-size:1rem}
-.manifest caption{text-align:left;font-size:.92rem;padding:.8rem 0 .4rem;color:var(--muted)}
-.manifest th,.manifest td{text-align:left;padding:.8rem .8rem .8rem 0;border-bottom:1px solid var(--line);vertical-align:top}
-.manifest thead th{font-size:.85rem;color:var(--muted);font-weight:500}
-.manifest tbody th{font-weight:500;width:44%}
-.manifest tbody tr:last-child>*{border-bottom:0}
-.how{display:inline-block;font:500 .78rem/1.5 var(--sans);padding:0 .5rem;border-radius:5px;margin-right:.5rem;white-space:nowrap;border:1px solid currentColor}
-.how.exact{color:var(--accent)}.how.self{color:var(--text)}.how.copy{color:var(--warm)}.how.apart{color:var(--ok)}
-.sign{display:flex;flex-wrap:wrap;gap:.3rem 2rem;margin-top:1rem;padding-top:.9rem;border-top:1px solid var(--line);font-size:.9rem;color:var(--muted)}
+table{width:100%;border-collapse:collapse;margin-top:clamp(2.5rem,5vw,4rem)}
+th,td{text-align:left;vertical-align:baseline;padding:1rem 1.5rem 1rem 0;border-top:1px solid #2b3364;font-weight:430}
+thead th{border:0;padding-bottom:.7rem;font-weight:600}
+tbody th{width:38%;font-weight:620}
+td:nth-child(2){width:14rem;font-weight:660;font-stretch:108%}
+.goesout{color:var(--leaving)}
 
-.care{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:1.5rem;margin-top:2rem}
-.label{border:1px solid var(--line);border-radius:14px;background:var(--panel);padding:1.8rem 1.6rem 1.5rem}
-.label h3{font-size:1.4rem;margin-bottom:.6rem;max-width:20ch}
-.label p{max-width:46ch;color:var(--muted)}
-.label svg.glyph{width:36px;height:36px;margin-bottom:1rem;color:var(--accent);fill:none;stroke:currentColor;stroke-width:2.2;stroke-linecap:round;stroke-linejoin:round}
-.label .branches{width:100%;max-width:420px;height:auto;display:block;margin-top:.6rem}
-.branches text{font:500 13px var(--sans);fill:var(--muted)}
+/* menu */
+.depot{display:grid;grid-template-columns:minmax(0,1.1fr) minmax(0,24rem);gap:4rem clamp(2rem,8vw,9rem);align-items:center}
+.depot .lead+p{margin-top:1rem}
+.menu{background:#e9edf6;color:#12152c;border-radius:12px;padding:.45rem;font:450 .95rem/1.3 system-ui,-apple-system,sans-serif;box-shadow:0 30px 80px #0009}
+.menu p,.menu li{padding:.38rem .7rem;max-width:none}
+.menu p{color:#5a6080;font-size:.88rem}
+.menu li{display:flex;justify-content:space-between;gap:1rem;border-radius:6px}
+.menu li.on{background:var(--homing-ink);color:#fff}
+.menu hr{border:0;border-top:1px solid #c5ccdd;margin:.35rem .7rem}
+.menu small{font-size:.88rem;opacity:.75}
+.menu li.on small{opacity:1}
 
-.depot{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr);gap:3rem;align-items:center}
-.menu{justify-self:center;width:min(360px,100%);background:var(--panel);color:var(--text);border:1px solid var(--line);border-radius:12px;padding:.45rem;font-size:.95rem;position:relative;margin:3.2rem 0 0;box-shadow:0 24px 60px -30px rgba(0,0,0,.45)}
-.menu .bar-top{display:flex;justify-content:flex-end;gap:.9rem;align-items:center;margin:-3.2rem -.45rem 1.2rem;padding:.4rem .8rem;background:var(--raise);border:1px solid var(--line);border-radius:8px;color:var(--muted);font:500 .82rem/1.2 var(--sans)}
-.menu .bar-top .me{color:var(--text);display:flex;align-items:center;gap:.25rem;--mid:currentColor}
-.menu .bar-top svg{width:16px;height:16px}
-.menu h3{font:600 .8rem/1.2 var(--sans);color:var(--muted);padding:.55rem .75rem .3rem;letter-spacing:0}
-.menu ul{list-style:none;margin:0;padding:0}
-.menu li{padding:.4rem .75rem;border-radius:6px;display:flex;justify-content:space-between;gap:1rem}
-.menu li.hi{background:var(--accent);color:var(--accent-ink)}
-.menu li small{color:inherit;opacity:.75}
-.menu hr{border:0;border-top:1px solid var(--line);margin:.35rem .6rem}
+/* install */
+.setup{counter-reset:s;margin-top:clamp(2.5rem,5vw,4rem);display:grid;gap:2.6rem;max-width:62rem}
+.setup>li{counter-increment:s;display:grid;grid-template-columns:4.2rem minmax(0,1fr)}
+.setup>li::before{content:counter(s);font-weight:800;font-stretch:125%;font-size:3rem;line-height:.8}
+.setup h3{margin-bottom:.5rem}
+.cmd{display:flex;align-items:center;gap:1rem;margin-top:.7rem;padding:.55rem .55rem .55rem 1.2rem;border-radius:14px;background:var(--ink);color:var(--star)}
+.cmd code{flex:1;min-width:0;overflow-wrap:anywhere;font-size:1rem;line-height:1.45}
+.cmd .btn{background:var(--star);color:var(--ink);border-color:var(--star);min-height:2.75rem;font-size:1rem}
+.cmd .btn:hover{background:#fff}
+.cmd :focus-visible{outline-color:var(--homing)}
+.or{margin-top:1rem}
 
-.install{display:grid;gap:1.1rem;margin-top:1.6rem;max-width:860px}
-.install > *{min-width:0}
-.cmd{display:flex;align-items:center;gap:.8rem;background:var(--raise);border:1px solid var(--line);border-radius:10px;padding:.35rem .35rem .35rem 1rem;min-width:0}
-.cmd code{flex:1;min-width:0;font:400 .98rem/1.4 var(--mono);color:var(--text);white-space:pre-wrap;overflow-wrap:break-word;padding:.55rem 0}
-.cmd code::before{content:"$ ";color:var(--muted)}
-.cmd .btn{padding:.6rem .95rem;flex:none}
-.cmdcap{font-size:.92rem;color:var(--muted);margin:.2rem 0 0;min-height:1.4em}
-.cmdlabel{font:600 .95rem/1.2 var(--sans);color:var(--text);margin:0 0 .45rem}
-
-.faq{max-width:820px;margin-top:1.6rem}
-.faq details{border-bottom:1px solid var(--line)}
-.faq details:first-child{border-top:1px solid var(--line)}
-.faq summary{cursor:pointer;list-style:none;display:flex;justify-content:space-between;align-items:center;gap:1rem;padding:1.1rem .2rem;font:600 1.15rem/1.3 var(--sans);letter-spacing:-.01em}
+.faq{margin-top:2.5rem;max-width:62rem}
+.faq details{border-top:1px solid color-mix(in srgb,var(--ink) 28%,transparent)}
+.faq summary{cursor:pointer;padding:1.15rem 0;font-size:1.3rem;font-weight:640;font-stretch:106%;letter-spacing:-.01em;list-style:none;display:flex;justify-content:space-between;gap:1rem;align-items:center}
 .faq summary::-webkit-details-marker{display:none}
-.faq summary::after{content:"";flex:none;width:9px;height:9px;margin-right:.4rem;border-right:2px solid var(--muted);border-bottom:2px solid var(--muted);transform:translateY(-3px) rotate(45deg)}
-.faq details[open] summary::after{transform:translateY(2px) rotate(-135deg)}
-.faq summary:hover{color:var(--accent)}
-.faq .ans{padding:0 .2rem 1rem;color:var(--muted)}
+.faq summary::after{content:"";flex:none;width:11px;height:11px;margin-right:.4rem;border:solid;border-width:0 2.5px 2.5px 0;rotate:45deg;translate:0 -3px}
+.faq details[open] summary::after{rotate:225deg;translate:0 3px}
+.faq details p{padding-bottom:1rem}
+footer.end{position:relative;background:var(--dayc);color:var(--ink);padding:0 var(--edge) 3.5rem;display:flex;flex-wrap:wrap;justify-content:space-between;gap:1rem 3rem;font-size:1rem}
 
-footer{margin-top:5rem;border-top:1px solid var(--line);padding:2rem 0 3rem;color:var(--muted);font-size:.95rem}
-footer .wrap{display:flex;flex-wrap:wrap;justify-content:space-between;gap:1rem 3rem}
-footer p{margin:0 0 .4rem}
-
-@media (max-width:1100px){
-  .console{grid-template-columns:260px minmax(0,1fr);grid-template-areas:"scene scene" "dial telem"}
-  .dial{border-top:1px solid var(--line)}
-  .telem{border-left:0;border-top:1px solid var(--line)}
-  .steps{grid-template-columns:repeat(3,minmax(0,1fr))}
-  .steps::before{display:none}
-  .theme .tl{display:none}
+@media (max-width:1000px){
+  .pick,.depot{grid-template-columns:1fr;align-items:start}
+  .goes{min-height:3.1em}
+  .trio{grid-template-columns:1fr}
 }
+@media (max-width:760px),(max-aspect-ratio:21/20){
+  .go .cap{width:100%;padding-right:var(--edge);justify-content:end;padding-bottom:2.5rem}
+  .go .cap h2{font-size:clamp(2.1rem,8.6vw,4rem)}
+  .go .hero{padding-top:5.2rem;padding-bottom:1.6rem}
+  .go .foot{flex-direction:column;gap:.9rem}
+  .go .cue{align-self:start}
+  .go .foot .ctas{margin-top:1rem}
+}
+@media (min-width:761px) and (min-aspect-ratio:21/20){.go .lidcap div:last-child{flex-wrap:nowrap}}
+@media (max-height:599px){
+  .hero,:root:not(.go):not(.still) .hero{min-height:0;background:var(--dayc)}
+  .top{position:absolute}
+}
+@media (max-width:760px),(max-aspect-ratio:21/20){:root:not(.go):not(.still) .hero{background:var(--dayc) url(laptop.webp) no-repeat center 44%/min(76vw,34svh)}}
+@media (max-width:760px) and (max-height:700px){.go .cue{display:none}.go .foot .ctas{gap:.6rem}.go .foot .btn{padding:.4rem .8rem;font-size:.95rem;white-space:nowrap}}
 @media (max-width:760px){
-  html{font-size:16px}
-  .topin{gap:.9rem}
-  .top nav{gap:.9rem;font-size:.92rem}
+  html{font-size:1.0625rem}
+  .top{gap:1rem}
+  .top nav{gap:1.1rem}
   .top nav .opt{display:none}
-  .mark{font-size:1.1rem}
-  .mark svg{width:20px;height:20px}
-  .hero{grid-template-columns:1fr;grid-template-areas:"h" "flight" "copy";padding:2rem 0 1.5rem;gap:1.2rem}
-  .hero h1{font-size:clamp(2.2rem,10vw,2.8rem)}
-  .flight{justify-self:start}
-  .console{grid-template-columns:1fr;grid-template-areas:"scene" "dial" "telem";border-radius:12px}
-  .sky{min-height:300px}
-  .arrive{margin:0 .6rem .8rem}
-  .term{font-size:.74rem;height:15.5rem}
-  .dial{border-right:0}
-  .dial > svg{max-width:230px;margin:0 auto}
-  .steps,.care,.depot{grid-template-columns:1fr}
-  .manifest thead{display:none}
-  .manifest tr{display:block;border-bottom:1px solid var(--line);padding:.7rem 0}
-  .manifest tbody tr:last-child{border-bottom:0}
-  .manifest th,.manifest td{display:block;border:0;padding:.15rem 0;width:auto!important}
-  .cmd{padding:.35rem .35rem .35rem .8rem}
+  .hero h1{font-size:13.4vw}
+  .hero h1 .then{font-size:.42em}
+  .apps{grid-template-columns:1fr}
+  .app{min-height:0}
+  .app .slot{min-height:7.2rem}
+  .app.has .slot{min-height:15.5rem}
+  .ifs div{grid-template-columns:1fr}
+  thead{position:absolute;clip-path:inset(50%)}
+  tr{display:block;border-top:1px solid #2b3364;padding:.9rem 0}
+  th,td,tbody th,td:nth-child(2){display:block;width:auto;border:0;padding:.1rem 0}
+  .setup>li{grid-template-columns:1fr;gap:.9rem}
+  .cmd{padding-left:.9rem;gap:.6rem}
   .cmd code{font-size:.88rem}
-  .faq summary{font-size:1.05rem}
 }
-@media (max-width:480px){.top nav .gh{display:none}}
-@media (prefers-reduced-motion:reduce){
-  *,*::before,*::after{animation:none!important;transition:none!important;scroll-behavior:auto!important}
-}
+@media (prefers-reduced-motion:reduce){*,*::before,*::after{animation:none!important;transition:none!important}}
 </style>
 </head>
 <body id="top">
-<a class="skip" href="#main">Skip to main content</a>
+<a class="skip" href="#move">Skip to the features</a>
+<svg width="0" height="0" style="position:absolute" aria-hidden="true"><symbol id="streaks" viewBox="0 0 16 16"><g transform="rotate(-28 8 8)" fill="currentColor"><path d="M4 4L12.5 2.5A1.5 1.5 0 0 1 12.5 5.5Z"/><path d="M1 8.5L13.8 6.7A1.8 1.8 0 0 1 13.8 10.3Z" fill="#f0451f"/><path d="M5.5 13L11 11.6A1.4 1.4 0 0 1 11 14.4Z"/></g></symbol></svg>
+<canvas id="space" aria-hidden="true"></canvas>
 
-<svg width="0" height="0" style="position:absolute" aria-hidden="true" focusable="false">
-  <defs>
-    <symbol id="streaks" viewBox="0 0 16 16"><g transform="rotate(-28 8 8)" fill="currentColor"><path d="M4 4L12.5 2.5A1.5 1.5 0 0 1 12.5 5.5Z"/><path d="M1 8.5L13.8 6.7A1.8 1.8 0 0 1 13.8 10.3Z" style="fill:var(--mid,var(--accent))"/><path d="M5.5 13L11 11.6A1.4 1.4 0 0 1 11 14.4Z"/></g></symbol>
-    <symbol id="ship" viewBox="0 0 200 100"><path class="sx" d="M40 45H6M40 55H6"/><path class="sw" d="M146 50 54 12h-8l18 38-18 38h8Z"/><path class="sh" d="M198 50c-14-6-44-9.5-74-9.8L52 41c-4 0-6 2-6 5v8c0 3 2 5 6 5l72 .8c30-.3 60-3.8 74-9.8Z"/><rect class="sh" x="38" y="42" width="10" height="6" rx="1"/><rect class="sh" x="38" y="52" width="10" height="6" rx="1"/><path class="sl" d="M60 50h84"/><path class="sd" d="M156 50c6-2.6 18-3.4 28 0-10 3.4-22 2.6-28 0Z"/></symbol>
-  </defs>
-</svg>
-
-<header class="top">
-  <div class="wrap topin">
-    <a class="mark" href="#top" aria-label="warpdrive, back to top">
-      <svg aria-hidden="true"><use href="#streaks"/></svg>
-      warpdrive
-    </a>
-    <nav aria-label="Main">
-      <a href="#how" class="opt">How it works</a>
-      <a href="#moves" class="opt">What moves</a>
-      <a href="#install">Install</a>
-      <a href="#faq">FAQ</a>
-      <a href="https://github.com/beastawakens/warpdrive" class="gh">GitHub</a>
-    </nav>
-    <fieldset class="theme">
-      <legend class="vh">Colour theme</legend>
-      <input type="radio" name="theme" id="t-light" value="light"><label for="t-light" title="Light theme"><svg viewBox="0 0 16 16" aria-hidden="true"><circle cx="8" cy="8" r="3"/><path d="M8 1.5v1.5M8 13v1.5M1.5 8H3M13 8h1.5M3.4 3.4l1 1M11.6 11.6l1 1M3.4 12.6l1-1M11.6 4.4l1-1"/></svg><span class="tl">Light</span></label>
-      <input type="radio" name="theme" id="t-dark" value="dark"><label for="t-dark" title="Dark theme"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M13 10.2A5.5 5.5 0 0 1 5.8 3a5.5 5.5 0 1 0 7.2 7.2Z"/></svg><span class="tl">Dark</span></label>
-      <input type="radio" name="theme" id="t-system" value="system"><label for="t-system" title="Match your system"><svg viewBox="0 0 16 16" aria-hidden="true"><rect x="1.8" y="2.8" width="12.4" height="8.4" rx="1.2"/><path d="M5.5 13.8h5M8 11.2v2.6"/></svg><span class="tl">System</span></label>
-    </fieldset>
-  </div>
+<header class="top clear" id="bar">
+  <a class="mark" href="#top" aria-label="warpdrive, back to top"><svg aria-hidden="true"><use href="#streaks"/></svg>warpdrive</a>
+  <nav aria-label="Main">
+    <a href="#move" class="opt">Terminal apps</a>
+    <a href="#machines" class="opt">Machines</a>
+    <a href="#safe" class="opt">Safety</a>
+    <a href="#install">Install</a>
+    <a href="https://github.com/beastawakens/warpdrive">GitHub</a>
+  </nav>
 </header>
 
-<main id="main">
-<div class="wrap">
-<div class="hero">
-  <h1><span>Close the lid.</span> <span>The movers take&nbsp;it from&nbsp;here.</span></h1>
-  <div class="flight" aria-hidden="true">
-    <svg viewBox="0 0 560 220"><g class="streams"><line x1="472" y1="20" x2="528" y2="20" stroke-width="1.5" opacity="0.41" style="animation-duration:2.06s;animation-delay:-2.92s" class="hot"/><line x1="392" y1="155" x2="471" y2="155" stroke-width="1.9" opacity="0.37" style="animation-duration:3.11s;animation-delay:-2.54s"/><line x1="370" y1="87" x2="463" y2="87" stroke-width="1.5" opacity="0.71" style="animation-duration:1.72s;animation-delay:-2.74s"/><line x1="89" y1="165" x2="165" y2="165" stroke-width="1.7" opacity="0.54" style="animation-duration:3.63s;animation-delay:-2.75s"/><line x1="466" y1="184" x2="530" y2="184" stroke-width="1.3" opacity="0.33" style="animation-duration:2.34s;animation-delay:-3.35s"/><line x1="236" y1="74" x2="293" y2="74" stroke-width="1.8" opacity="0.69" style="animation-duration:3.66s;animation-delay:-2.23s" class="hot"/><line x1="161" y1="31" x2="241" y2="31" stroke-width="1.1" opacity="0.70" style="animation-duration:2.72s;animation-delay:-1.69s"/><line x1="205" y1="30" x2="266" y2="30" stroke-width="1.5" opacity="0.33" style="animation-duration:3.06s;animation-delay:-3.70s"/><line x1="166" y1="93" x2="229" y2="93" stroke-width="1.5" opacity="0.56" style="animation-duration:2.53s;animation-delay:-1.33s"/><line x1="465" y1="62" x2="536" y2="62" stroke-width="1.7" opacity="0.51" style="animation-duration:3.50s;animation-delay:-2.54s"/><line x1="361" y1="111" x2="476" y2="111" stroke-width="1.2" opacity="0.54" style="animation-duration:2.47s;animation-delay:-2.83s" class="hot"/><line x1="189" y1="83" x2="254" y2="83" stroke-width="1.0" opacity="0.66" style="animation-duration:3.35s;animation-delay:-3.51s"/><line x1="225" y1="34" x2="269" y2="34" stroke-width="1.1" opacity="0.57" style="animation-duration:1.77s;animation-delay:-3.98s"/><line x1="249" y1="46" x2="332" y2="46" stroke-width="2.0" opacity="0.70" style="animation-duration:1.90s;animation-delay:-3.69s"/><line x1="466" y1="179" x2="565" y2="179" stroke-width="1.1" opacity="0.29" style="animation-duration:2.21s;animation-delay:-0.04s"/><line x1="326" y1="20" x2="377" y2="20" stroke-width="1.8" opacity="0.37" style="animation-duration:3.23s;animation-delay:-1.96s" class="hot"/></g><g class="cruise"><use href="#ship" x="150" y="45" width="260" height="130"/></g></svg>
-  </div>
-  <div class="hero-copy">
-    <p class="lede">warpdrive moves your running coding agents, Claude Code and Codex, to another machine you own when you close your MacBook. Open the lid and they come back, conversation and all.</p>
-    <div class="ctas">
-      <a class="btn" href="#install">Install warpdrive</a>
-      <a class="btn ghost" href="https://github.com/beastawakens/warpdrive">Read the source</a>
-    </div>
-  </div>
-</div>
-
-<section class="console" id="console" aria-labelledby="console-h">
-  <h2 id="console-h" class="vh">Try a handover</h2>
-  <div class="bay dial">
-    <h3>Lid angle</h3>
-    <svg viewBox="0 0 260 175" aria-hidden="true">
-      <g id="ticks"></g>
-      <path id="arcHot" fill="none" stroke-width="3" stroke-linecap="round"/>
-      <rect class="base" x="100" y="150" width="128" height="7" rx="3.5"/>
-      <rect class="glow" x="196" y="151.5" width="22" height="2" rx="1"/>
-      <g id="lid">
-        <rect class="lidr" x="100" y="143" width="104" height="7" rx="3.5"/>
-        <rect class="glow" x="108" y="140.5" width="88" height="2" rx="1" id="screenglow"/>
-      </g>
-      <circle class="hinge" cx="100" cy="150" r="5"/>
-    </svg>
-    <div class="dialrow">
-      <div class="angle" id="angle" aria-hidden="true"><span><span id="angleNum">110</span>°</span><small id="angleNote">open</small></div>
-      <div class="hold" id="hold" aria-hidden="true">
-        <svg class="ring" viewBox="0 0 64 64"><circle class="bg" cx="32" cy="32" r="26"/><circle class="arc" id="ringArc" cx="32" cy="32" r="26" stroke-dasharray="163.4" stroke-dashoffset="163.4"/><text x="32" y="36" id="ringT">5 s</text></svg>
-        <span id="ringCap">Sleep allowed</span>
+<main>
+<section class="stage" id="leave" aria-label="What happens when you close the lid">
+  <div class="pin">
+    <div class="hero" data-in="0" data-out=".1">
+      <h1><span id="shut">Close the lid.</span> <span class="then">The movers take it from here.</span></h1>
+      <div class="foot">
+        <div>
+          <p class="lede">warpdrive moves your working Claude Code and Codex sessions to another machine you own when you shut your MacBook. Open it and they come back.</p>
+          <div class="ctas"><a class="btn" href="#install">Install warpdrive</a><a class="btn line" href="https://github.com/beastawakens/warpdrive">Read the source</a></div>
+        </div>
+        <p class="cue" aria-hidden="true">Scroll to close it</p>
       </div>
     </div>
-    <div class="slider">
-      <label for="lidRange">Drag to close the lid</label>
-      <input type="range" id="lidRange" min="0" max="130" step="1" value="110" aria-valuetext="110 degrees, open">
-      <div class="scale" aria-hidden="true"><span>shut</span><span>45°</span><span>open</span></div>
+    <div class="cap lidcap" data-in=".105" data-out=".3">
+      <div class="degrees" aria-hidden="true"><span id="angle">112</span>°</div>
+      <div>
+        <h2>At 45 degrees, it goes.</h2>
+        <p>warpdrive reads the angle of the hinge. It starts before the lid shuts, and holds off sleep until the move is done.</p>
+      </div>
     </div>
-    <div class="prio">
-      <h3 id="prio-h">Your machines, in order</h3>
-      <p>The work goes to the first one that is ready.</p>
-      <ol class="rems" id="rems" aria-labelledby="prio-h"></ol>
-      <p class="vh" id="remSay" aria-live="polite"></p>
+    <div class="cap" data-in=".37" data-out=".48">
+      <h2>The conversation goes first.</h2>
+      <p>warpdrive pauses the agent mid-turn and sends the whole session. On the other side it tells the agent to carry on.</p>
     </div>
-    <div class="demo"><button class="btn ghost" id="demoBtn" type="button" aria-pressed="false">Pause the demo</button></div>
+    <div class="cap" data-in=".485" data-out=".595">
+      <h2>So does the mess in your tree.</h2>
+      <p>Staged, unstaged and untracked files, on the same branch, exactly as you left them. You do not have to commit or stash a thing.</p>
+    </div>
+    <div class="cap" data-in=".6" data-out=".715">
+      <h2>And the files git ignores.</h2>
+      <p>Your <code>.env</code> and local config travel over ssh. The other machine rebuilds dependencies for itself, so the trip stays short.</p>
+    </div>
+    <div class="cap" data-in=".8" data-out="1">
+      <h2>Same thought, new machine.</h2>
+      <p>The agent picks up where it stopped. Your Mac is asleep in your bag.</p>
+      <p class="small">A move in the middle of a task took about 5 seconds, measured on one Mac to a DGX Spark over Tailscale.</p>
+    </div>
   </div>
+</section>
 
-  <div class="scene">
-    <div class="sky">
-      <canvas id="sky" role="img" aria-label="Four crates, for Claude Code, Codex, the git working tree and .env, travel through a warp gate from your MacBook to the first machine in your list that is ready: a DGX Spark, a Mac mini or a VPS. GitHub sends the repository and dependencies straight to that machine."></canvas>
-    </div>
-    <div class="arrive">
-      <div class="tbar"><span><b id="host">remote</b> ~/src/lid-sensor</span><span>Example output</span></div>
-      <ol class="term" id="term" aria-label="Example terminal on the remote machine"></ol>
-      <p class="delivered" id="stamp" aria-hidden="true">Arrived in about 5 seconds</p>
-    </div>
+<section class="band" id="move" aria-labelledby="move-h">
+  <h2 id="move-h">Change terminal app without losing your place</h2>
+  <p>New in 0.20: one command moves running agents between Herdr, cmux and Rex on the same Mac. Try it.</p>
+  <div class="apps" id="apps">
+    <div class="app has" data-app="herdr"><header><i></i>Herdr</header><div class="slot">~/src/lid-sensor $
+      <div class="sess" id="sess"><span><b>&gt; Why does the lid test fail on wake?</b></span><span></span><span>Edited src/lid.ts</span><span><em>+ await sensor.ready()</em></span><span></span><span>Running npm test</span><span id="sessNote"><s>Working</s></span></div></div>
+      <button class="btn" type="button">Move to Herdr</button></div>
+    <div class="app" data-app="cmux"><header><i></i>cmux</header><div class="slot">~/src/lid-sensor $</div><button class="btn" type="button">Move to cmux</button></div>
+    <div class="app" data-app="rex"><header><i></i>Rex</header><div class="slot">~/src/lid-sensor $</div><button class="btn" type="button">Move to Rex</button></div>
   </div>
+  <p class="cmdline" id="moveCmd" aria-live="polite">warpdrive move --to rex --space reviews</p>
+  <div class="trio">
+    <div><h3>The new terminal opens first</h3><p class="soft">The old agent stops only when the new terminal is ready. If it never opens, nothing changes.</p></div>
+    <div><h3>One session, one agent</h3><p class="soft">Two agents never run the same session, even if a move dies half way.</p></div>
+    <div><h3>It knows when to refuse</h3><p class="soft">An agent that is waiting for your answer, or a Claude with a command in the background, stays where it is.</p></div>
+  </div>
+</section>
 
-  <div class="bay telem" id="telem">
-    <h3>Ground control</h3>
-    <p class="status" id="status" aria-live="polite">All work is on your MacBook</p>
-    <dl class="readout">
-      <dt>Agent</dt><dd id="rAgent">Working on MacBook</dd>
-    </dl>
+<section class="band" id="machines" aria-labelledby="mach-h">
+  <h2 id="mach-h" class="vh">Your machines, in order</h2>
+  <div class="pick">
+    <p class="goes" id="goes" aria-live="polite">Close the lid now and the work goes to your <strong>DGX Spark</strong>.</p>
     <div>
-      <div class="bar" aria-hidden="true"><i id="barFill"></i></div>
-      <div class="barcap"><span id="crates">0 of 4 crates away</span><span id="secs">0.0 s</span></div>
+      <p id="rems-h" style="margin-bottom:1rem">List your machines in order. The first one awake gets the work.</p>
+      <ol class="rems" id="rems" aria-labelledby="rems-h">
+        <li><label><span><b>DGX Spark</b><small></small></span><input type="checkbox" role="switch" checked aria-label="DGX Spark is awake"></label></li>
+        <li><label><span><b>Mac mini</b><small></small></span><input type="checkbox" role="switch" checked aria-label="Mac mini is awake"></label></li>
+        <li><label><span><b>VPS</b><small></small></span><input type="checkbox" role="switch" checked aria-label="VPS is awake"></label></li>
+      </ol>
     </div>
-    <ol class="log" id="log" tabindex="0" aria-label="Ground control log"><li><b>T+0.0</b>Crew on standby. Kettle on.</li></ol>
-    <label class="edited"><input type="checkbox" id="edited"> I changed files on the Mac while the work was away</label>
-    <svg class="mini-branch" id="miniBranch" viewBox="0 0 260 92" role="img" aria-label="Your Mac edits stay on your branch. The remote work comes back on its own branch." hidden>
-      <path class="b-main" d="M8 66H252" stroke-width="2.5" stroke-linecap="round"/>
-      <path class="b-away" d="M56 66C96 66 96 26 136 26H206" fill="none" stroke-width="2.5" stroke-linecap="round" stroke-dasharray="2 7"/>
-      <circle class="d-open" cx="56" cy="66" r="5.5" stroke-width="2"/>
-      <circle class="d-main" cx="190" cy="66" r="6"/>
-      <circle class="d-away" cx="206" cy="26" r="6"/>
-      <text x="8" y="86">Your branch: your Mac edits stay</text>
-      <text x="60" y="12">Remote work: its own branch</text>
-    </svg>
   </div>
-</section>
-</div>
-
-<div class="wrap"><hr class="rule"></div>
-
-<div class="wrap">
-<section class="band" id="how" aria-labelledby="how-h">
-  <h2 id="how-h">How it works</h2>
-  <p class="intro">It all happens between you starting to close the lid and the lid shutting. You don't press anything.</p>
-  <ol class="steps">
-    <li><div class="ico" aria-hidden="true"><svg viewBox="0 0 26 26"><path d="M3 21h20M5 21 18 8"/><path d="M14 21a9 9 0 0 0-3-6.5" stroke-width="1.5"/></svg></div>
-      <h3>You start closing the lid</h3><p>warpdrive watches the lid angle sensor. At 45 degrees it starts the handover, before the lid shuts.</p></li>
-    <li><div class="ico" aria-hidden="true"><svg viewBox="0 0 26 26"><path d="M20 15.5A8 8 0 0 1 10.5 6a8 8 0 1 0 9.5 9.5Z"/></svg></div>
-      <h3>Sleep waits</h3><p>It holds off sleep until the move is done. A mid-task handover took about 5 seconds, measured on one Mac to a DGX Spark over Tailscale.</p></li>
-    <li><div class="ico" aria-hidden="true"><svg viewBox="0 0 26 26"><path d="M9.5 6v14M16.5 6v14"/></svg></div>
-      <h3>The agent pauses mid-turn</h3><p>warpdrive interrupts the agent's turn and packs it with your git working tree.</p></li>
-    <li><div class="ico" aria-hidden="true"><svg viewBox="0 0 26 26"><ellipse cx="13" cy="13" rx="10" ry="6"/><ellipse cx="13" cy="13" rx="4.5" ry="2.5"/></svg></div>
-      <h3>It carries on elsewhere</h3><p>The first machine in your list that is ready clones the repo, installs dependencies, and the agent carries on where it left off.</p></li>
-    <li><div class="ico" aria-hidden="true"><svg viewBox="0 0 26 26"><path d="M3 21h20M6 21 4.5 5"/><path d="M11 13l4-4 4 4M15 9v9"/></svg></div>
-      <h3>You open the lid</h3><p>The work comes back to your MacBook, conversation and all.</p></li>
-  </ol>
-</section>
-
-<section class="band" id="moves" aria-labelledby="moves-h">
-  <h2 id="moves-h">What moves and what stays</h2>
-  <p class="intro">The remote machine fetches what it can for itself. warpdrive only carries what it cannot get, which keeps a move to seconds.</p>
-  <div class="manifest">
-    <div class="man-top">
-      <p class="man-title">Cargo manifest</p>
-      <p class="man-meta">From your MacBook to a machine you own</p>
-    </div>
-    <table>
-      <caption>What travels, and how</caption>
-      <thead><tr><th scope="col">Item</th><th scope="col">How it travels</th></tr></thead>
-      <tbody>
-        <tr><th scope="row">Running agents: Claude Code and Codex</th><td><span class="how exact">Moved</span>Interrupted mid-turn. They carry on where they left off.</td></tr>
-        <tr><th scope="row">Uncommitted, staged and untracked files, and your branch</th><td><span class="how exact">Moved exactly</span>The git working tree arrives as you left it.</td></tr>
-        <tr><th scope="row">The repository</th><td><span class="how self">Fetched there</span>The remote machine clones it from GitHub itself.</td></tr>
-        <tr><th scope="row">Dependencies</th><td><span class="how self">Fetched there</span>The remote machine installs them itself.</td></tr>
-        <tr><th scope="row"><code>.env</code> and other ignored files that cannot be rebuilt</th><td><span class="how copy">Copied</span>There is no other way to get them.</td></tr>
-        <tr><th scope="row">Your Claude settings, hooks, skills and memory</th><td><span class="how copy">Copied</span>When you run <code>sync-config</code>, so the remote machine behaves the same.</td></tr>
-        <tr><th scope="row">Plugins</th><td><span class="how self">Fetched there</span>The remote machine installs them from their marketplaces.</td></tr>
-        <tr><th scope="row">Your Claude accounts, as many as you use</th><td><span class="how apart">Kept apart</span>Each session moves to the same account on the remote machine.</td></tr>
-      </tbody>
-    </table>
-    <div class="sign"><span>Carrier: Space Movers</span><span>Terminals run by Herdr</span></div>
+  <div class="trio">
+    <div><h3>Give a space its own favourite</h3><p class="soft">Choose the machine a Herdr space tries first, such as the one with the GPU. A move that mixes spaces keeps to your usual order.</p></div>
+    <div><h3>It checks the clock before it leaves</h3><p class="soft">If the copy would not finish before your Mac sleeps, the work stays put and a notification says why.</p></div>
+    <div><h3>The other end stays awake</h3><p class="soft">A machine will not idle to sleep while it holds one of your sessions.</p></div>
   </div>
 </section>
 
-<section class="band" aria-labelledby="care-h">
-  <h2 id="care-h">Handled with care</h2>
-  <div class="care">
-    <div class="label">
-      <svg class="glyph" viewBox="0 0 36 36" aria-hidden="true"><path d="M10 20 18 9l8 11M18 9v19"/></svg>
-      <h3>Your edits always win</h3>
-      <p>If you changed the Mac copy while your work was away, the remote work comes back on its own git branch. Nothing you wrote is overwritten.</p>
-      <svg class="branches" viewBox="0 0 420 150" role="img" aria-label="Your Mac edits stay on your branch. The remote work comes back on its own branch.">
-        <path class="b-main" d="M14 104H406" stroke-width="3" stroke-linecap="round"/>
-        <path class="b-away" d="M96 104C150 104 150 40 204 40H330" fill="none" stroke-width="3" stroke-linecap="round" stroke-dasharray="2 9"/>
-        <circle class="d-open" cx="96" cy="104" r="7" stroke-width="2.5"/>
-        <circle class="d-main" cx="300" cy="104" r="8"/>
-        <circle class="d-away" cx="330" cy="40" r="8"/>
-        <text x="14" y="136">Lid closed</text>
-        <text x="236" y="136">Your Mac edits stay put</text>
-        <text x="186" y="20">Remote work, on its own branch</text>
-      </svg>
-    </div>
-    <div class="label">
-      <svg class="glyph" viewBox="0 0 36 36" aria-hidden="true"><rect x="3" y="9" width="8" height="18" rx="2"/><rect x="14" y="9" width="8" height="18" rx="2"/><rect x="25" y="9" width="8" height="18" rx="2"/></svg>
-      <h3>Every account stays separate</h3>
-      <p>warpdrive supports multiple Claude accounts. Each session moves to the same account on the remote machine, so nothing crosses over.</p>
-      <p>Run <code>sync-config</code> and it copies your Claude settings, hooks, skills and memory, and the remote machine installs the same plugins.</p>
-    </div>
-  </div>
+<section class="band" id="safe" aria-labelledby="safe-h">
+  <h2 id="safe-h">Built for the day it goes wrong</h2>
+  <dl class="ifs">
+    <div><dt>You edited the same files on the Mac</dt><dd class="soft">Your edits win. The agent’s work comes back on its own branch, for you to merge.</dd></div>
+    <div><dt>The move fails half way</dt><dd class="soft">warpdrive tells the agent on your Mac to carry on. It stops the old agent only once the new one is running.</dd></div>
+    <div><dt>The other machine dies</dt><dd class="soft">Every 15 minutes the agent’s tracked changes go to a hidden ref in your GitHub repo, so you can fetch them back.</dd></div>
+    <div><dt>You kept working on the remote</dt><dd class="soft">If you typed into a session over there, opening the lid leaves it there. Bring it home from the menu when you want it.</dd></div>
+    <div><dt>A file is too big to bring</dt><dd class="soft">The menu and <code>warpdrive status</code> list what stayed behind. The message names the setting that would let it through.</dd></div>
+    <div><dt>An agent update adds a new prompt</dt><dd class="soft">After a new version, <code>warpdrive doctor</code> starts Claude and Codex on each machine and shows you any screen that would have stopped a move.</dd></div>
+  </dl>
 </section>
 
-<section class="band" aria-labelledby="depot-h">
+<section class="band" id="cargo" aria-labelledby="cargo-h">
+  <h2 id="cargo-h">What goes in the van</h2>
+  <table>
+    <caption class="vh">What travels to the other machine, and how</caption>
+    <thead><tr><th scope="col">Item</th><th scope="col">How it travels</th><th scope="col">Detail</th></tr></thead>
+    <tbody>
+      <tr><th scope="row">Claude Code and Codex sessions</th><td class="goesout">Moved</td><td class="soft">Paused mid-turn, then told to carry on.</td></tr>
+      <tr><th scope="row">Your branch and uncommitted work</th><td class="goesout">Moved exactly</td><td class="soft">Staged, unstaged and untracked.</td></tr>
+      <tr><th scope="row"><code>.env</code> and other ignored files</th><td class="goesout">Copied</td><td class="soft">Only what the other machine cannot rebuild.</td></tr>
+      <tr><th scope="row">Settings, hooks, skills and memory</th><td class="goesout">Copied</td><td class="soft">When you run <code>warpdrive sync-config</code>.</td></tr>
+      <tr><th scope="row">The repo, plugins and dependencies</th><td>Fetched over there</td><td class="soft">From GitHub, the plugin marketplaces and your package manager.</td></tr>
+      <tr><th scope="row">Your Claude accounts</th><td>Kept apart</td><td class="soft">Each session runs under the same account at both ends.</td></tr>
+      <tr><th scope="row">Dev servers and watchers</th><td>Left behind</td><td class="soft">Only the agent moves.</td></tr>
+    </tbody>
+  </table>
+</section>
+
+<section class="band" aria-labelledby="menu-h">
   <div class="depot">
     <div>
-      <h2 id="depot-h">The depot lives in your menu bar</h2>
-      <p class="intro">A menu bar app shows what is away. From it you can move a whole Herdr space or one terminal by hand, bring things back, and see recent moves.</p>
-      <p class="intro">warpdrive uses <a href="https://herdr.dev">Herdr</a> to run and show the terminals.</p>
+      <h2 id="menu-h">The depot is in your menu bar</h2>
+      <p class="lead">See what is away, how long it has been gone and whether it is working. Move a whole space or one terminal without touching the lid. Your pane then shows the agent at the other end, so you can keep driving it from the Mac.</p>
+      <p class="soft">Sessions you move by hand stay there until you bring them back.</p>
+      <p class="soft">In Herdr, a mod adds the same moves to the command palette.</p>
     </div>
     <figure class="menu">
-      <div class="bar-top" aria-hidden="true"><span>11:42</span><span class="me"><svg><use href="#streaks"/></svg>2</span></div>
-      <h3>Away on DGX Spark</h3>
-      <ul>
-        <li>api-server, Claude Code <small>working</small></li>
-        <li>docs-site, Codex <small>working</small></li>
-      </ul>
-      <hr>
-      <ul>
-        <li class="hi">Move this space</li>
-        <li>Move one terminal</li>
-        <li>Bring everything back</li>
-      </ul>
-      <hr>
-      <h3>Recent moves</h3>
-      <ul>
-        <li>api-server to DGX Spark <small>09:15</small></li>
-        <li>docs-site home <small>Yesterday</small></li>
-      </ul>
       <figcaption class="vh">An example of the warpdrive menu</figcaption>
+      <p>spark, mac-mini: 2 away · lid trigger on</p>
+      <hr>
+      <p>Away on spark</p>
+      <ul><li>daily / infosec <small>working · 42 min</small></li></ul>
+      <p>Away on mac-mini</p>
+      <ul><li>portal / billing <small>idle · 2 h 0 min</small></li><li>Bring all back</li></ul>
+      <hr>
+      <p>On this Mac, in daily</p>
+      <ul><li class="on">Move whole space to spark</li><li>Move whole space to mac-mini</li></ul>
+      <hr>
+      <ul><li>Lid trigger <small>on</small></li><li>Run doctor</li></ul>
     </figure>
   </div>
 </section>
-</div>
 
-<div class="wrap"><hr class="rule"></div>
+<section class="stage" id="return" aria-label="What happens when you open the lid">
+  <div class="pin">
+    <div class="cap" data-in="0" data-out=".4">
+      <h2>Then you open it.</h2>
+    </div>
+    <div class="cap homecap" data-in=".5" data-out="1">
+      <h2>Everyone comes home.</h2>
+      <p>Sessions return from every machine at once, into the panes they left, with the work they did while you were away.</p>
+    </div>
+  </div>
+</section>
 
-<div class="wrap">
-<section class="band" id="install" aria-labelledby="install-h">
+<section class="band day" id="install" aria-labelledby="install-h">
   <h2 id="install-h">Book the movers</h2>
-  <p class="intro">Install warpdrive on your MacBook with Homebrew, or with the install script.</p>
-  <div class="install">
-    <div>
-      <p class="cmdlabel" id="l1">With Homebrew</p>
-      <div class="cmd"><code id="c1">brew install beastawakens/<wbr>tap/warpdrive</code><button class="btn copy" type="button" data-for="c1" aria-describedby="l1">Copy</button></div>
-    </div>
-    <div>
-      <p class="cmdlabel" id="l2">With the install script</p>
-      <div class="cmd"><code id="c2">curl -fsSL https://<wbr>beastawakens.github.io/<wbr>warpdrive/install.sh | sh</code><button class="btn copy" type="button" data-for="c2" aria-describedby="l2">Copy</button></div>
-    </div>
-    <p class="cmdcap" aria-live="polite" id="copied"></p>
-  </div>
-  <p class="intro">warpdrive updates itself: choose Check for updates in the menu bar. A Homebrew install updates with <code>brew upgrade warpdrive</code>.</p>
-  <p class="intro">Then follow the <a href="https://github.com/beastawakens/warpdrive">setup guide on GitHub</a> to connect your other machines.</p>
+  <p class="soft">You need the Xcode command line tools on the Mac, ssh to the other machine with a key, and that machine added to Herdr with <code>hc machine add spark</code>.</p>
+  <ol class="setup">
+    <li><div><h3>Install it on your Mac</h3>
+      <div class="cmd"><code id="c1">brew install beastawakens/tap/warpdrive &amp;&amp; brew services start warpdrive</code><button class="btn" type="button" data-for="c1" aria-label="Copy the Homebrew command">Copy</button></div>
+      <p class="or soft">Or use the install script:</p>
+      <div class="cmd"><code id="c2">curl -fsSL https://beastawakens.github.io/warpdrive/install.sh | sh</code><button class="btn" type="button" data-for="c2" aria-label="Copy the install script command">Copy</button></div></div></li>
+    <li><div><h3>Point it at your other machine</h3>
+      <div class="cmd"><code id="c3">warpdrive init --remote spark --hc-machine spark</code><button class="btn" type="button" data-for="c3" aria-label="Copy the init command">Copy</button></div>
+      <p class="or soft">Use the names you gave it in ssh and in Herdr. warpdrive writes a config, checks both ends and prints a fix for anything missing.</p></div></li>
+    <li><div><h3>Set up that machine</h3>
+      <div class="cmd"><code id="c4">warpdrive setup-remote &amp;&amp; warpdrive sync-config</code><button class="btn" type="button" data-for="c4" aria-label="Copy the set up command">Copy</button></div>
+      <p class="or soft">On Linux the first run may stop and print one command to run on that machine. Run it, then run this again. If your folders differ between machines, or you use cmux or Rex, read the <a href="https://github.com/beastawakens/warpdrive#set-up">set-up guide</a> first.</p></div></li>
+  </ol>
+  <p class="vh" aria-live="polite" id="copied"></p>
 </section>
 
-<section class="band" id="faq" aria-labelledby="faq-h">
-  <h2 id="faq-h">Questions people ask the movers</h2>
+<section class="band day" id="faq" aria-labelledby="faq-h">
+  <h2 id="faq-h">Ask the movers</h2>
   <div class="faq">
-    <details>
-      <summary>Is my code safe?</summary>
-      <div class="ans">
-        <p>Your work only goes to another machine you own. That machine clones your repository from GitHub itself and installs dependencies itself, so warpdrive copies only what it cannot get, such as <code>.env</code> and other ignored files that cannot be rebuilt.</p>
-        <p>warpdrive's source is public, so you can <a href="https://github.com/beastawakens/warpdrive">read exactly what it does</a>.</p>
-      </div>
-    </details>
-    <details>
-      <summary>What if I edited files while the work was away?</summary>
-      <div class="ans"><p>Your edits always win. If you changed the Mac copy, the remote work comes back on its own git branch. Nothing you wrote is overwritten, and you can merge what you want.</p></div>
-    </details>
-    <details>
-      <summary>Does my Mac stay awake?</summary>
-      <div class="ans"><p>Only for as long as the handover takes. warpdrive starts when the lid passes 45 degrees and holds off sleep until the work has moved, which took about 5 seconds for an agent in the middle of a task, measured on one Mac to a DGX Spark over Tailscale. Then your Mac sleeps.</p></div>
-    </details>
-    <details>
-      <summary>What can the other machines be?</summary>
-      <div class="ans"><p>Any machines you own, such as a DGX Spark, a Mac mini or a VPS. List them in order of preference. When you close the lid, warpdrive sends the work to the first one that is ready, and skips any that are asleep or cannot be reached. If none is ready, nothing moves.</p><p>Each machine clones your repository from GitHub and installs dependencies itself. Run <code>warpdrive sync-config</code> and it copies your Claude setup across, so it behaves the same. Each session runs under the same Claude account there.</p></div>
-    </details>
-    <details>
-      <summary>Which agents does it move?</summary>
-      <div class="ans"><p>Claude Code and Codex. warpdrive interrupts the agent's turn, and the agent carries on where it left off on the remote machine.</p></div>
-    </details>
+    <details><summary>Which terminal apps does it work with?</summary><p>Herdr, cmux and Rex. Herdr is the default and has the most features. With cmux or Rex, the other machine needs tmux instead, and a few things, such as the status of sessions that are away, do not show yet.</p></details>
+    <details><summary>Which sessions go when I close the lid?</summary><p>The ones that are working or waiting for your answer. Idle agents stay on the Mac, because they lose nothing by it. You can change this with <code>lid_states</code> in the config, or move any session from the menu.</p></details>
+    <details><summary>What can the other machine be?</summary><p>Any Linux or macOS machine you can reach by ssh, such as a DGX Spark, a Mac mini or a VPS. It needs Python 3.9 or later, git, rsync, and Claude Code or Codex logged in. If your repos are private, log in to GitHub there too, with <code>gh auth login</code>.</p></details>
+    <details><summary>Is my code safe?</summary><p>Your work goes over ssh to a machine you own. That machine clones your repo from GitHub itself. Checkpoints go to a hidden ref in your own GitHub repo, and you can turn them off. The <a href="https://github.com/beastawakens/warpdrive">source is public</a>, so you can read exactly what it does.</p></details>
+    <details><summary>Does my Mac stay awake?</summary><p>Only while the move runs, and for 28 seconds at most. Then it sleeps.</p></details>
+    <details><summary>What if an external display is plugged in?</summary><p>Closing the lid does nothing, because your Mac can stay awake. If it goes to sleep anyway, the sessions move then. A setting changes this.</p></details>
+    <details><summary>How do I update it?</summary><p>Choose Check for updates in the menu, or run <code>warpdrive update</code>. It updates your other machines too. With Homebrew, run <code>brew upgrade warpdrive</code>.</p></details>
   </div>
 </section>
-</div>
 </main>
 
-<footer>
-  <div class="wrap">
-    <div>
-      <p>warpdrive is free to use, including at work, under the <a href="https://github.com/beastawakens/warpdrive/blob/main/LICENSE.md">PolyForm Shield licence</a>. <a href="https://github.com/beastawakens/warpdrive">Source on GitHub</a>.</p>
-      <p>Terminals are run and shown by <a href="https://herdr.dev">Herdr</a>. Thank you to the Herdr project.</p>
-    </div>
-    <p>Space Movers: no job too far.</p>
-  </div>
+<footer class="end">
+  <p>Free to use, including at work, under the <a href="https://github.com/beastawakens/warpdrive/blob/main/LICENSE.md">PolyForm Shield licence</a>. This page uses <a href="licences.txt">three.js and Archivo</a>.</p>
+  <p>Space Movers: no job too far.</p>
 </footer>
 
-<div class="warp" id="warp" aria-hidden="true">
-  <canvas id="tunnel"></canvas>
-  <svg class="warpship" id="warpship" viewBox="0 0 200 100"><use href="#ship"/></svg>
-  <div class="flash" id="flash"></div>
-</div>
 <script>
 (() => {
 const $ = id => document.getElementById(id);
-const mq = matchMedia('(prefers-reduced-motion: reduce)');
-let reduced = mq.matches;
-const DUR = 5000; // a mid-task handover takes about 5 seconds
-const T = 45;     // the handover starts when the lid passes 45 degrees
-const clamp = v => v < 0 ? 0 : v > 1 ? 1 : v;
-const seg = (p, a, b) => clamp((p - a) / (b - a));
-if (!reduced) document.documentElement.classList.add('go');
-
-/* theme: Light, Dark or System; the inline script in <head> applies a saved choice before first paint */
-const root = document.documentElement, darkMq = matchMedia('(prefers-color-scheme: dark)');
-const isDark = () => root.dataset.theme ? root.dataset.theme === 'dark' : darkMq.matches;
-let P;
-function palette() {
-  P = isDark()
-    ? { star: '236,240,245', streak: '236,240,245', ta: 1, acc: '140,196,255', text: '#eceef1', muted: '#9aa3ae', line: '#5c636d', bg: '#000000', fill: '#0f1114' }
-    : { star: '20,24,32', streak: '75,83,94', ta: .5, acc: '26,95,208', text: '#0e1116', muted: '#4b535e', line: '#858d98', bg: '#ffffff', fill: '#eef0f3' };
-  document.querySelectorAll('meta[name=theme-color]').forEach(m => m.content = isDark() ? '#000000' : '#f6f7f9');
-}
-palette();
-
-/* lid dial */
-const HX = 100, HY = 150, R = 118;
-const pt = (deg, r) => [HX + r * Math.cos(deg * Math.PI / 180), HY - r * Math.sin(deg * Math.PI / 180)];
-let tk = '';
-for (let d = 0; d <= 130; d += 10) {
-  const [x1, y1] = pt(d, R - (d % 30 ? 5 : 10)), [x2, y2] = pt(d, R + 2);
-  tk += '<line x1="' + x1 + '" y1="' + y1 + '" x2="' + x2 + '" y2="' + y2 + '" class="tk"/>';
-}
-const [tx, ty] = pt(45, R + 6), [lx, ly] = pt(45, R + 20);
-$('ticks').innerHTML = tk +
-  '<line x1="' + pt(45, R - 16)[0] + '" y1="' + pt(45, R - 16)[1] + '" x2="' + tx + '" y2="' + ty + '" class="tk45"/>' +
-  '<text x="' + (lx + 4) + '" y="' + (ly + 2) + '" class="t45">45°</text>';
-const [ax, ay] = pt(T, R - 22);
-$('arcHot').setAttribute('d', 'M' + (HX + R - 22) + ' ' + HY + ' A' + (R - 22) + ' ' + (R - 22) + ' 0 0 0 ' + ax + ' ' + ay);
-
-/* state */
-let angle = 110, mode = 'home', prog = 0, demo = !reduced, movedOnce = false;
-let warp = 0, autoJumps = 0, bigJump = false;
-const N = 4, LABELS = ['claude', 'codex', 'git', '.env'];
-const OUT = [
-  [0, 'Lid at 45°. Starting the handover before it shuts.'],
-  [0.02, 'Holding off sleep until the move is done.'],
-  [0.1, "Interrupting the agent's turn. It will pick up where it left off."],
-  [0.28, 'Packing the git tree: uncommitted, staged and untracked files, plus the branch.'],
-  [0.45, 'Your {m} is cloning from GitHub and installing dependencies itself.'],
-  [0.62, 'Copying .env and the ignored files that cannot be rebuilt.'],
-  [1, 'The agent carries on, now on your {m}. Sleep released.']
-];
-const BACK = [
-  [1, 'Lid open. Bringing everything home.'],
-  [0.5, '@'],
-  [0, 'Back on your MacBook, conversation and all.']
-];
-// example output on the other machine, keyed to handover progress
-const TERM = [
-  [0.66, '<span class="m">warpdrive</span> session arrived from your MacBook'],
-  [0.72, '<span class="m">warpdrive</span> cloned from GitHub: feature/lid-sensor'],
-  [0.78, '<span class="m">warpdrive</span> dependencies installed, .env copied'],
-  [0.92, '<span class="a">●</span> Picking up where I left off: npm test'],
-  [1, '<span class="c">✓</span> 42 tests passed']
-];
-
-/* remotes in priority order: a lid close sends the work to the first that is ready */
-const REM = [['DGX Spark', 'spark', 'Spark'], ['Mac mini', 'mini', 'Mini'], ['VPS', 'vps', 'VPS']].map(([name, host, short]) => ({ name, host, short, asleep: false }));
-let dest = REM[0], stuck = false; // dest stays fixed from lid close until the work is home
-const pick = () => REM.find(m => !m.asleep);
-const shown = () => mode === 'home' ? pick() : dest;
-function route(d) { // the log line for the waterfall
-  if (!d) return 'No machine in your list is ready, so nothing moves. The work stays on your MacBook.';
-  const skipped = REM.slice(0, REM.indexOf(d)).map(m => m.name);
-  return skipped.length ? 'Your ' + skipped.join(' and ') + (skipped.length > 1 ? ' are' : ' is') + ' asleep, so the work goes to your ' + d.name + ', next in your list.'
-    : 'Your ' + d.name + ' is first in your list and ready.';
-}
-
-const log = $('log');
-function say(text, secs) { // secs from progress, so the log reads the same with or without motion
-  const li = document.createElement('li');
-  li.innerHTML = '<b>T+' + (secs || 0).toFixed(1) + '</b>';
-  li.appendChild(document.createTextNode(text));
-  log.appendChild(li);
-  while (log.children.length > 9) log.firstChild.remove();
-  log.scrollTop = log.scrollHeight;
-}
-
-function setAngle(a) {
-  angle = a;
-  if (a > T) stuck = false;
-  if (a <= T && mode === 'home' && !stuck) {
-    const d = pick();
-    log.textContent = ''; say(OUT[0][1]); say(route(d));
-    if (d) { dest = d; $('host').textContent = d.host; bigJump = !demo || autoJumps < 2; if (demo) autoJumps++; mode = 'out'; }
-    else stuck = true; // as in warpdrive: with no machine ready, nothing is handed over
-  } else if (a <= T && mode === 'back') {
-    mode = 'out';
-  } else if (a > T && (mode === 'away' || mode === 'out')) {
-    mode = 'back'; say(BACK[0][1], (1 - prog) * DUR / 1000);
-  }
-  if (reduced) { tick(1e6); draw(0); }
-  paintDial();
-}
-
-function paintDial() {
-  const a = Math.round(angle);
-  $('lid').setAttribute('transform', 'rotate(' + (-angle) + ' ' + HX + ' ' + HY + ')');
-  $('angleNum').textContent = a;
-  const note = a <= 3 ? 'shut' : a <= T ? 'past 45°' : 'open';
-  $('angleNote').textContent = note;
-  $('angle').classList.toggle('hot', a <= T);
-  const r = $('lidRange');
-  if (+r.value !== a) r.value = a;
-  r.setAttribute('aria-valuetext', a + ' degrees, ' + note);
-  $('screenglow').setAttribute('opacity', a <= 3 ? 0 : 1);
-}
-
-function crossings(list, from, to) {
-  for (const [p, txt] of list) {
-    if (p === 0 && list === OUT) continue;
-    if (p === 1 && list === BACK) continue;
-    const hit = list === OUT ? (from < p && to >= p) : (from > p && to <= p);
-    if (!hit) continue;
-    const secs = (list === OUT ? p : 1 - p) * DUR / 1000;
-    if (txt === '@') say($('edited').checked
-      ? 'You changed the Mac copy, so the remote work comes back on its own git branch. Your edits win.'
-      : 'No changes on the Mac while you were away. Work lands on your branch.', secs);
-    else say(txt.replace('{m}', dest.name), secs);
-  }
-}
-
-function tick(dt) {
-  const before = prog;
-  if (mode === 'out') { prog = Math.min(1, prog + dt / DUR); if (prog === 1) { mode = 'away'; movedOnce = true; } }
-  else if (mode === 'back') { prog = Math.max(0, prog - dt / DUR); if (prog === 0) mode = 'home'; }
-  if (mode === 'out' || (mode === 'away' && before < 1)) crossings(OUT, before, prog);
-  if (mode === 'back' || (mode === 'home' && before > 0)) crossings(BACK, before, prog);
-  paintTelemetry();
-}
-
-let lastStatus = '', lastTerm = '';
-const RING = 163.4;
-function paintTelemetry() {
-  const moving = mode === 'out' || mode === 'back';
-  const st = mode === 'home' ? 'All work is on your MacBook' : mode === 'out' ? 'Handover under way' : mode === 'away' ? 'Working on your ' + dest.name : 'Coming home';
-  if (st !== lastStatus) { $('status').textContent = st; lastStatus = st; }
-  $('rAgent').textContent = mode === 'home' ? 'Working on MacBook' : mode === 'away' ? 'Working elsewhere' : mode === 'out' ? 'Paused, packing' : 'Paused, travelling';
-  $('barFill').style.width = (prog * 100).toFixed(1) + '%';
-  const moved = LABELS.filter((_, i) => crateP(i) >= 1).length;
-  $('crates').textContent = moved + ' of 4 crates away';
-  $('secs').textContent = (prog * DUR / 1000).toFixed(1) + ' s';
-  $('telem').classList.toggle('moving', moving);
-  // sleep on hold: a 5 second countdown ring
-  const left = mode === 'out' ? 1 - prog : 0;
-  $('ringArc').setAttribute('stroke-dashoffset', (RING * (1 - left)).toFixed(1));
-  $('ringT').textContent = mode === 'out' ? (left * DUR / 1000).toFixed(1) + ' s' : mode === 'home' ? '5 s' : '0 s';
-  $('ringCap').textContent = mode === 'out' ? 'Sleep on hold' : angle <= 3 ? 'Mac asleep' : 'Sleep allowed';
-  $('hold').classList.toggle('on', mode === 'out');
-  $('stamp').classList.toggle('on', mode === 'away');
-  paintTerm(); paintRems();
-}
-
-function paintTerm() {
-  let lines;
-  if (mode === 'home') lines = [stuck ? '<span class="dim">No machine in your list is ready, so the session stays on your MacBook.</span>' : movedOnce ? '<span class="dim">Session went home to your MacBook. Close the lid to send it again.</span>' : '<span class="dim">Waiting for a session. Close the lid to send one.</span>'];
-  else if (mode === 'out' || mode === 'away') { lines = TERM.filter(([p]) => prog >= p).map(l => l[1]); if (!lines.length) lines = ['<span class="dim">Incoming from your MacBook…</span>']; }
-  else {
-    lines = TERM.map(l => l[1]).concat('<span class="m">warpdrive</span> lid opened on your MacBook, sending this session home');
-    if (prog <= .5) lines.push($('edited').checked ? '<span class="m">warpdrive</span> your Mac copy changed, so this work goes home on its own branch' : '<span class="m">warpdrive</span> no changes on the Mac, so this work goes straight onto your branch');
-  }
-  lines = lines.slice(-6);
-  const key = lines.join('|');
-  if (key === lastTerm) return;
-  const prevN = lastTerm ? lastTerm.split('|') : [];
-  lastTerm = key;
-  const el = $('term');
-  el.innerHTML = lines.map(l => '<li' + (prevN.includes(l) ? '' : ' class="new"') + '>' + l + '</li>').join('');
-}
-
-/* canvas */
-const cv = $('sky'), ctx = cv.getContext('2d');
-let W = 0, H = 0, DPR = 1;
-function resize() {
-  const r = cv.getBoundingClientRect(); DPR = Math.min(2, devicePixelRatio || 1);
-  W = r.width; H = r.height; cv.width = W * DPR; cv.height = H * DPR;
-  ctx.setTransform(DPR, 0, 0, DPR, 0, 0); draw(performance.now());
-  sizeTunnel();
-}
-const stars = Array.from({ length: 170 }, () => ({ a: Math.random() * 6.283, d: Math.random() * 1.1 + .02, s: Math.random() * 1.3 + .4, h: Math.random() }));
-const SANS = 'system-ui, -apple-system, "Segoe UI", Roboto, sans-serif', MONO = 'ui-monospace, "SF Mono", Menlo, Consolas, monospace';
-const rgba = (c, a) => 'rgba(' + c + ',' + a + ')';
-
-function geo() {
-  const s = Math.max(.6, Math.min(W / 720, H / 440));
-  const r = Math.min(H * .15, W * .12), rr = r * .62;
-  const cy = H * .72;
-  const L = Math.max(r + 40, W * .18), Rx = Math.min(W - rr - 14, W * .88), x0 = W * .48;
-  return { s, r, rr, cy, L, Rx, cx: W * .5, wy: H * .4, rx: k => x0 + (Rx - x0) * k / 2 };
-}
-function slot(g, i, right) { // crates sit stacked two by two on top of each machine
-  const sc = crateScale(g), x = right ? g.rx(REM.indexOf(dest)) : g.L, top = right ? g.rr : g.r;
-  return [x + (i % 2 ? 23 : -23) * sc, g.cy - top - (i < 2 ? 36 : 12) * sc];
-}
-const crateScale = g => Math.max(.8, g.s * (W > 640 ? 1.25 : 1.05));
-function crateP(i) { const st = i * .12; return Math.max(0, Math.min(1, (prog - st) / .64)); }
-function qb(p0, c, p1, t) { const u = 1 - t; return [u * u * p0[0] + 2 * u * t * c[0] + t * t * p1[0], u * u * p0[1] + 2 * u * t * c[1] + t * t * p1[1]]; }
-
-function label(txt, x, y, size, fill, align, weight) {
-  ctx.font = (weight || 500) + ' ' + Math.round(size) + 'px ' + SANS; ctx.textAlign = align || 'center';
-  if (!align || align === 'center') { const hw = ctx.measureText(txt).width / 2 + 6; x = Math.max(hw, Math.min(W - hw, x)); } // keep it on a narrow canvas
-  ctx.lineWidth = 4; ctx.strokeStyle = P.bg; ctx.lineJoin = 'round'; ctx.strokeText(txt, x, y);
-  ctx.fillStyle = fill; ctx.fillText(txt, x, y);
-}
-
-function machine(x, y, r, name, asleep, laptop, sub) { // a machine: a body inside a dotted orbit
-  ctx.save(); ctx.globalAlpha = asleep ? .45 : 1;
-  ctx.strokeStyle = P.line; ctx.lineWidth = 1.2; ctx.setLineDash([2, 5]);
-  ctx.beginPath(); ctx.arc(x, y, r, 0, 6.283); ctx.stroke(); ctx.setLineDash([]);
-  ctx.fillStyle = P.fill; ctx.lineWidth = 1.5;
-  ctx.beginPath(); ctx.arc(x, y, r * .55, 0, 6.283); ctx.fill(); ctx.stroke();
-  const u = r * .2; // line glyph: a laptop, or a two-unit box for a remote
-  ctx.strokeStyle = P.muted; ctx.lineCap = 'round'; ctx.lineJoin = 'round'; ctx.beginPath();
-  if (laptop) { ctx.roundRect(x - u * 1.1, y - u * .9, u * 2.2, u * 1.4, u * .15); ctx.moveTo(x - u * 1.5, y + u * .8); ctx.lineTo(x + u * 1.5, y + u * .8); }
-  else { ctx.roundRect(x - u * 1.3, y - u * .95, u * 2.6, u * .85, u * .15); ctx.roundRect(x - u * 1.3, y + u * .1, u * 2.6, u * .85, u * .15); ctx.moveTo(x + u * .7, y - u * .52); ctx.lineTo(x + u * .9, y - u * .52); ctx.moveTo(x + u * .7, y + u * .52); ctx.lineTo(x + u * .9, y + u * .52); }
-  ctx.stroke();
-  ctx.restore();
-  const ly = Math.min(H - (sub ? 26 : 10), y + r + 20);
-  label(name, x, ly, 11 + r * .06, asleep ? P.muted : P.text, 'center', 600);
-  if (sub) label(sub, x, ly + 17, 11 + r * .02, P.muted, 'center', 400);
-}
-
-function badge(x, y, r, n, hot, asleep) { // the priority number on a remote's orbit; the one that gets the work is lit
-  ctx.save(); ctx.globalAlpha = asleep ? .45 : 1;
-  if (hot) { ctx.strokeStyle = rgba(P.acc, 1); ctx.lineWidth = 1.6; ctx.setLineDash([2, 5]); ctx.beginPath(); ctx.arc(x, y, r, 0, 6.283); ctx.stroke(); ctx.setLineDash([]); }
-  const bx = x - r * .72, by = y - r * .72, br = Math.max(8, r * .22);
-  ctx.fillStyle = hot ? rgba(P.acc, 1) : P.text; ctx.beginPath(); ctx.arc(bx, by, br, 0, 6.283); ctx.fill();
-  ctx.fillStyle = P.bg; ctx.font = '600 ' + Math.round(br * 1.2) + 'px ' + MONO; ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
-  ctx.fillText(n, bx, by + .5); ctx.restore();
-}
-
-function gate(x, y, s, t, w) { // the warp gate: thin rings that spin up during a move
-  const rr = 64 * s;
-  const g = ctx.createRadialGradient(x, y, 0, x, y, rr * 1.4);
-  g.addColorStop(0, rgba(P.acc, .22 + w * .3)); g.addColorStop(1, rgba(P.acc, 0));
-  ctx.fillStyle = g; ctx.beginPath(); ctx.ellipse(x, y, rr * 1.4, rr * 1.4, 0, 0, 6.283); ctx.fill();
-  for (let k = 0; k < 5; k++) {
-    const f = 1 - k / 5;
-    ctx.strokeStyle = rgba(P.acc, .2 + f * .5); ctx.lineWidth = 1 + f * .6;
-    ctx.setLineDash([rr * f * .9, rr * f * .3]);
-    ctx.lineDashOffset = (reduced ? 0 : t * .015 * (1 + w * 8)) * (k % 2 ? 1 : -1);
-    ctx.beginPath(); ctx.ellipse(x, y, rr * f, rr * .42 * f, 0, 0, 6.283); ctx.stroke();
-  }
-  ctx.setLineDash([]);
-  ctx.fillStyle = rgba(P.acc, 1); ctx.beginPath(); ctx.arc(x, y, 2.5 * s, 0, 6.283); ctx.fill();
-}
-
-function github(g, t) {
-  const s = Math.max(.75, g.s);
-  const x = Math.min(W - 40 * s, g.Rx + g.r * .9), y = Math.max(52, H * .15);
-  const to = [g.rx(REM.indexOf(dest)), g.cy - g.rr - 6];
-  // dotted beam: GitHub sends the repo and dependencies straight to the remote
-  const beam = mode === 'out' ? seg(prog, .4, .5) : mode === 'away' ? 1 : mode === 'back' ? seg(prog, .6, .9) * .5 : 0;
-  if (beam > 0) {
-    ctx.save(); ctx.globalAlpha = beam; ctx.strokeStyle = rgba(P.acc, 1); ctx.lineWidth = 2; ctx.lineCap = 'round';
-    ctx.setLineDash([2, 7]); ctx.lineDashOffset = reduced ? 0 : -t * .03;
-    ctx.beginPath(); ctx.moveTo(x, y + 14 * s); ctx.quadraticCurveTo(x + 6, (y + to[1]) / 2 + 10, to[0] + 8, to[1]); ctx.stroke();
-    ctx.setLineDash([]);
-    const fs = Math.max(11, 12 * s), lx = x - (W < 640 ? 44 : 34) * s;
-    label('clones the repo,', lx, y + 4, fs, P.muted, 'right');
-    label('installs dependencies', lx, y + 4 + fs * 1.3, fs, P.muted, 'right');
-    ctx.restore();
-  }
-  ctx.save(); ctx.translate(x, y); ctx.rotate(Math.PI / 4);
-  ctx.fillStyle = P.fill; ctx.strokeStyle = P.text; ctx.lineWidth = 1.5;
-  ctx.beginPath(); ctx.rect(-8 * s, -8 * s, 16 * s, 16 * s); ctx.fill(); ctx.stroke();
-  ctx.restore();
-  label('GitHub', x, y + 30 * s, 12 * s + 1, P.text, 'center', 600);
-}
-
-const trail = [[], [], [], []];
-function crate(x, y, sc, name, hot) {
-  ctx.save(); ctx.translate(x, y); ctx.scale(sc, sc);
-  ctx.fillStyle = P.bg; ctx.strokeStyle = hot ? rgba(P.acc, 1) : P.line; ctx.lineWidth = 1.5;
-  ctx.beginPath(); ctx.roundRect(-21, -10, 42, 20, 4); ctx.fill(); ctx.stroke();
-  ctx.fillStyle = P.text; ctx.font = '500 10px ' + MONO; ctx.textAlign = 'center';
-  ctx.fillText(name, 0, 3.5);
-  ctx.restore();
-}
-
-function working(x, y, sc, t, i) { // the agent still working inside its crate
-  for (let k = 0; k < 3; k++) {
-    const a = reduced ? .9 : .3 + .7 * Math.max(0, Math.sin(t * .006 - k * .9 + i));
-    ctx.fillStyle = rgba(P.acc, a); ctx.beginPath(); ctx.arc(x - 6 * sc + k * 6 * sc, y, 1.8 * sc, 0, 6.283); ctx.fill();
-  }
-}
-
-function draw(t) {
-  if (!W) return;
-  const g = geo();
-  ctx.clearRect(0, 0, W, H);
-  const target = (mode === 'out' || mode === 'back') ? 1 : 0;
-  warp += (target - warp) * (reduced ? 1 : .05);
-  const SR = Math.hypot(W, H) * .6;
-  for (const st of stars) { // the streaming stars: points at rest, streaks in a move
-    const x = g.cx + Math.cos(st.a) * st.d * SR, y = g.wy + Math.sin(st.a) * st.d * SR * .75;
-    const tw = reduced ? .7 : .45 + .35 * Math.sin(t * .002 + st.h * 20);
-    const al = tw * Math.min(1, st.d * 3);
-    if (warp > .05 && !reduced) {
-      const len = warp * st.d * 46;
-      ctx.strokeStyle = rgba(st.h > .8 ? P.acc : P.star, al); ctx.lineWidth = st.s; ctx.lineCap = 'round';
-      ctx.beginPath(); ctx.moveTo(x, y); ctx.lineTo(x - Math.cos(st.a) * len, y - Math.sin(st.a) * len * .75); ctx.stroke();
-    } else { ctx.fillStyle = rgba(P.star, al); ctx.fillRect(x, y, st.s, st.s); }
-  }
-  gate(g.cx, g.wy, g.s, t, warp);
-  github(g, t);
-  const narrow = W < 340; // the remotes sit under 60 px apart on a small phone, so full names collide
-  machine(g.L, g.cy, g.r, narrow ? 'MacBook' : 'Your MacBook', angle <= 3, true, angle <= 3 ? 'asleep' : '');
-  const on = shown();
-  REM.forEach((m, k) => {
-    machine(g.rx(k), g.cy, g.rr, narrow ? m.short : m.name, m.asleep, false, m.asleep ? 'asleep' : m === on ? 'first ready' : '');
-    badge(g.rx(k), g.cy, g.rr, k + 1, m === on, m.asleep);
-  });
-  const sc = crateScale(g);
-  for (let i = 0; i < N; i++) {
-    const p = crateP(i), A = slot(g, i, false), B = slot(g, i, true), Wm = [g.cx, g.wy];
-    const lift = H * .22;
-    let x, y, k, carrying = p > 0 && p < 1;
-    if (p <= 0) { [x, y] = A; k = sc; }
-    else if (p >= 1) { [x, y] = B; k = sc; }
-    else if (p < .5) { const u = p / .5; [x, y] = qb(A, [(A[0] + Wm[0]) / 2, Math.min(A[1], Wm[1]) - lift], Wm, u); k = sc * (1 - u * .85); }
-    else { const u = (p - .5) / .5; [x, y] = qb(Wm, [(B[0] + Wm[0]) / 2, Math.min(B[1], Wm[1]) - lift], B, u); k = sc * (.15 + u * .85); }
-    const tr = trail[i];
-    if (carrying && !reduced) { // a short streak behind each crate in flight
-      tr.push([x, y]); if (tr.length > 10) tr.shift();
-      ctx.lineCap = 'round';
-      for (let n = 1; n < tr.length; n++) {
-        if (Math.hypot(tr[n][0] - tr[n - 1][0], tr[n][1] - tr[n - 1][1]) > 60) continue;
-        ctx.strokeStyle = rgba(P.acc, n / tr.length * .6); ctx.lineWidth = 2 * k * n / tr.length;
-        ctx.beginPath(); ctx.moveTo(tr[n - 1][0], tr[n - 1][1]); ctx.lineTo(tr[n][0], tr[n][1]); ctx.stroke();
-      }
-    } else tr.length = 0;
-    crate(x, y, k, LABELS[i], carrying);
-    if (!carrying && i < 2 && !(p <= 0 && angle <= 3) && mode !== 'back' && mode !== 'out') working(x, y - 18 * k, k, t, i);
-  }
-}
-
-/* full-screen warp tunnel: the payoff as the crates enter the gate */
-const wv = $('warp'), tv = $('tunnel'), tc = tv.getContext('2d'), ship = $('warpship'), flash = $('flash');
-let TW = 0, TH = 0, tstars = [], wOn = false;
-const mk = z => ({ x: Math.random() * 2 - 1, y: Math.random() * 2 - 1, z: z ?? (Math.random() * .95 + .05), c: Math.random() < .25 });
-function sizeTunnel() {
-  const d = Math.min(1.5, devicePixelRatio || 1);
-  TW = innerWidth; TH = innerHeight; tv.width = TW * d; tv.height = TH * d; tc.setTransform(d, 0, 0, d, 0, 0);
-  tstars = Array.from({ length: Math.round(Math.min(700, TW * TH / 1700)) }, () => mk());
-}
-function tunnel(dt, w, cx, cy, now) {
-  tc.clearRect(0, 0, TW, TH);
-  const f = Math.max(TW, TH) * .5, speed = .1 + w * w * 2.6;
-  const g = tc.createRadialGradient(cx, cy, 0, cx, cy, Math.max(TW, TH) * .7);
-  g.addColorStop(0, rgba(P.acc, .3 * w)); g.addColorStop(1, rgba(P.acc, 0));
-  tc.fillStyle = g; tc.fillRect(0, 0, TW, TH);
-  const t = now / 1000; tc.lineWidth = 1.5;
-  for (let i = 0; i < 6; i++) { // tunnel rings rushing past
-    const k = (t * 1.2 + i / 6) % 1;
-    tc.strokeStyle = rgba(P.acc, w * .4 * (1 - k));
-    tc.beginPath(); tc.ellipse(cx, cy, k * k * TW * .95 + 4, k * k * TH * .95 + 3, 0, 0, 6.283); tc.stroke();
-  }
-  tc.lineCap = 'round';
-  for (const s of tstars) {
-    s.z -= speed * dt;
-    if (s.z <= .02) Object.assign(s, mk(1));
-    const sx = cx + s.x / s.z * f, sy = cy + s.y / s.z * f;
-    if (sx < -80 || sx > TW + 80 || sy < -80 || sy > TH + 80) { Object.assign(s, mk(1)); continue; }
-    const tz = Math.min(1.2, s.z * (1.02 + w * 1.6)), qx = cx + s.x / tz * f, qy = cy + s.y / tz * f;
-    tc.strokeStyle = rgba(s.c ? P.acc : P.streak, Math.min(1, (1 - s.z) * 1.3 + .15) * w * P.ta);
-    tc.lineWidth = (1 - s.z) * 2.4 + .5;
-    tc.beginPath(); tc.moveTo(qx, qy); tc.lineTo(sx + .01, sy); tc.stroke();
-  }
-}
-let lastW = 0;
-function warpFx(now) {
-  const dt = Math.min(.05, (now - (lastW || now)) / 1000); lastW = now;
-  let w = 0, f = 0, v = -1;
-  if (!reduced && bigJump && inView && mode === 'out') {
-    w = seg(prog, .1, .28) * (1 - seg(prog, .62, .78));
-    f = prog < .68 ? seg(prog, .6, .68) : 1 - seg(prog, .68, .8);
-    v = seg(prog, .08, .64);
-  }
-  if (w <= 0 && f <= 0) { if (wOn) { wOn = false; wv.classList.remove('on'); ship.style.opacity = 0; flash.style.opacity = 0; } return; }
-  if (!wOn) { wOn = true; wv.classList.add('on'); }
-  const r = cv.getBoundingClientRect(), g = geo();
-  const cx = r.left + g.cx, cy = r.top + g.wy;
-  tunnel(dt, w, cx, cy, now);
-  tv.style.opacity = Math.min(1, w * 1.5).toFixed(3);
-  flash.style.opacity = (f * .35).toFixed(3);
-  if (v > 0 && v < 1) { // the ship leaves the sleeping MacBook and jumps into the gate, nose first
-    const e = v * v, x0 = r.left + g.L, y0 = r.top + g.cy - g.r * 1.4;
-    const c = [(x0 + cx) / 2, Math.min(y0, cy) - 140];
-    const [x, y] = qb([x0, y0], c, [cx, cy], e);
-    const dx = 2 * (1 - e) * (c[0] - x0) + 2 * e * (cx - c[0]), dy = 2 * (1 - e) * (c[1] - y0) + 2 * e * (cy - c[1]);
-    const s = (Math.min(TW, 900) / 900) * (1.2 * (1 - e) + .04);
-    ship.style.transform = 'translate(' + (x - 150) + 'px,' + (y - 75) + 'px) rotate(' + (Math.atan2(dy, dx) * 57.3).toFixed(1) + 'deg) scale(' + s.toFixed(3) + ')';
-    ship.style.opacity = v < .88 ? 1 : ((1 - v) / .12).toFixed(3);
-  } else ship.style.opacity = 0;
-}
-
-/* main loop */
-let prev = 0, demoStep = 'rest', demoWait = 2400;
-function frame(now) {
-  const dt = Math.min(64, now - (prev || now)); prev = now;
-  if (demo) runDemo(dt);
-  tick(dt);
-  if (visible) draw(now);
-  warpFx(now);
-  if (!reduced) requestAnimationFrame(frame); else looping = false;
-}
-function runDemo(dt) {
-  if (demoStep === 'closing') { setAngle(Math.max(0, angle - dt * .04)); if (angle === 0 && (mode === 'away' || stuck)) { demoStep = 'wait'; demoWait = 3200; } }
-  else if (demoStep === 'wait') { demoWait -= dt; if (demoWait <= 0) demoStep = 'opening'; }
-  else if (demoStep === 'opening') { setAngle(Math.min(110, angle + dt * .06)); if (angle === 110 && mode === 'home') { demoStep = 'rest'; demoWait = 3000; } }
-  else if (demoStep === 'rest') { demoWait -= dt; if (demoWait <= 0) demoStep = 'closing'; }
-}
-let visible = true, inView = true;
-new IntersectionObserver(e => { const r = e[e.length - 1]; visible = r.isIntersecting; inView = r.intersectionRatio >= .2; }, { threshold: [0, .2] }).observe(cv);
-
-/* controls */
-function setDemo(on) {
-  demo = on; const b = $('demoBtn');
-  $('status').setAttribute('aria-live', on ? 'off' : 'polite'); // announce only what the user causes
-  b.textContent = on ? 'Pause the demo' : 'Play the demo'; b.setAttribute('aria-pressed', String(!on));
-  if (on) demoStep = angle > T ? 'closing' : 'wait';
-}
-$('demoBtn').addEventListener('click', () => setDemo(!demo));
-$('lidRange').addEventListener('input', e => { if (demo) setDemo(false); setAngle(+e.target.value); });
-// the priority list: buttons to move a machine up and to mark it asleep
-const remList = $('rems');
-for (const m of REM) {
-  const li = m.li = document.createElement('li');
-  li.innerHTML = '<span class="rname">' + m.name + '<small></small></span>' +
-    '<button type="button" class="btn ghost" title="Move up" aria-label="Move ' + m.name + ' up">↑</button>' +
-    '<button type="button" class="btn ghost" aria-pressed="false" aria-label="Asleep: ' + m.name + '">Asleep</button>';
-  const [up, nap] = li.querySelectorAll('button');
-  up.addEventListener('click', () => {
-    const k = REM.indexOf(m);
-    REM.splice(k - 1, 0, REM.splice(k, 1)[0]);
-    REM.forEach(n => remList.appendChild(n.li));
-    (k === 1 ? nap : up).focus(); // moving the node drops focus, and at the top this button is disabled
-    remsChanged(m.name + ' is now number ' + k + '. ');
-  });
-  nap.addEventListener('click', () => {
-    m.asleep = !m.asleep; nap.setAttribute('aria-pressed', String(m.asleep));
-    remsChanged(m.name + (m.asleep ? ' is asleep. ' : ' is awake. '));
-  });
-  remList.appendChild(li);
-}
-let lastRems = '';
-function paintRems() {
-  const on = shown(), key = mode + REM.map(m => m.name + m.asleep + (m === on)).join();
-  if (key === lastRems) return;
-  lastRems = key;
-  REM.forEach((m, k) => {
-    m.li.classList.toggle('to', m === on); m.li.classList.toggle('nap', m.asleep);
-    m.li.querySelector('small').textContent = m === on ? (mode === 'home' ? 'Gets the work' : 'Has the work') : m.asleep ? 'Asleep' : 'Ready';
-    m.li.querySelector('button').disabled = k === 0;
-  });
-}
-function remsChanged(what) {
-  const d = pick();
-  $('remSay').textContent = what + (d ? 'The next move goes to your ' + d.name + '.' : 'No machine is ready, so nothing will move.');
-  if (reduced && angle <= T) { mode = 'home'; prog = 0; stuck = false; setAngle(angle); } // the calm version shows a finished handover, so redo it
-  paintRems(); draw(performance.now());
-}
-
-$('edited').addEventListener('change', e => { $('miniBranch').hidden = !e.target.checked; paintTerm(); });
-document.querySelectorAll('.copy').forEach(b => b.addEventListener('click', async () => {
-  const code = $(b.dataset.for), txt = code.textContent;
-  try { await navigator.clipboard.writeText(txt); b.textContent = 'Copied'; $('copied').textContent = 'Copied: ' + txt; }
-  catch { getSelection().selectAllChildren(code); b.textContent = 'Selected'; $('copied').textContent = 'Selected. Press Command and C to copy.'; }
-  setTimeout(() => b.textContent = 'Copy', 2000);
-}));
-
-let looping = false;
-function applyMotion() {
-  reduced = mq.matches;
-  $('demoBtn').parentElement.hidden = reduced;
-  document.documentElement.classList.toggle('go', !reduced);
-  if (reduced) {
-    demo = false; wv.classList.remove('on'); wOn = false;
-    if (mode === 'home' && !movedOnce) setAngle(0); // the calm version shows a finished handover
-    draw(0);
-  } else if (!looping) { looping = true; prev = 0; requestAnimationFrame(frame); }
-}
-mq.addEventListener('change', applyMotion);
-function themeChanged() { palette(); draw(performance.now()); }
-darkMq.addEventListener('change', themeChanged);
-const saved = root.dataset.theme || 'system';
-document.querySelectorAll('input[name=theme]').forEach(r => {
-  r.checked = r.value === saved;
-  r.addEventListener('change', () => {
-    if (r.value === 'system') delete root.dataset.theme; else root.dataset.theme = r.value;
-    try { localStorage.setItem('warpdrive-theme', r.value); } catch {}
-    themeChanged();
-  });
+/* move between apps: the one session changes window */
+const names = { herdr: 'Herdr', cmux: 'cmux', rex: 'Rex' }, sess = $('sess'), calm = matchMedia('(prefers-reduced-motion: reduce)');
+let at = 'herdr';
+$('apps').addEventListener('click', e => {
+  const b = e.target.closest('button'); if (!b) return;
+  const to = b.closest('.app'), from = sess.closest('.app'), a = sess.getBoundingClientRect(), was = at;
+  at = to.dataset.app;
+  from.classList.remove('has'); to.classList.add('has'); to.querySelector('.slot').append(sess);
+  const z = sess.getBoundingClientRect(), dx = a.left - z.left, dy = a.top - z.top;
+  $('moveCmd').textContent = 'warpdrive move --from ' + was + ' --to ' + at + ' --space reviews';
+  $('sessNote').innerHTML = '<em>Moved from ' + names[was] + ' to ' + names[at] + '. Carrying on.</em>';
+  if (!calm.matches) sess.animate([
+    { transform: 'translate(' + dx + 'px,' + dy + 'px)' },
+    { transform: 'translate(' + dx * .5 + 'px,' + dy * .5 + 'px) ' + (Math.abs(dx) > Math.abs(dy) ? 'scale(1.35,.5)' : 'scale(.5,1.35)'), offset: .45 },
+    { transform: 'none' }
+  ], { duration: 520, easing: 'cubic-bezier(.6,0,.1,1)' });
+  (from.querySelector('button')).focus({ preventScroll: true });
 });
-addEventListener('resize', resize);
-resize(); paintDial(); paintTelemetry();
-if (!reduced) { setDemo(true); demoStep = 'rest'; demoWait = 2400; }
-applyMotion();
+/* the first machine awake gets the work */
+const rows = [...document.querySelectorAll('#rems li')];
+function route(first) {
+  const hit = rows.find(r => r.querySelector('input').checked);
+  rows.forEach(r => {
+    r.classList.toggle('gets', r === hit);
+    r.querySelector('small').textContent = r === hit ? 'Gets the work' : r.querySelector('input').checked ? 'Awake' : 'Asleep';
+  });
+  if (first) return;
+  $('goes').classList.toggle('none', !hit);
+  $('goes').innerHTML = hit ? 'Close the lid now and the work goes to your <strong>' + hit.querySelector('b').textContent + '</strong>.' : 'Nobody is awake, so your agents <strong>stay on the Mac</strong>.';
+}
+$('rems').addEventListener('change', () => route()); route(true);
+/* copy buttons */
+document.querySelectorAll('[data-for]').forEach(b => b.addEventListener('click', async () => {
+  const code = $(b.dataset.for);
+  try { await navigator.clipboard.writeText(code.textContent); b.textContent = 'Copied'; $('copied').textContent = 'Copied: ' + code.textContent; }
+  catch { getSelection().selectAllChildren(code); b.textContent = 'Selected'; $('copied').textContent = 'Selected. Press Command and C to copy.'; }
+  setTimeout(() => { b.textContent = 'Copy'; }, 2000);
+}));
+/* the bar takes the colour of what is under it */
+const bar = $('bar'), parts = [...document.querySelectorAll('main > section, footer.end')];
+function tone() {
+  const s = parts.findLast(p => p.getBoundingClientRect().top <= 32) || parts[0], root = document.documentElement;
+  const go = root.classList.contains('go');
+  const out = go && s.matches('.stage') && s.getBoundingClientRect().bottom < innerHeight; // the picture is leaving under the bar
+  bar.classList.toggle('clear', s.matches('.stage') && !out && (go || scrollY < innerHeight * .8));
+  bar.classList.toggle('day', s.matches('.day, .end') || (out && s.id === 'return'));
+}
+addEventListener('scroll', tone, { passive: true }); addEventListener('resize', tone); tone();
 })();
 </script>
+<script type="module" src="scene.js"></script>
 </body>
 </html>
