@@ -12,6 +12,8 @@ import importlib.util
 import json
 import os
 import select
+import signal
+import shlex
 import shutil
 import stat
 import subprocess
@@ -1633,7 +1635,7 @@ class EndToEndTests(Base):
             write(wd.hold_file(SID), f'{os.getpid()}\n{wd.pid_started(os.getpid())}\n')
         threading.Thread(target=start_hold).start()
         with mock.patch.object(wd, 'HOLD_START_WAIT', 3):
-            wd.resume_here(wd.load_config(), self.hc, s)
+            wd.resume_here(wd.load_config(), self.hc, s, self.hc)
         self.assertFalse([c for c in self.hc.calls if c[0] == 'run'], 'the hold resumes it: no second agent')
 
     def test_launch_failure_rolls_back(self):
@@ -2881,7 +2883,7 @@ class MultiRemoteTests(Base):
         proj = self.make_repo('proj')
         self.claude_session(proj, working=False)
         write(os.path.join(self.lhome, '.claude/settings.json'), '{}')
-        with mock.patch.object(wd, 'HC', self.hc):
+        with mock.patch.object(wd, 'harness', return_value=self.hc):
             self.assertEqual(wd.main(['go', '--to=mini', 't1']), 0)
             self.assertEqual(wd.load_session(SID)['remote'], 'mini')
             self.assertEqual(wd.main(['sync-config', '--remote', 'mini']), 0)
@@ -3927,6 +3929,522 @@ class HerdrModTests(Base):
             self.assertEqual(sorted(m.name for m in t.getmembers() if '/herdr/' in m.name and m.isfile()),
                              [f'{top}/herdr/warpdrive/main.js', f'{top}/herdr/warpdrive/mod.json'])
             self.assertEqual(t.extractfile(f'{top}/herdr/warpdrive/main.js').read(), self.shipped('main.js'))
+
+# ---------------------------------------------------------------- cmux harness
+
+
+class FakeCmux(wd.CmuxHarness):
+    """cmux faked at its one command runner, and the ps table it reads; the remote half is real tmux.
+    A surface: {space, title, tty, shell pid, agent pid or None, names of the agent's process group}."""
+
+    def __init__(self, remotes):
+        super().__init__(remotes)
+        self.surfaces, self.hook_records, self.calls, self.n, self.ping_error = {}, [], [], 0, None
+
+    def surface(self, sid, space='daily', title='reviews', agent=None, names=('claude',)):
+        self.n += 1
+        self.surfaces[sid] = {'space': space, 'title': title, 'tty': f'ttys9{self.n:02d}', 'shell': 990000 + self.n,
+                              'agent': agent, 'names': list(names)}
+
+    def cmux(self, *args, json_out=False, timeout=30):
+        self.calls.append(args)
+        verb = args[0]
+        if verb == 'ping' and self.ping_error:
+            raise wd.HcError(f'cmux ping: {self.ping_error}')
+        if verb == 'top':
+            spaces = {}
+            for sid, s in self.surfaces.items():
+                spaces.setdefault(s['space'], []).append(
+                    {'id': sid, 'title': s['title'], 'type': 'terminal', 'tty': s['tty'], 'processes': []})
+            return {'windows': [{'workspaces': [{'id': 'ws-' + sp, 'title': sp, 'panes': [{'surfaces': ss}]}
+                                                for sp, ss in spaces.items()]}]}
+        if verb == 'sessions':
+            return json.dumps({'sessions': self.hook_records})
+        if verb in ('new-surface', 'new-workspace'):
+            ws = args[args.index('--workspace') + 1][3:] if verb == 'new-surface' else args[args.index('--name') + 1]
+            sid = f'S{len(self.surfaces) + 1}'
+            self.surface(sid, space=ws, title='resumed')
+            return {'surface_id': sid} if verb == 'new-surface' else f'OK workspace:{self.n}\n'
+        if verb == 'tree':
+            return {'windows': [{'workspaces': [{'panes': [{'surfaces': [
+                {'id': list(self.surfaces)[-1], 'type': 'terminal'}]}]}]}]}
+        return 'OK\n'
+
+    def processes(self):
+        procs = {}
+        for s in self.surfaces.values():
+            agent = s['agent'] if s['agent'] and wd.pid_alive(s['agent']) else None
+            fg = agent or s['shell']
+            procs[s['shell']] = {'pgid': s['shell'], 'tpgid': fg, 'stat': 'Ss', 'tty': s['tty'], 'name': 'zsh'}
+            for i, n in enumerate(s['names'] if agent else []):  # the first is the group's leader
+                procs[agent + i * 100000] = {'pgid': agent, 'tpgid': fg, 'stat': 'S+', 'tty': s['tty'], 'name': n}
+        return procs
+
+
+class TmuxRemoteTests(Base):
+    """A harness with tmux on the remote: a private tmux server and a remote whose claude is sleep."""
+
+    def setUp(self):
+        super().setUp()
+        tmux = ['tmux', '-S', os.path.join(self.tmp, 'tmux')]  # a private server, its socket gone with self.tmp
+        p = mock.patch.object(wd, 'TMUX', tmux)
+        p.start()
+        self.addCleanup(p.stop)
+        if shutil.which('tmux'):
+            self.addCleanup(subprocess.run, tmux + ['kill-server'], capture_output=True)
+        p = mock.patch.object(wd, 'TMUX_SETTLE', 0.5)
+        p.start()
+        self.addCleanup(p.stop)
+        # bash under the agent's name: a started agent is a claude or codex process in the pane. Not a link to sleep:
+        # where that is one coreutils binary (Ubuntu 26.04), it fails under another name.
+        self.remote_agent('echo "agent up $*"; exec "$HOME/.local/bin/claude" -c "sleep 300; :"')
+        os.symlink(shutil.which('bash'), os.path.join(self.rhome, '.local/bin/claude'))
+
+    def remote_agent(self, launch):
+        """The warpdrive a tmux session on the local remote runs: launch runs the given shell, the rest do nothing."""
+        write(os.path.join(self.rhome, '.local/bin/warpdrive'),
+              f'#!/bin/sh\ncase "$2" in launch) {launch};; esac\nexit 0\n', 0o755)
+
+
+class CmuxTests(TmuxRemoteTests):
+    extra_config = {'harness': 'cmux'}
+
+    def setUp(self):
+        super().setUp()
+        self.cx = FakeCmux(self.cfg['remotes'])
+
+    def test_listing_maps_surfaces_to_the_record_contract(self):
+        agent = self.agent_process()
+        codex = self.agent_process()
+        self.cx.surface('S1', agent=agent.pid)
+        self.cx.surface('S2', space='misc', title='wd-11111111', agent=self.agent_process().pid)
+        self.cx.surface('S3', space='misc', title='shell')
+        self.cx.surface('S4', space='misc', title='codex', agent=codex.pid, names=['node', 'codex'])
+        ls = {t['address']: t for t in self.cx.ls()}
+        self.assertEqual(set(ls), {'S1', 'S2', 'S3', 'S4'})
+        self.assertEqual({k: v for k, v in ls['S1'].items() if k != 'cwd'},
+                         {'address': 'S1', 'agent': 'claude-code', 'name': 'reviews', 'status': 'idle',
+                          'where': ['daily', 'reviews']})
+        self.assertIn('cwd', ls['S1'])
+        self.assertEqual((ls['S3']['agent'], ls['S3']['status']), (None, None))
+        self.assertEqual(ls['S4']['agent'], 'codex')
+        info = self.cx.get('S1')
+        self.assertEqual((info['state'], info['pid'], info['labels']), ('live', self.cx.surfaces['S1']['shell'], {}))
+        self.assertEqual((info['foreground']['pid'], info['foreground']['name']), (agent.pid, 'claude'))
+        self.assertEqual(info['status'], {'app': 'claude-code', 'state': 'idle'})
+        self.assertIsNone(self.cx.get('S9'))
+        # With the cmux hooks the state comes from them; a record whose agent is not on the surface is stale.
+        self.cx.hook_records = [{'surface_id': 'S1', 'pid': agent.pid, 'agent': 'claude', 'agent_lifecycle': 'running',
+                                 'updated_at_unix': 2},
+                                {'surface_id': 'S4', 'pid': 1, 'agent': 'codex', 'agent_lifecycle': 'running'}]
+        self.assertEqual(self.cx.get('S1')['status'], {'app': 'claude-code', 'state': 'working'})
+        self.assertEqual(self.cx.get('S4')['status'], {'app': 'codex', 'state': 'idle'})
+        out = wd.listing(self.cfg, hc=self.cx)  # what list --json prints
+        self.assertEqual([(h['terminal'], h['space'], h['tab'], h['status']) for h in out['here']],
+                         [('S1', 'daily', 'reviews', 'working'), ('S4', 'misc', 'codex', 'idle')])
+        self.assertIsNone(out['hc_error'])
+        json.dumps(out)
+
+    @unittest.skipUnless(shutil.which('tmux'), 'tmux not installed')
+    def test_go_and_back(self):
+        proj = self.make_repo('proj')
+        agent, sfile = self.claude_session(proj)
+        self.cx.surface('S1', agent=agent.pid)
+
+        self.assertEqual(wd.go(self.cfg, ['S1'], hc=self.cx), 0)
+
+        s = wd.load_session(SID)
+        rt = s['remote_terminal']
+        self.assertEqual((s['owner'], rt, s['space'], s['tab']), ('remote', f'spark/wd-{SID[:8]}', 'daily', 'reviews'))
+        self.assertEqual(repo_state(self.mirror_of(proj)), repo_state(proj))
+        agent.wait(timeout=2)  # stopped here
+        self.assertIn(('send', '--surface', 'S1', '--', f'warpdrive hold {SID}'), self.cx.calls)
+        info = self.cx.get(rt)
+        self.assertTrue(wd.is_ours(info, SID))
+        self.assertEqual(info['status'], {'app': 'claude-code', 'state': 'idle'})
+        self.assertIn(f'agent up remote launch --agent claude-code --id {SID}', self.cx.read(rt))
+        self.assertEqual(self.cx.get(s['checkpoint_terminal'])['state'], 'live')
+
+        self.assertEqual(wd.back(self.cfg, [SID[:8]], hc=self.cx), 0)
+
+        self.assertIsNone(self.cx.get(rt))
+        self.assertIsNone(self.cx.get(s['checkpoint_terminal']))
+        s = wd.load_session(SID)
+        self.assertEqual(s['owner'], 'local')
+        new = [c for c in self.cx.calls if c[0] == 'new-surface'][-1]  # no hold ran in S1: a new surface, same space
+        self.assertEqual(new[new.index('--workspace') + 1], 'ws-daily')
+        self.assertIn(f'claude --resume {SID}', new[new.index('--command') + 1])
+        self.assertEqual(s['local_terminal'], 'S2')
+
+    @unittest.skipUnless(shutil.which('tmux'), 'tmux not installed')
+    def test_launch_failure_when_the_tmux_pane_dies(self):
+        self.remote_agent('echo boom; exit 3')
+        proj = self.make_repo('proj')
+        agent, _ = self.claude_session(proj, working=False)
+        self.cx.surface('S1', agent=agent.pid)
+        self.assertEqual(wd.go(self.cfg, ['S1'], hc=self.cx), 1)
+        self.assertIsNone(agent.poll(), 'the local agent keeps running')
+        self.assertEqual(wd.load_session(SID)['owner'], 'local')
+        logged = read(os.path.join(wd.state_dir(), 'warpdrive.log')).decode()
+        self.assertIn(f'spark/wd-{SID[:8]} ended at start (exit 3); its screen:\nboom\n', logged)
+        self.assertIsNone(self.cx.get(f'spark/wd-{SID[:8]}'), 'the rollback closed it')
+
+    @unittest.skipUnless(shutil.which('tmux'), 'tmux not installed')
+    def test_ownership_send_read_and_close_through_tmux(self):
+        t = self.cx.run('cat', machine='spark', name=f'wd-{SID[:8]}', cwd=self.tmp, labels={'warpdrive': SID})
+        info = self.get_in(t, self.tmp)
+        self.assertEqual((info['name'], info['labels'], info['state'], info['cwd']),
+                         (f'wd-{SID[:8]}', {'warpdrive': SID}, 'live', self.tmp))
+        self.assertTrue(wd.is_ours(info, SID))
+        self.assertFalse(wd.is_ours(info, self.SID2))
+        self.cx.send(t, 'hello there')
+        time.sleep(0.3)
+        self.assertIn('hello there', self.cx.read(t))
+        self.cx.interrupt(t)
+        self.assertRaisesRegex(wd.HcError, f'spark/wd-{SID[:8]} is already running', self.cx.run, 'cat',
+                               machine='spark', name=f'wd-{SID[:8]}')
+        self.assertEqual(self.cx.get(t)['state'], 'live', 'refusing the start left the running one alone')
+        wd.kill_remote(self.cx, t)
+        self.assertIsNone(self.cx.get(t))
+        wd.kill_remote(self.cx, t)  # already gone: nothing to do
+        # A session with warpdrive's name but another label is not ours: back leaves it alone.
+        t = self.cx.run('cat', machine='spark', name=f'wd-{SID[:8]}', labels={'warpdrive': self.SID2})
+        with self.assertRaisesRegex(wd.WdError, "is not warpdrive's terminal"):
+            wd.stop_remote(self.cfg, self.remote, self.cx, {'id': SID, 'remote_terminal': t})
+        self.assertEqual(self.cx.get(t)['state'], 'live')
+
+    def get_in(self, t, cwd):
+        deadline = time.time() + 5
+        while (info := self.cx.get(t))['cwd'] != cwd and time.time() < deadline:
+            time.sleep(0.05)  # the pane's cd may not have run yet
+        return info
+
+    def until_dead(self, t):
+        deadline = time.time() + 5
+        while (self.cx.get(t) or {}).get('state') == 'live' and time.time() < deadline:
+            time.sleep(0.1)
+        return self.cx.get(t)
+
+    @unittest.skipUnless(shutil.which('tmux'), 'tmux not installed')
+    def test_a_start_that_fails_part_way_leaves_nothing_running(self):
+        self.cx.remain['spark'] = 'bogus'  # remain-on-exit, the part after new-session, fails
+        with self.assertRaises(wd.HcError):
+            self.cx.run('cat', machine='spark', name='wd-part', labels={'warpdrive': SID})
+        self.assertIsNone(self.cx.get('spark/wd-part'), 'the session new-session made was killed')
+        older = types.SimpleNamespace(stdout='tmux 3.2a\n', returncode=0)
+        with mock.patch.object(self.cx, 'tmux', return_value=older):
+            self.assertEqual(self.cx.remain_value('mini'), 'on', 'tmux before 3.3 has no remain-on-exit failed')
+
+    @unittest.skipUnless(shutil.which('tmux'), 'tmux not installed')
+    def test_a_lost_connection_during_a_start(self):
+        cx, real = self.cx, self.cx.on
+        lost = wd.HcError('ssh spark: connection lost')
+
+        def drops_after(machine, argv, **kw):  # tmux starts the session, then nothing gets through
+            real(machine, argv, **kw)
+            cx.on = mock.Mock(side_effect=lost)
+            raise lost
+        s = {'id': SID, 'agent': 'codex', 'account': 'default', 'was_working': False, 'remote_cwd': self.tmp}
+        cx.remain['spark'] = 'on'
+        cx.on = drops_after
+        with self.assertRaisesRegex(wd.HcError, 'connection lost'):
+            wd.launch(self.cfg, cx, s, [])
+        t = f'spark/wd-{SID[:8]}'
+        self.assertEqual(s['remote_terminal'], t, 'the rollback must know it may run')
+        self.assertRaises(wd.HcError, cx.close, t)
+        cx.on = real
+        self.assertEqual(cx.get(t)['state'], 'live')
+        cx.close(t)
+        self.assertIsNone(cx.get(t))
+        # Dropped before tmux heard of it: a session of that name is someone else's, and stays.
+        cx.run('cat', machine='spark', name='wd-other')
+
+        def drops_before(machine, argv, **kw):
+            cx.on = real
+            raise lost
+        cx.on = drops_before
+        self.assertRaises(wd.HcError, cx.run, 'cat', machine='spark', name='wd-other')
+        self.assertEqual(cx.get('spark/wd-other')['state'], 'live')
+        self.assertFalse(cx.may_run('spark/wd-other'))
+
+    @unittest.skipUnless(shutil.which('tmux'), 'tmux not installed')
+    def test_a_renamed_session_is_not_gone(self):
+        t = self.cx.run('cat', machine='spark', name='wd-named', labels={'warpdrive': SID})
+        subprocess.run(wd.TMUX + ['rename-session', '-t', '=wd-named', 'mine'], check=True)
+        self.assertRaisesRegex(wd.HcError, 'was renamed to mine; .* rename-session -t mine wd-named', self.cx.get, t)
+        self.assertRaisesRegex(wd.HcError, 'was renamed', self.cx.close, t)
+        subprocess.run(wd.TMUX + ['rename-session', '-t', '=mine', 'wd-named'], check=True)
+        self.assertEqual(self.cx.get(t)['labels'], {'warpdrive': SID})
+
+    @unittest.skipUnless(shutil.which('tmux'), 'tmux not installed')
+    def test_close_waits_for_the_agent_to_finish_writing(self):
+        out = os.path.join(self.tmp, 'last-words')
+        t = self.cx.run(f"trap 'sleep 1; echo bye > {out}; exit' HUP; echo ready; while :; do sleep 0.1; done",
+                        machine='spark', name='wd-slow')
+        deadline = time.time() + 5
+        while 'ready' not in self.cx.read(t) and time.time() < deadline:
+            time.sleep(0.1)
+        self.cx.close(t)
+        self.assertEqual(read(out), b'bye\n')
+
+    @unittest.skipUnless(shutil.which('tmux'), 'tmux not installed')
+    def test_a_remote_agent_starts_only_once_claude_or_codex_runs(self):
+        cx, claude = self.cx, '"$HOME/.local/bin/claude"'
+        with mock.patch.object(wd, 'START_WAIT', 1.5):  # a wrapper with nothing under it never starts
+            t = cx.run('sh -c "exec sleep 300" -- --agent claude-code', machine='spark', name='wd-wrap')
+            self.assertRaisesRegex(wd.WdError, 'showed no running agent', wd.wait_started, self.cfg, cx, t)
+        t = cx.run(f"sh -c '{claude} -c \"sleep 300; :\"; true' -- --agent claude-code", machine='spark', name='wd-under')
+        wd.wait_started(self.cfg, cx, t)  # claude below the wrapper, as under caffeinate or systemd-inhibit
+        self.assertEqual(cx.get(t)['status'], {'app': 'claude-code', 'state': 'idle'})
+        t = cx.run(f"sh -c '{claude} -c \"sleep 0.2; :\"; exit 1' -- --agent claude-code", machine='spark', name='wd-dies')
+        self.assertRaisesRegex(wd.WdError, r'ended at start \(exit 1\)', wd.wait_started, self.cfg, cx, t)
+
+    @unittest.skipUnless(shutil.which('tmux'), 'tmux not installed')
+    def test_remote_paths_and_labels_reach_tmux_unchanged(self):
+        d = os.path.join(self.tmp, 'a#{session_name}##H b;')
+        os.makedirs(d)
+        t = self.cx.run('cat', machine='spark', name='wd-path', cwd=d, labels={'warpdrive': 'x;'})
+        info = self.get_in(t, d)
+        self.assertEqual((info['state'], info['cwd'], info['labels']), ('live', d, {'warpdrive': 'x;'}))
+        t = self.cx.run(f'{shlex.quote(sys.executable)} -c "pass" -- --agent claude-code', machine='spark',
+                        name='wd-nodir', cwd=os.path.join(self.tmp, 'not-there'))
+        with self.assertRaisesRegex(wd.WdError, 'ended at start') as e:
+            wd.wait_started(self.cfg, self.cx, t)
+        self.assertIn('not-there', e.exception.screen, 'not started in $HOME instead')
+
+    @unittest.skipUnless(shutil.which('tmux') and shutil.which('lsof'), 'tmux or lsof not installed')
+    def test_tmux_whose_socket_was_deleted_is_not_gone(self):
+        t = self.cx.run('cat', machine='spark', name='wd-sock')
+        server = int(subprocess.run(wd.TMUX + ['display', '-p', '-t', '=wd-sock:', '#{pid}'],
+                                    capture_output=True, text=True).stdout)
+        os.unlink(wd.TMUX[2])
+        try:
+            self.assertRaisesRegex(wd.HcError, 'its socket .* was deleted', self.cx.get, t)
+            self.assertRaisesRegex(wd.HcError, 'was deleted', wd.kill_remote, self.cx, t)
+        finally:
+            os.kill(server, signal.SIGUSR1)  # makes the socket again
+            time.sleep(0.3)
+        self.assertEqual(self.cx.get(t)['state'], 'live')
+        with mock.patch.object(wd, 'TMUX', ['tmux', '-S', os.path.join(self.tmp, 'never')]):
+            self.assertIsNone(self.cx.get(t), 'no tmux was ever started there')
+
+    @unittest.skipUnless(shutil.which('tmux'), 'tmux not installed')
+    def test_a_dead_leftover_of_the_same_name_does_not_block_a_start(self):
+        t = self.cx.run('exit 3', machine='spark', name='wd-deps-1')
+        self.assertEqual(self.until_dead(t)['state'], 'finished')  # remain-on-exit kept it
+        self.assertEqual(self.cx.run('cat', machine='spark', name='wd-deps-1'), t)
+        self.assertEqual(self.cx.get(t)['state'], 'live')
+
+    def test_harness_comes_from_config_and_herdr_is_the_default(self):
+        p = wd.config_path()
+        cfg = json.loads(read(p))
+        del cfg['harness']
+        write(p, json.dumps(cfg))
+        self.assertEqual(wd.load_config()['harness'], 'herdr')
+        self.assertIsInstance(wd.harness(wd.load_config()), wd.HerdrHarness)
+        del cfg['remote']['hc_machine']
+        for harness, err in (('herdr', 'every remote needs ssh and hc_machine'), ('tmux', 'harness must be')):
+            write(p, json.dumps(dict(cfg, harness=harness)))
+            with self.assertRaisesRegex(wd.WdError, err):
+                wd.load_config()
+        write(p, json.dumps(dict(cfg, harness='cmux')))
+        h = wd.harness(wd.load_config())
+        self.assertIsInstance(h, wd.CmuxHarness)
+        self.assertEqual(h.remotes['spark']['ssh'], 'local')
+        self.assertEqual(wd.listing(wd.load_config(), hc=self.cx)['remotes'], [{'name': 'spark', 'hc_machine': None}])
+        del cfg['remote']['name']
+        write(p, json.dumps(dict(cfg, harness='cmux')))
+        self.assertEqual(wd.load_config()['remote']['name'], 'local', 'the ssh target names a remote')
+        cfg['remote']['name'] = 'a/b'
+        write(p, json.dumps(dict(cfg, harness='cmux')))
+        with self.assertRaisesRegex(wd.WdError, 'must not have a /'):
+            wd.load_config()
+
+    def test_doctor_says_how_to_let_warpdrive_in(self):
+        lines = []
+        check = lambda good, what, fix=None, warn=False: lines.append((good, what, fix))  # noqa: E731
+        with mock.patch.object(wd, 'CMUX', sys.executable):
+            self.cx.ping_error = 'Access denied: socket control mode does not allow this client'
+            self.assertEqual(self.cx.check_installed(check), {'spark': {'name': 'spark', 'state': 'connected'}})
+            self.cx.ping_error = None
+            self.cx.check_installed(check)
+        self.assertFalse(lines[0][0])
+        self.assertIn('password mode', lines[0][2])
+        self.assertEqual(lines[1], (True, 'cmux answers', None))
+
+
+class FakeRex(wd.RexHarness):
+    """Rex faked at its one command runner; the remote half is real tmux.
+    A block: {space, window label, title, shell pid, agent pid or None, said (its status records), exited}."""
+
+    def __init__(self, remotes):
+        super().__init__(remotes)
+        self.all, self.calls = {}, []
+
+    def block(self, t, space='daily', window=None, title='reviews', agent=None, prog=None, said=(), exited=None):
+        self.all[t] = {'space': space, 'window': window, 'title': title, 'shell': 990000 + len(self.all),
+                       'agent': agent, 'prog': prog or {'name': '2.1.355', 'argv0': 'claude'}, 'said': list(said),
+                       'exited': exited}
+
+    def rex(self, *args, input=None, timeout=30):
+        self.calls.append(args + ((input,) if input is not None else ()))
+        if args[0] == 'ls':
+            return json.dumps({'sessions': [{'session_id': 's-' + sp, 'label': sp}
+                                            for sp in dict.fromkeys(b['space'] for b in self.all.values())]})
+        if args[:2] == ('window', 'ls'):
+            return json.dumps({'windows': [
+                {'window_id': f'window:0000{i:08d}', 'label': b['window'] or f'Window {i:08d}', 'layers': [{'blocks': [
+                    {'block_id': t, 'label': 'shell', 'creator_name': 'com.superlogical.terminal'},
+                    {'block_id': 'web', 'label': 'web', 'creator_name': 'some.other.block'}]}]}
+                for i, (t, b) in enumerate(self.all.items()) if 's-' + b['space'] == args[3]]})
+        if args[:2] == ('block', 'call'):
+            b = self.all.get(args[3])
+            if not b:
+                return None
+            shell = {'pid': b['shell'], 'name': 'zsh', 'argv0': '-zsh', 'cwd': '/w'}
+            up = b['agent'] and wd.pid_alive(b['agent'])
+            return json.dumps({
+                'process': {'child': shell, 'last_exit': b['exited'], 'ancestors': [shell] if up else [],
+                            'foreground': dict(b['prog'], pid=b['agent'], cwd='/w') if up else shell},
+                'program_status': {'records': b['said']}, 'title': {'title': b['title']}}[args[4]])
+        if args[0] == 'new' or args[:2] == ('window', 'new'):
+            t = f'block:{len(self.all) + 1}'
+            self.block(t, space=args[1] if args[0] == 'new' else args[3][2:])
+            made = {'window_id': 'w', 'block_ids': [t]}
+            return json.dumps({'session_id': 's', 'initial_windows': [made]} if args[0] == 'new' else made)
+        return ''
+
+
+class RexTests(TmuxRemoteTests):
+    extra_config = {'harness': 'rex'}
+
+    def setUp(self):
+        super().setUp()
+        self.rx = FakeRex(self.cfg['remotes'])
+
+    def test_listing_maps_blocks_to_the_record_contract(self):
+        agent = self.agent_process().pid
+        gone = self.agent_process()
+        gone.kill()
+        gone.wait()
+        says = lambda state, pid, **k: dict({'state': state, 'effective_app': 'claude-code',  # noqa: E731
+                                             'owner': {'pid': pid}}, **k)
+        self.rx.block('block:1', agent=agent, said=[says('working', agent, id='sub'), says('blocked', agent)])
+        self.rx.block('block:2', window='my tab', agent=agent)  # no report: found by its program, reads as idle
+        self.rx.block('block:3', space='misc', title='', said=[says('done', gone.pid)])  # outlived its agent
+        self.rx.block('block:4', space='misc', agent=agent,
+                      prog={'name': 'node', 'script': '/opt/homebrew/bin/codex', 'argv0': 'node'})
+        self.rx.block('block:5', space='misc', exited={'exit_code': 0})
+        ls = {t['address']: t for t in self.rx.ls()}
+        self.assertEqual(ls['block:1'], {'address': 'block:1', 'agent': 'claude-code', 'name': 'shell',
+                                         'status': 'blocked', 'where': ['daily', 'reviews'], 'cwd': '/w'})
+        self.assertEqual({t: (r['agent'], r['status'], r['where'][1]) for t, r in ls.items() if t != 'block:1'},
+                         {'block:2': ('claude-code', 'idle', 'my tab'), 'block:3': (None, None, 'shell'),
+                          'block:4': ('codex', 'idle', 'reviews')})
+        info = self.rx.get('block:1')
+        self.assertEqual((info['state'], info['pid'], info['foreground']['pid']), ('live', 990000, agent))
+        self.assertEqual(self.rx.get('block:5')['state'], 'finished')
+        # Through ssh the remote agent's report is owned by the ssh here; under a wrapper here, by the wrapper.
+        ssh = self.agent_process().pid
+        self.rx.block('block:6', agent=ssh, prog={'name': 'ssh', 'argv0': 'ssh'}, said=[says('working', ssh)])
+        self.assertIsNone(self.rx.get('block:6')['status'])
+        with mock.patch.object(wd, 'run', return_value=types.SimpleNamespace(
+                stdout=f'{ssh} 1 /usr/bin/op\n{ssh + 1} {ssh} /opt/bin/claude\n')):
+            self.assertEqual(self.rx.get('block:6')['status'], {'app': 'claude-code', 'state': 'working'})
+        self.assertIsNone(self.rx.get('block:9'))
+
+    @unittest.skipUnless(shutil.which('tmux'), 'tmux not installed')
+    def test_go_and_back(self):
+        proj = self.make_repo('proj')
+        agent, _ = self.claude_session(proj)
+        self.rx.block('block:1', agent=agent.pid,
+                      said=[{'state': 'working', 'effective_app': 'claude-code', 'owner': {'pid': agent.pid}}])
+        self.assertEqual(wd.go(self.cfg, ['block:1'], hc=self.rx), 0)
+        s = wd.load_session(SID)
+        rt = s['remote_terminal']
+        self.assertEqual((s['owner'], rt, s['space'], s['tab']), ('remote', f'spark/wd-{SID[:8]}', 'daily', 'reviews'))
+        agent.wait(timeout=2)  # stopped here
+        esc = self.rx.calls.index(('send-key', '-b', 'block:1', 'escape'))  # it was working
+        hold = self.rx.calls.index(('send', '-b', 'block:1', f'warpdrive hold {SID}'))
+        self.assertLess(esc, hold)
+        self.assertEqual(self.rx.calls[hold + 1], ('send-key', '-b', 'block:1', 'enter'))
+        self.assertTrue(wd.is_ours(self.rx.get(rt), SID))
+
+        self.assertEqual(wd.back(self.cfg, [SID[:8]], hc=self.rx), 0)
+        self.assertIsNone(self.rx.get(rt))
+        s = wd.load_session(SID)
+        self.assertEqual((s['owner'], s['local_terminal']), ('local', 'block:2'))
+        new = [c for c in self.rx.calls if c[:2] == ('window', 'new')][-1]  # no hold ran: a new window, same session
+        self.assertEqual(new[new.index('-s') + 1], 's-daily')
+        self.assertIn(f'claude --resume {SID}', new[-1])
+        self.assertRegex(new[-1], r'; exec \S+ -l$', 'a shell stays when the agent exits')
+
+    @unittest.skipUnless(shutil.which('tmux'), 'tmux not installed')
+    def test_a_block_that_closes_with_its_agent_gets_a_new_window_on_hold(self):
+        agent, _ = self.claude_session(self.make_repo('proj'))
+        self.rx.block('block:1', space='-daily', agent=agent.pid)
+        real = self.rx.rex
+
+        def rex(*args, **kw):
+            if not wd.pid_alive(agent.pid):  # rex run -- claude: the block goes with its program
+                self.rx.all.pop('block:1', None)
+            return real(*args, **kw)
+        with mock.patch.object(self.rx, 'rex', rex):
+            self.assertEqual(wd.go(self.cfg, ['block:1'], hc=self.rx), 0)
+        new = [c for c in self.rx.calls if c[0] == 'new'][-1]
+        self.assertEqual(new[1], 'daily', 'a leading - would read as flags')
+        self.assertIn(f'warpdrive hold {SID};', new[-1])
+        self.assertEqual(new[new.index('--cwd') + 1], wd.load_session(SID)['local_cwd'])
+        self.assertIn(wd.load_session(SID)['local_terminal'], self.rx.all)
+
+    @unittest.skipUnless(shutil.which('tmux'), 'tmux not installed')
+    def test_back_goes_on_when_no_terminal_opens(self):
+        agent, _ = self.claude_session(self.make_repo('proj'))
+        self.rx.block('block:1', agent=agent.pid)
+        self.assertEqual(wd.go(self.cfg, ['block:1'], hc=self.rx), 0)
+        with mock.patch.object(self.rx, 'run', side_effect=wd.HcError('rex new: Error: no')):
+            self.assertEqual(wd.back(self.cfg, [SID[:8]], hc=self.rx), 1, 'no agent runs, so not a success')
+        self.assertEqual(wd.load_session(SID)['owner'], 'local')
+        self.assertTrue(all(r['owner'] == 'local' for r in wd.load_repos().values()), 'the end of back still ran')
+
+    @unittest.skipUnless(shutil.which('tmux'), 'tmux not installed')
+    def test_back_after_the_config_names_another_harness(self):
+        agent, _ = self.claude_session(self.make_repo('proj'))
+        self.rx.block('block:1', agent=agent.pid)
+        self.assertEqual(wd.go(self.cfg, ['block:1'], hc=self.rx), 0)
+        s = wd.load_session(SID)
+        self.assertEqual(s['harness'], 'rex')
+        cx = FakeCmux(self.cfg['remotes'])
+        cfg = dict(self.cfg, harness='cmux')
+        with mock.patch.object(wd, 'harness', return_value=self.rx) as made:
+            self.assertEqual(wd.back(cfg, [SID[:8]], hc=cx), 0)
+        self.assertEqual(made.call_args.args[0]['harness'], 'rex', 'the one it went with stops it')
+        self.assertIsNone(self.rx.get(s['remote_terminal']))
+        s = wd.load_session(SID)
+        self.assertEqual((s['owner'], s['harness']), ('local', 'cmux'))
+        self.assertIn(s['local_terminal'], cx.surfaces, 'it opens where the config says')
+        self.assertIsInstance(wd.harness_of(self.cfg, {}, self.rx), wd.HerdrHarness, 'older state is Herdr\'s')
+
+    def test_what_rex_itself_answers(self):
+        fake = os.path.join(self.tmp, 'rex')
+        write(fake, '#!/bin/sh\n[ "$2" = ls ] && echo new version\ncase "$2" in\n'
+              'block) echo "Error: block target \\"x\\" not found" >&2; exit 3;;\n'
+              'send) echo "Error: unknown flag: --submit" >&2; echo >&2; echo "Run rex send --help" >&2; exit 2;;\n'
+              'esac\nexit 0\n', 0o755)
+        h = wd.RexHarness(self.cfg['remotes'])
+        with mock.patch.object(wd, 'REX', fake):
+            self.assertIsNone(h.ask('block', 'x'), 'gone')
+            self.assertRaisesRegex(wd.HcError, "rex ls did not answer in JSON: 'new version'", h.ask, 'ls')
+            self.assertRaisesRegex(wd.HcError, 'rex send -b: Error: unknown flag', h.send, 'block:x', 'hi')
+        with mock.patch.object(wd, 'REX', os.path.join(self.tmp, 'none')):
+            self.assertRaisesRegex(wd.HcError, 'rex not found on PATH', h.ls)
+
+    def test_config_names_it(self):
+        p = wd.config_path()
+        cfg = json.loads(read(p))
+        del cfg['remote']['hc_machine']
+        write(p, json.dumps(cfg))
+        self.assertIsInstance(wd.harness(wd.load_config()), wd.RexHarness)
 
 
 if __name__ == '__main__':

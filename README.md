@@ -160,6 +160,39 @@ Open the command palette and choose "WarpDrive: move this space or tab, or bring
 
 Herdr has no way yet for a mod to add items to its right-click menus. To get "Move to spark…" and "Bring back…" on a space or tab, follow [docs/herdr-right-click.md](docs/herdr-right-click.md), which has a prompt you can give to a coding agent.
 
+### Use cmux instead of Herdr
+
+warpdrive can work with [cmux](https://github.com/manaflow-ai/cmux) on the Mac instead of Herdr. Set `harness` in the config. Each remote then needs only `ssh`, and `name` if you want one other than the ssh destination; `hc_machine` is not used:
+
+```json
+"harness": "cmux",
+"remotes": [{"name": "spark", "ssh": "spark"}]
+```
+
+- By default cmux lets only its own terminals use its socket. In cmux, set Settings > Automation > Socket control to password mode, so warpdrive can reach it from the menu bar app or any terminal. `warpdrive doctor` says so when cmux refuses.
+- Each remote needs tmux. A moved session runs there in a tmux session named `wd-` and the first 8 characters of its session ID, and the `hold` pane attaches to it over ssh. Press `Ctrl+B D` to detach.
+- Install the cmux agent hooks (`cmux hooks setup`) so warpdrive can tell when an agent is working. Without them every agent reads as idle: a move neither interrupts it nor tells it to carry on, and closing the lid moves nothing, because `lid_states` picks only agents that are working or waiting for an answer.
+- A session brought back with no `hold` pane to take it opens in a new terminal in the cmux workspace it came from, or in a new workspace with that name.
+
+What does not work yet with cmux:
+
+- The remote cannot tell whether its agent is working, so `back` stops it without first interrupting it and waiting for the session file to settle.
+- Sessions on the remote have no space or tab, so `remote_space` does nothing.
+- `warpdrive list` shows no status for sessions away.
+- `warpdrive init` writes a Herdr config: add `harness` by hand. The Herdr mod does not apply.
+- cmux types a new terminal's command into its shell, so anything your shell start-up puts on the command line runs in front of it.
+
+### Use Rex instead of Herdr
+
+warpdrive can work with [Rex](https://www.superlogical.com/rex) on the Mac too. Set `"harness": "rex"`; remotes are set up as for cmux.
+
+- warpdrive needs the `rex` command on your PATH. Rex adds it only to its own terminals, so link it: `ln -s "/Applications/Rex.app/Contents/Helpers/Rex Server.rex/Contents/MacOS/rex" ~/.local/bin/rex`. The Rex app must be running.
+- Each remote needs tmux, not Rex. Moved sessions run and detach as they do with cmux.
+- Claude Code and Codex tell Rex their state themselves, so you need no hooks, and closing the lid can pick the agents that are working.
+- A session brought back with no `hold` pane to take it opens in a new window in the Rex session it came from, or in a new session with that name.
+
+As with cmux, `back` stops the remote agent without interrupting it first, `remote_space` does nothing, `warpdrive list` shows no status for sessions away, and `warpdrive init` writes a Herdr config.
+
 ### Accounts and secrets
 
 List each Claude account in `accounts`. If you keep a setup token in the Keychain, set `keychain_token` to its service name and `setup-remote` copies it to `~/.config/warpdrive/tokens/<account>` on the remote, readable only by you. `env_vars` lists variables to copy from your login shell into `~/.config/warpdrive/env.sh` on the remote, also readable only by you.
@@ -214,7 +247,7 @@ make test PYTHON=/usr/bin/python3
 
 `make test` runs each test in its own process, as many at once as the machine has cores (`JOBS=4 make test` to change that). `make test-serial` runs them one by one in a single process, which is easier to follow when a test fails.
 
-The tests need git 2.28 or later and no network. They run the remote side in a temp folder (`remote.ssh = "local"`) and stand in for Herdr with a fake.
+The tests need git 2.28 or later and no network. They run the remote side in a temp folder (`remote.ssh = "local"`) and stand in for Herdr and cmux with fakes. The cmux tests run a real tmux on a private socket, and are skipped when tmux is not installed.
 
 ## Licence
 

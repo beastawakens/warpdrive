@@ -89,7 +89,7 @@ string-mapping the local slug (cwd under a symlinked directory resolves elsewher
   "remote": {
     "name": "spark",               // label used in messages
     "ssh": "spark",                // ssh destination for ssh/rsync/git
-    "hc_machine": "spark",         // hc machine name; remote terminals are spark/tN
+    "hc_machine": "spark",         // hc machine name (Herdr only); remote terminals are spark/tN
     "home_links": [".claude", ".claude-personal", ".codex"]
   },
   "path_map": [["/Users/you", "/Users/you"]],
@@ -166,6 +166,9 @@ set it per space under space_limits".
 
 `checkpoint_every` (default 15 minutes; 0 turns it off): see Checkpoints below. It must be a number, 0 or more.
 
+`harness` (default `"herdr"`): the terminal harness, `"herdr"`, `"cmux"` or `"rex"` (see Terminal harness). It is not one
+of the defaults `init` writes, so a Herdr config stays as it was.
+
 `remotes` lists the machines in priority order. Each takes the keys above (`name`, `ssh`,
 `hc_machine`, `home_links`) and may have its own `path_map`; a remote without one uses the
 top-level `path_map`:
@@ -180,7 +183,8 @@ top-level `path_map`:
 The single `remote` key still works and means a one-item `remotes`; a config with both is refused.
 `ssh` and `hc_machine` are required; `name` defaults to `hc_machine` and must not be empty or start
 with `-`. Names must be unique, and so must `hc_machine` values (remote terminal addresses, and so old
-state, are keyed by machine). Each remote's `home_links` defaults as before. `init` writes a
+state, are keyed by machine). With `"harness": "cmux"` or `"rex"` only `ssh` is required, `name` defaults to it and must
+not contain `/` (it starts remote terminal addresses), and `hc_machine` is not used. Each remote's `home_links` defaults as before. `init` writes a
 one-remote config; to add machines, turn `remote` into `remotes` by hand.
 
 `~` in remote_* values expands on the remote. Defaults: if accounts is missing, use one
@@ -906,22 +910,97 @@ on it.
 
 ## Terminal harness
 
-All terminal work goes through one object, `HC`, an instance of a `Harness` subclass, passed down as `hc`.
-`HerdrHarness` is the only one: it alone runs `hc` and `herdr-app`, and it alone reads terminal addresses
-(remote ones are `machine/tN`). Tests put `FakeHc`, a `HerdrHarness` with `hc` faked, in its place.
+All terminal work goes through one `Harness` object, passed down as `hc`. `harness(cfg)` builds the one the
+config's `harness` key names: `HerdrHarness` (`"herdr"`, the default), `CmuxHarness` (`"cmux"`) or `RexHarness` (`"rex"`). Only the
+harness runs its programs and reads terminal addresses; the one rule the rest of the code knows is that a remote
+address has a slash and a local one has none. Tests put a fake in its place: `FakeHc` (a `HerdrHarness` with `hc`
+faked) or `FakeCmux` or `FakeRex` (a `CmuxHarness` or `RexHarness` with its command runner faked, and a real tmux).
 
-A new harness (cmux or Rex, say) is one more subclass. It must provide what `Harness` lists:
+A harness provides what `Harness` lists:
 
-- terminals: `get`, `ls`, `run(cmd, machine, name, cwd, labels)` (returns the new address), `interrupt`,
-  `kill`, `keep`, `send`, `rm`, `read` and `attach`
-- addresses: `is_local(t)` and `machine_of(t)`, so nothing else parses them
+- terminals: `get`, `ls`, `run(cmd, machine, name, cwd, labels, space)` (returns the new address), `interrupt`,
+  `send` and `read`
+- what go, back and hold want done, not how: `leave_shell(t, pid)` (leave a shell in the local pane once the agent
+  goes), `close(t)` (close a remote terminal for good) and `attach(t)` (show the remote terminal in this pane until
+  it ends or the user detaches)
+- `may_run(t)`: whether a `run` that raised may have started t all the same, so go's rollback must stop it or leave
+  the local agent idle
+- words for messages: `cli`, `detach_keys`, `close_hint(t)` and `wait_hint(t)` (the command an agent runs to wait
+  for a dependency install)
+- addresses: `is_local(t)`; `machine_for(remote)`, the machine `run` takes for a config remote
 - machines: `machines()`, with the states pick_remote skips on (`needs_login`, `unreachable`)
 - placing: `split_where` (space and tab from an `ls` record), `place` (kept in the session's
   `herdr_place` field), `place_labels` and `name_place`
 - doctor: `check_installed`, `check_machine` and `check_app`
 
-`get` and `ls` return Herdr's records as they are. The `Harness` docstring lists the keys warpdrive reads:
-a new harness must return those keys, with the same meanings.
+`get` and `ls` return Herdr's records. The `Harness` docstring lists the keys warpdrive reads, and every harness
+returns them with the same meanings. Two matter most. `status` (`app` and `state`) is the harness's reading of the
+agent: wait_started, resolve, carry_on, stop_remote, `go --all` and the lid states decide on it. `name` and
+`labels` mark warpdrive's own terminals: `run` sets the name `wd-<id8>` and the label `warpdrive=<session id>`,
+and `is_ours` checks both before back or hold touch a remote terminal.
+
+go saves the harness in the session (`harness`; state without it is Herdr's). back and hold use that one for the
+session's terminals, whatever the config names by then: another harness would not find the remote terminal and would
+take a running agent for gone. A new local terminal opens in the config's harness.
+
+### Herdr
+
+`HerdrHarness` runs `hc` and `herdr-app`. Remote addresses are `machine/tN`, the machine being the remote's
+`hc_machine`. Herdr's agents report their own state (OSC 7501), so `status` comes straight from `hc get`.
+`leave_shell` is `hc keep` when the agent is the terminal's own program, and `close` is keep off, kill, wait, rm.
+
+### cmux, with tmux on the remotes
+
+`CmuxHarness` drives cmux on the Mac and tmux on the remotes. Its remote half, `TmuxTerminals`, is a class of its own,
+and `LocalAppHarness` holds what it shares with `RexHarness`: which calls go to the app and which to tmux.
+
+Local terminals are cmux terminal surfaces, addressed by surface UUID. `cmux top --all --processes` lists them:
+workspace title is the space, surface title the tab and the name. It is used rather than `cmux tree` because tree
+gives no tty for a surface that has never been shown, while top lists the processes in it. cmux gives no pid, cwd or
+agent state per surface, so they come from the surface's tty: `ps` gives the session leader (`pid`) and the
+foreground process group (`foreground`), and one `lsof` the foreground's cwd. A foreground group with a process
+named `claude` or `codex` is that agent. When the cmux agent hooks are installed, `cmux sessions list` gives the
+agent and its state for a surface (`running` is working, `needsInput` blocked), trusted only when its pid is on that
+surface's tty. Without them a found agent reads as idle. `run` with no machine makes a new surface, with
+`--command`, in the workspace named `space`, or a new workspace with that name. cmux types the command into the
+surface's login shell, which stays when the agent exits, so `leave_shell` does nothing.
+
+Remote terminals are tmux sessions, reached over ssh with `SSH_OPTS` (`ssh: "local"` runs tmux here, which the
+tests use). The address is `<remote name>/<session name>`, and the session name is the terminal's name. Labels are
+tmux user options (`@warpdrive`). `run` is one tmux call: `new-session`, then `remain-on-exit failed` (`on`
+before tmux 3.3), so an agent that fails at start keeps its screen for start_failed, then the labels. The command
+cds to the folder itself, so a folder that is not there fails the start and `#` in a path stays as it is. If any
+part of the call fails, `run` kills the session before it raises, so no agent runs unrecorded. When that fails
+too, `may_run` says so, and go leaves the local agent idle. Each start command carries a mark of its own, so this
+never kills another session of the same name. A name taken by a
+dead session is freed and the start goes on; one taken by a live session fails the start. `read` is `capture-pane`, `interrupt`
+sends Escape, `send` is `send-keys -l` and Enter, `close` is `kill-session` and a wait for the
+agent's process to end, since back copies its session file next, and `attach` runs
+`ssh -t <target> tmux attach`. tmux knows nothing of agents, so `status.app` comes from the `--agent` in the
+command the session started with, or the pane's program, and `status.state` is `error` once the pane has died and
+`idle` once a process named `claude` or `codex` has run in the pane's process tree (below wrappers such as
+`caffeinate`, read with `ps`) for `TMUX_SETTLE` seconds. Only "can't find session" or a socket no server
+holds means a session is gone: when the socket is missing, `lsof` tells whether a tmux server still holds it, and
+if one does, `get` raises instead. It also raises when the session lives on under another name (`@wd_name` keeps
+the one `run` gave it). A remote agent never reads as
+working, so back stops it without interrupting it first. `machines()` calls every remote connected and leaves the
+choice to pick_remote's ssh probe. There is no space or tab on the remote: `place` returns None.
+
+### Rex, with tmux on the remotes
+
+`RexHarness` drives Rex on the Mac; its remote half is the same `TmuxTerminals`. Local terminals are Rex terminal blocks,
+addressed by full block ID (`block:UUID`). `rex ls` and `rex window ls` list them: the session label is the space, and
+the tab is the window's label if someone named it, else the terminal's title. For each block, `process` gives the
+terminal's program, foreground process and cwd, and `program_status` the reports agents make themselves (OSC 7501).
+A report counts only while an agent runs here under the process that made it: `done` and `error` outlive their agent,
+and a report that came through ssh belongs to the ssh. The root report goes before those of its parts. An agent that reports nothing is found by its program name and reads as idle.
+
+`run` with no machine makes a window in the session labelled `space`, or a new session, running the command in an
+interactive login shell that becomes a plain one when the agent exits, so `leave_shell` does nothing. A block started
+with the agent as its program (`rex run -- claude`) closes with it, so go opens a new window for `hold`
+(`closes_on_exit`). Every call passes
+`--autostart=false`, so warpdrive never starts a Rex server the app does not run. `send` types the text and then
+presses Enter: Rex 1.0.1 has no `send --submit`, though its docs show one. Remotes do not need Rex.
 
 ## Safety rules
 
