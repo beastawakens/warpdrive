@@ -4,6 +4,8 @@ All notable changes to warpdrive are in this file. The format follows [Keep a Ch
 
 ## [Unreleased]
 
+## [0.20.0] - 2026-12-22
+
 ### Added
 
 - `warpdrive move --to herdr|cmux|rex` moves agent sessions from one terminal app to another on the same Mac: the terminals you name, or every agent in a space with `--space`. `--from` names the app they are in, when it is not the `harness` in your config. warpdrive opens the new terminal first, so the old agent stops only once the new one is ready to take over. See "Move sessions between Herdr, cmux and Rex" in the README for what moves and what does not.

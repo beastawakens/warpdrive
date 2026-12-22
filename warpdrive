@@ -36,7 +36,7 @@ import urllib.request
 import uuid
 from concurrent.futures import ThreadPoolExecutor, wait as wait_all
 
-VERSION = '0.19.0'
+VERSION = '0.20.0'
 SCRIPT = os.path.realpath(__file__)
 # Path components (fnmatch patterns; a pattern with "/" matches consecutive components) the remote rebuilds.
 REGENERABLE = ['node_modules', '.venv', 'venv', '__pycache__', '.pytest_cache', '.mypy_cache',
