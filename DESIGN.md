@@ -923,9 +923,11 @@ A harness provides what `Harness` lists:
 - what go, back and hold want done, not how: `leave_shell(t, pid)` (leave a shell in the local pane once the agent
   goes), `close(t)` (close a remote terminal for good) and `attach(t)` (show the remote terminal in this pane until
   it ends or the user detaches)
+- `may_run(t)`: whether a `run` that raised may have started t all the same, so go's rollback must stop it or leave
+  the local agent idle
 - words for messages: `cli`, `detach_keys`, `close_hint(t)` and `wait_hint(t)` (the command an agent runs to wait
   for a dependency install)
-- addresses: `is_local(t)` and `machine_of(t)`; `machine_for(remote)`, the machine `run` takes for a config remote
+- addresses: `is_local(t)`; `machine_for(remote)`, the machine `run` takes for a config remote
 - machines: `machines()`, with the states pick_remote skips on (`needs_login`, `unreachable`)
 - placing: `split_where` (space and tab from an `ls` record), `place` (kept in the session's
   `herdr_place` field), `place_labels` and `name_place`
@@ -936,6 +938,10 @@ returns them with the same meanings. Two matter most. `status` (`app` and `state
 agent: wait_started, resolve, carry_on, stop_remote, `go --all` and the lid states decide on it. `name` and
 `labels` mark warpdrive's own terminals: `run` sets the name `wd-<id8>` and the label `warpdrive=<session id>`,
 and `is_ours` checks both before back or hold touch a remote terminal.
+
+go saves the harness in the session (`harness`; state without it is Herdr's). back and hold use that one for the
+session's terminals, whatever the config names by then: another harness would not find the remote terminal and would
+take a running agent for gone. A new local terminal opens in the config's harness.
 
 ### Herdr
 
@@ -964,15 +970,19 @@ tests use). The address is `<remote name>/<session name>`, and the session name 
 tmux user options (`@warpdrive`). `run` is one tmux call: `new-session`, then `remain-on-exit failed` (`on`
 before tmux 3.3), so an agent that fails at start keeps its screen for start_failed, then the labels. The command
 cds to the folder itself, so a folder that is not there fails the start and `#` in a path stays as it is. If any
-part of the call fails, `run` kills the session before it raises, so no agent runs unrecorded. A name taken by a
+part of the call fails, `run` kills the session before it raises, so no agent runs unrecorded. When that fails
+too, `may_run` says so, and go leaves the local agent idle. Each start command carries a mark of its own, so this
+never kills another session of the same name. A name taken by a
 dead session is freed and the start goes on; one taken by a live session fails the start. `read` is `capture-pane`, `interrupt`
-sends Escape, `send` is `send-keys -l` and Enter, `close` is `kill-session`, and `attach` runs
+sends Escape, `send` is `send-keys -l` and Enter, `close` is `kill-session` and a wait for the
+agent's process to end, since back copies its session file next, and `attach` runs
 `ssh -t <target> tmux attach`. tmux knows nothing of agents, so `status.app` comes from the `--agent` in the
 command the session started with, or the pane's program, and `status.state` is `error` once the pane has died and
 `idle` once a process named `claude` or `codex` has run in the pane's process tree (below wrappers such as
 `caffeinate`, read with `ps`) for `TMUX_SETTLE` seconds. Only "can't find session" or a socket no server
 holds means a session is gone: when the socket is missing, `lsof` tells whether a tmux server still holds it, and
-if one does, `get` raises instead. A remote agent never reads as
+if one does, `get` raises instead. It also raises when the session lives on under another name (`@wd_name` keeps
+the one `run` gave it). A remote agent never reads as
 working, so back stops it without interrupting it first. `machines()` calls every remote connected and leaves the
 choice to pick_remote's ssh probe. There is no space or tab on the remote: `place` returns None.
 

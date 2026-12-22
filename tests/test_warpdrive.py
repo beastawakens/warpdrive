@@ -1635,7 +1635,7 @@ class EndToEndTests(Base):
             write(wd.hold_file(SID), f'{os.getpid()}\n{wd.pid_started(os.getpid())}\n')
         threading.Thread(target=start_hold).start()
         with mock.patch.object(wd, 'HOLD_START_WAIT', 3):
-            wd.resume_here(wd.load_config(), self.hc, s)
+            wd.resume_here(wd.load_config(), self.hc, s, self.hc)
         self.assertFalse([c for c in self.hc.calls if c[0] == 'run'], 'the hold resumes it: no second agent')
 
     def test_launch_failure_rolls_back(self):
@@ -3968,8 +3968,6 @@ class FakeCmux(wd.CmuxHarness):
         if verb == 'tree':
             return {'windows': [{'workspaces': [{'panes': [{'surfaces': [
                 {'id': list(self.surfaces)[-1], 'type': 'terminal'}]}]}]}]}
-        if verb == 'read-screen':
-            return 'screen\n'
         return 'OK\n'
 
     def processes(self):
@@ -3992,7 +3990,8 @@ class TmuxRemoteTests(Base):
         p = mock.patch.object(wd, 'TMUX', tmux)
         p.start()
         self.addCleanup(p.stop)
-        self.addCleanup(subprocess.run, tmux + ['kill-server'], capture_output=True)
+        if shutil.which('tmux'):
+            self.addCleanup(subprocess.run, tmux + ['kill-server'], capture_output=True)
         p = mock.patch.object(wd, 'TMUX_SETTLE', 0.5)
         p.start()
         self.addCleanup(p.stop)
@@ -4128,6 +4127,58 @@ class CmuxTests(TmuxRemoteTests):
         older = types.SimpleNamespace(stdout='tmux 3.2a\n', returncode=0)
         with mock.patch.object(self.cx, 'tmux', return_value=older):
             self.assertEqual(self.cx.remain_value('mini'), 'on', 'tmux before 3.3 has no remain-on-exit failed')
+
+    @unittest.skipUnless(shutil.which('tmux'), 'tmux not installed')
+    def test_a_lost_connection_during_a_start(self):
+        cx, real = self.cx, self.cx.on
+        lost = wd.HcError('ssh spark: connection lost')
+
+        def drops_after(machine, argv, **kw):  # tmux starts the session, then nothing gets through
+            real(machine, argv, **kw)
+            cx.on = mock.Mock(side_effect=lost)
+            raise lost
+        s = {'id': SID, 'agent': 'codex', 'account': 'default', 'was_working': False, 'remote_cwd': self.tmp}
+        cx.remain['spark'] = 'on'
+        cx.on = drops_after
+        with self.assertRaisesRegex(wd.HcError, 'connection lost'):
+            wd.launch(self.cfg, cx, s, [])
+        t = f'spark/wd-{SID[:8]}'
+        self.assertEqual(s['remote_terminal'], t, 'the rollback must know it may run')
+        self.assertRaises(wd.HcError, cx.close, t)
+        cx.on = real
+        self.assertEqual(cx.get(t)['state'], 'live')
+        cx.close(t)
+        self.assertIsNone(cx.get(t))
+        # Dropped before tmux heard of it: a session of that name is someone else's, and stays.
+        cx.run('cat', machine='spark', name='wd-other')
+
+        def drops_before(machine, argv, **kw):
+            cx.on = real
+            raise lost
+        cx.on = drops_before
+        self.assertRaises(wd.HcError, cx.run, 'cat', machine='spark', name='wd-other')
+        self.assertEqual(cx.get('spark/wd-other')['state'], 'live')
+        self.assertFalse(cx.may_run('spark/wd-other'))
+
+    @unittest.skipUnless(shutil.which('tmux'), 'tmux not installed')
+    def test_a_renamed_session_is_not_gone(self):
+        t = self.cx.run('cat', machine='spark', name='wd-named', labels={'warpdrive': SID})
+        subprocess.run(wd.TMUX + ['rename-session', '-t', '=wd-named', 'mine'], check=True)
+        self.assertRaisesRegex(wd.HcError, 'was renamed to mine; .* rename-session -t mine wd-named', self.cx.get, t)
+        self.assertRaisesRegex(wd.HcError, 'was renamed', self.cx.close, t)
+        subprocess.run(wd.TMUX + ['rename-session', '-t', '=mine', 'wd-named'], check=True)
+        self.assertEqual(self.cx.get(t)['labels'], {'warpdrive': SID})
+
+    @unittest.skipUnless(shutil.which('tmux'), 'tmux not installed')
+    def test_close_waits_for_the_agent_to_finish_writing(self):
+        out = os.path.join(self.tmp, 'last-words')
+        t = self.cx.run(f"trap 'sleep 1; echo bye > {out}; exit' HUP; echo ready; while :; do sleep 0.1; done",
+                        machine='spark', name='wd-slow')
+        deadline = time.time() + 5
+        while 'ready' not in self.cx.read(t) and time.time() < deadline:
+            time.sleep(0.1)
+        self.cx.close(t)
+        self.assertEqual(read(out), b'bye\n')
 
     @unittest.skipUnless(shutil.which('tmux'), 'tmux not installed')
     def test_a_remote_agent_starts_only_once_claude_or_codex_runs(self):
@@ -4347,19 +4398,38 @@ class RexTests(TmuxRemoteTests):
         self.rx.block('block:1', agent=agent.pid)
         self.assertEqual(wd.go(self.cfg, ['block:1'], hc=self.rx), 0)
         with mock.patch.object(self.rx, 'run', side_effect=wd.HcError('rex new: Error: no')):
-            wd.back(self.cfg, [SID[:8]], hc=self.rx)
+            self.assertEqual(wd.back(self.cfg, [SID[:8]], hc=self.rx), 1, 'no agent runs, so not a success')
         self.assertEqual(wd.load_session(SID)['owner'], 'local')
         self.assertTrue(all(r['owner'] == 'local' for r in wd.load_repos().values()), 'the end of back still ran')
 
+    @unittest.skipUnless(shutil.which('tmux'), 'tmux not installed')
+    def test_back_after_the_config_names_another_harness(self):
+        agent, _ = self.claude_session(self.make_repo('proj'))
+        self.rx.block('block:1', agent=agent.pid)
+        self.assertEqual(wd.go(self.cfg, ['block:1'], hc=self.rx), 0)
+        s = wd.load_session(SID)
+        self.assertEqual(s['harness'], 'rex')
+        cx = FakeCmux(self.cfg['remotes'])
+        cfg = dict(self.cfg, harness='cmux')
+        with mock.patch.object(wd, 'harness', return_value=self.rx) as made:
+            self.assertEqual(wd.back(cfg, [SID[:8]], hc=cx), 0)
+        self.assertEqual(made.call_args.args[0]['harness'], 'rex', 'the one it went with stops it')
+        self.assertIsNone(self.rx.get(s['remote_terminal']))
+        s = wd.load_session(SID)
+        self.assertEqual((s['owner'], s['harness']), ('local', 'cmux'))
+        self.assertIn(s['local_terminal'], cx.surfaces, 'it opens where the config says')
+        self.assertIsInstance(wd.harness_of(self.cfg, {}, self.rx), wd.HerdrHarness, 'older state is Herdr\'s')
+
     def test_what_rex_itself_answers(self):
         fake = os.path.join(self.tmp, 'rex')
-        write(fake, '#!/bin/sh\ncase "$2" in\n'
+        write(fake, '#!/bin/sh\n[ "$2" = ls ] && echo new version\ncase "$2" in\n'
               'block) echo "Error: block target \\"x\\" not found" >&2; exit 3;;\n'
               'send) echo "Error: unknown flag: --submit" >&2; echo >&2; echo "Run rex send --help" >&2; exit 2;;\n'
               'esac\nexit 0\n', 0o755)
         h = wd.RexHarness(self.cfg['remotes'])
         with mock.patch.object(wd, 'REX', fake):
-            h.close('block:x')  # gone already
+            self.assertIsNone(h.ask('block', 'x'), 'gone')
+            self.assertRaisesRegex(wd.HcError, "rex ls did not answer in JSON: 'new version'", h.ask, 'ls')
             self.assertRaisesRegex(wd.HcError, 'rex send -b: Error: unknown flag', h.send, 'block:x', 'hi')
         with mock.patch.object(wd, 'REX', os.path.join(self.tmp, 'none')):
             self.assertRaisesRegex(wd.HcError, 'rex not found on PATH', h.ls)
