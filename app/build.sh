@@ -1,6 +1,7 @@
 #!/bin/sh
 # Builds build/WarpDrive.app from WarpDrive.swift (needs swiftc: xcode-select --install).
 set -e
+[ "$(uname)" = Darwin ] || exit 0  # the app is for macOS; warpdrive update runs this everywhere
 cd "$(dirname "$0")/.."
 version=$(python3 warpdrive --version)   # the script is the one source
 [ -n "$version" ] || { echo "no VERSION in warpdrive" >&2; exit 1; }

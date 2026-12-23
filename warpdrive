@@ -4540,6 +4540,13 @@ def unpack(data, version, dest):
 APP_JOB = 'dev.warpdrive.app'  # install.sh's launchd agent
 
 
+def host_kind():
+    """mac, wsl (Linux inside Windows, where Windows owns the lid) or linux."""
+    if sys.platform == 'darwin':
+        return 'mac'
+    return 'wsl' if 'microsoft' in platform.release().lower() else 'linux'
+
+
 def restart_app():
     """After an update from a terminal: restart the menu bar app into the new binary, if its job is loaded.
     Under the lock, so it never kills a handover the app started."""
