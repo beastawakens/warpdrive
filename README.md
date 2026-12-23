@@ -85,6 +85,33 @@ warpdrive doctor
 
 Run `setup-remote` and `sync-config` again whenever you change your agent settings. Both are safe to repeat.
 
+### A Windows laptop, inside WSL (preview)
+
+This is a preview. Nobody has tried it on a real laptop yet, so check that yours goes to sleep before you put it in a bag. It moves agents that run inside WSL, not ones in PowerShell or the Windows apps. There is no menu: use the commands below.
+
+1. In your WSL distribution, install Python 3.9 or later, git, rsync, an ssh client, your agents and herdr-core. Work in the WSL file system, not under `/mnt/c`.
+2. Set up ssh inside WSL. It does not use your Windows keys: make a key with `ssh-keygen`, copy it with `ssh-copy-id spark`, and check that `ssh spark true` works without a prompt. If the key has a passphrase, start its agent from your login profile (`~/.profile`, `~/.bash_profile` or `~/.zprofile`), because the lid helper reads that and not `~/.bashrc`.
+3. Stop WSL from shutting down while agents run in the background. By default it stops a distribution about 15 seconds after its last window closes, systemd services included. Run this in PowerShell, then restart WSL with `wsl --shutdown`. If your `.wslconfig` already has a `[general]` section, add the second line to it by hand instead.
+
+   ```powershell
+   Add-Content "$env:USERPROFILE\.wslconfig" "[general]`ninstanceIdleTimeout=-1"
+   ```
+
+4. In a WSL terminal, clone this repo and run `./install.sh`. It asks before it changes what closing the lid does. `./install.sh --yes` agrees without asking.
+5. Run `hc machine add spark` and `warpdrive init --remote spark --hc-machine spark`, then carry on as for a Mac. Your home is `/home/you`, so use that in `path_map`.
+
+Windows does not wait for a move before it sleeps. So the helper sets "When I close the lid" to "Do nothing" while it runs, moves your sessions, then does what you had chosen: sleep, hibernate, shut down or nothing. It waits 28 seconds at most. What to know:
+
+- Windows shows "Do nothing" while the helper runs. If you pick something else there, the helper takes that as your new choice within 10 seconds. It cannot see you pick "Do nothing": to choose that, uninstall, set it, and install again.
+- Your own setting comes back when you sign out, shut down or uninstall. If the helper crashes, Windows starts it again within about a minute, and it finishes a lid close it missed. If it cannot start again, or after a power cut until you next sign in, closing the lid does nothing and the laptop stays awake.
+- Only closing the lid moves sessions. Sleep from the Start menu, the power button or an idle timeout does not: Windows gives programs about 2 seconds.
+- It changes the power plan in use, and follows you when you switch to another.
+- If your organisation sets the lid action by group policy, the helper does not install. An organisation that blocks unsigned programs or PowerShell scripts blocks it too.
+- With an external display attached, closing the lid moves nothing only when your lid setting is "Do nothing". With any other setting the laptop sleeps, so the sessions move.
+- Only one Windows user at a time can run the helper.
+
+`warpdrive doctor` checks that the helper runs and holds the lid setting. Its log is `%LOCALAPPDATA%\warpdrive\lid.log` in Windows. `./install.sh --uninstall` puts your lid setting back and removes everything but your config and state.
+
 ### Update
 
 The menu bar app checks for a new release 60 seconds after it starts and once a day. When there is one, the menu shows "Update available: vX.Y.Z" and an "Update to vX.Y.Z" item. "Check for updates" checks at once. From the command line:

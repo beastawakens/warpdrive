@@ -4,6 +4,10 @@ All notable changes to warpdrive are in this file. The format follows [Keep a Ch
 
 ## [Unreleased]
 
+### Added
+
+- Preview: a Windows laptop can be the one you close, for agents that run inside WSL. `./install.sh` in WSL builds a small lid helper in Windows. It moves your sessions when the lid closes, then puts the laptop to sleep, and brings them back when the lid opens. It sets the Windows lid action to "Do nothing" while it runs, asks before it does so, and puts your own setting back when it stops. `warpdrive doctor` checks it, and notifications show in Windows. Nobody has tried it on a real laptop yet. See "A Windows laptop, inside WSL" in the README.
+
 ### Changed
 
 - The website is new. Scrolling shuts a 3D MacBook, sends the session to a DGX Spark and brings it home again. New sections cover `warpdrive move` between Herdr, cmux and Rex, choosing between machines, what happens when a move goes wrong, and the menu bar app. The Light, Dark and System switch is gone, because the page itself goes from day to night. Without WebGL or JavaScript, on a short window or with reduced motion, it is a plain page.

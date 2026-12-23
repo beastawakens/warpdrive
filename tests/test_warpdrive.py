@@ -1,5 +1,6 @@
 """Tests for ./warpdrive. No network: the remote is a temp dir ("local remote" mode)."""
 import argparse
+import base64
 import datetime
 import fcntl
 import functools
@@ -3764,6 +3765,58 @@ class UpdateTests(Base):
         self.release(self.newer)
         self.assertEqual(wd.main(['update', '--yes']), 0)
         self.assertNotIn('kickstart', self.launchctl())
+
+    def fake_windows(self, status, fail=''):
+        """This machine is WSL, with a powershell.exe that answers status with these lines and fails the action fail."""
+        log = os.path.join(self.tmp, 'powershell.log')
+        write(os.path.join(self.tmp, 'fakelaunchctl/powershell.exe'), f'''#!/bin/sh
+for a; do :; done
+echo "$a" >> {log}
+case "$a" in *" {fail or 'none'}"*) exit 1 ;; *" status") printf '%s\\r\\n' {status} ;; esac
+''', 0o755)
+        p = mock.patch.object(wd, 'host_kind', return_value='wsl')
+        p.start()
+        self.addCleanup(p.stop)
+        return lambda: [x.split('" ', 1)[1] for x in read(log).decode().splitlines()]
+
+    def test_update_restarts_the_windows_lid_helper(self):
+        ran = self.fake_windows('installed=1 running=1')
+        self.release(self.newer)
+        self.assertEqual(wd.main(['update', '--yes']), 0)
+        self.assertEqual((ran(), self.launchctl()), (['status', 'restart'], ''))
+        self.assertNotIn('could not restart', sys.stdout.getvalue())
+        self.fake_windows('installed=1', fail='restart')
+        wd.restart_app()
+        self.assertIn('could not restart the Windows lid helper', sys.stdout.getvalue())
+        ran = self.fake_windows('installed=0')
+        wd.restart_app()
+        self.assertEqual(ran()[-1], 'status')
+        write(os.path.join(self.tmp, 'fakelaunchctl/powershell.exe'), "#!/bin/sh\nprintf 'nicht verf\\374gbar'\n", 0o755)
+        wd.restart_app()  # not UTF-8
+        self.assertIn('Windows PowerShell failed', sys.stdout.getvalue())
+
+    def test_doctor_checks_the_windows_lid_helper(self):
+        good = 'installed=1 task=1 policy=0 running=1 holding=1 lid=0,0'
+        for status, bad in ((good, []), ('installed=0', ['installed']),
+                            (good.replace('running=1', 'running=0'), ['running']),
+                            (good.replace('0,0', '1,0'), ['leaves the lid']),
+                            (good.replace('holding=1', 'holding=0'), ['leaves the lid']),
+                            (good.replace('policy=0', 'policy=1'), ['group policy'])):
+            with self.subTest(status):
+                self.fake_windows(status)
+                failed = []
+                wd.doctor_windows(lambda ok, what, fix=None, warn=False: ok or failed.append(what))
+                self.assertEqual(len(failed), len(bad), failed)
+                for what, want in zip(failed, bad):
+                    self.assertIn(want, what)
+
+    def test_notify_shows_a_windows_notification_from_wsl(self):
+        ran = self.fake_windows('')
+        wd.notify({'notify': True}, 'it\'s "$HOME" £5')
+        name, text = ran()[0].split(' ')
+        self.assertEqual((name, base64.b64decode(text).decode()), ('notify', 'it\'s "$HOME" £5'))
+        wd.notify({'notify': False}, 'quiet')
+        self.assertEqual(len(ran()), 1)
 
     def test_a_failed_build_installs_nothing(self):
         self.release(self.newer, bad_build=True)

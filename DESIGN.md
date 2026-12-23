@@ -785,6 +785,50 @@ update", clears the update item and keeps running. The running process is still 
 `warpdrive`. `--now` fixes the clock (for example `2026-11-30T13:30:00+0000`) so the time away is the same on every run. In the dump, `>` marks a submenu, `[x]` a checkmark, `---` a separator, `#` a
 non-clickable line, and `->` the command a click runs. Clicking in the real menu bar is not tested.
 
+## Lid helper (Windows, for WSL)
+
+A preview: no real laptop has run it yet. Windows owns the lid, and gives programs about 2 s before sleep
+([PBT_APMSUSPEND](https://learn.microsoft.com/en-us/windows/win32/power/pbt-apmsuspend)), so nothing inside WSL can hold
+a lid close for a move. `windows/` has a helper that runs in Windows. There is no tray menu.
+
+- `LidMachine.cs`: what to do and when. No Windows calls, so `tests/LidMachineTest.cs` runs it anywhere.
+- `WarpDriveLid.cs`: a hidden window that hears the lid, the lid setting, `wsl.exe`, and the ways to sleep.
+- `helper.ps1`: build, start, stop, status, notification and removal, run from WSL through `powershell.exe`.
+- `install.sh` asks and runs `helper.ps1`. `lid.sh` stays in WSL: it runs `warpdrive` through the login shell,
+  for its PATH and ssh agent.
+
+Windows PowerShell 5.1 builds it at install with `Add-Type`, which uses the C# 5 compiler that comes with Windows. So
+there is no toolchain to install, and a windowed program has no console to flash up, which a PowerShell script would.
+
+Lid events come from `GUID_LIDSWITCH_STATE_CHANGE`, which reports the current state first. On a close:
+
+1. Run `wsl.exe -d DISTRO -u USER --exec /bin/sh lid.sh lid closed`. Add `--external-display` only when one is active
+   and the user's lid setting is "do nothing": with any other setting the machine sleeps, so nothing can stay.
+2. When that ends, or 28 s after the close (`Hold`; `LID_HOLD` in warpdrive must match), do what the user's setting for
+   the power source in use says. An opened lid calls it off.
+3. Still awake a minute later: try again, and hibernate on the third try.
+
+`SetSuspendState` sleeps an S3 machine. Modern Standby machines refuse it with error 50 and go to standby when the
+display turns off, so there the helper turns the display off (`SC_MONITORPOWER`). On an open it runs `lid open`, and
+retries on exit 3 as the app does. Only one lid command runs at a time, and none starts within 30 s of going to sleep.
+A sleep with no lid close moves nothing, because 2 s is too short.
+
+The lid setting is the dangerous part: "do nothing" with no helper is a laptop awake in a bag.
+
+- The helper changes it only after Windows has reported a lid, and only if the user may suspend the machine and no group
+  policy sets it. It first writes the user's values, plugged in and on battery, through to the disk
+  (`%LOCALAPPDATA%\warpdrive\lid-action.txt`).
+- It restores them on stop, sign-out, shutdown, uninstall and an error, but never over a newer choice.
+- Every 10 s it checks. If the power plan changed, it restores the old plan and takes the new one, so only one plan is
+  ever changed. If the user picked something else in Windows, that becomes the value to restore.
+- A scheduled task starts it every minute, ignored while it runs. That is both the start at sign-in and the restart after
+  a crash. A helper that finds the values or a `lid-closed` file left behind, and the lid shut with no external display,
+  finishes that close: it moves the sessions and sleeps.
+- What is left: up to a minute after a crash, a helper that cannot start again, one that hangs, and the time between a
+  power cut and the next sign-in. The lid does nothing then.
+
+`WARPDRIVE_NO_RELOAD=1` builds the new program beside the running one, which Windows lets us rename but not replace.
+
 ## Herdr mod
 
 `herdr/warpdrive/` (`main.js`, `mod.json`) is a mod for the Herdr app (herdr-app 0.1.18): a dialog that
@@ -904,7 +948,8 @@ remote lacks.
 7. Still under the lock, restart the app: the app sets `WARPDRIVE_FROM_APP=1` when it runs
    `update --yes`, and restarts itself after its own update (exit 75, above). Without that
    variable (an update from a terminal), when `launchctl print gui/UID/dev.warpdrive.app` finds
-   the job, run `launchctl kickstart -k` on it, so the old app does not keep running.
+   the job, run `launchctl kickstart -k` on it, so the old app does not keep running. In WSL, restart the Windows lid
+   helper instead, if it is installed.
 8. Print `updated warpdrive X to Y`.
 9. Unless `--no-launch-check` is given or the app ran the update, run the launch check on each remote
    step 6 updated: `doctor --launch --remote NAME` with this Python and the new script from the temp
@@ -923,7 +968,7 @@ Checks and prints a fix for each failure: config valid; hc present, machine conn
 works non-interactively; remote warpdrive version equals local; mapped home writable;
 remote claude/codex versions vs local (warn on skew); each remote account logged in
 (`claude auth status` with CLAUDE_CONFIG_DIR) and which email; lid sensor readable;
-launchd agent loaded; missing remote programs; an installed Herdr mod that differs from this script's (a warning).
+launchd agent loaded; in WSL, the Windows lid helper installed, running and holding the lid setting; missing remote programs; an installed Herdr mod that differs from this script's (a warning).
 Plain doctor runs the launch check below on a remote whose warpdrive matches when there has been no clean
 check yet, or when the remote's claude or codex version or this warpdrive's version differs from the last
 clean check in `launch.json`; new start-up prompts come with new versions, and Claude Code updates itself.
@@ -1058,7 +1103,9 @@ reads the first remote puts files in the wrong place. Cover slug, path mapping, 
 (modified, staged, untracked, deleted, renamed, binary, executable bit, ignored untouched,
 unborn HEAD, detached HEAD, linked worktree), back fast-forward and back conflict branch,
 plain-dir return with conflicts, state locking. `tests/test_install.py` runs the real `install.sh`
-against a temp HOME with a fake `launchctl` and a fake app build. `make test` runs them all.
+against a temp HOME with a fake `launchctl` and a fake app build, and `tests/test_windows_install.py` runs `windows/install.sh`
+with a fake `powershell.exe`. `make test` runs them all. `tests/test_helper.ps1` builds and runs the Windows lid helper
+on a real Windows; only CI runs it, and a CI machine has no lid and is never put to sleep.
 
 ## Releases
 
@@ -1072,4 +1119,4 @@ Three ways in, one way out of date:
 - `scripts/get.sh`, served as `https://beastawakens.github.io/warpdrive/install.sh`: finds the latest release from the `/releases/latest` redirect (no API token), downloads the tarball and `SHA256SUMS`, refuses on a hash mismatch, unpacks to `~/.local/share/warpdrive/X.Y.Z` and runs `install.sh`. `WARPDRIVE_VERSION` pins a version. `WARPDRIVE_RELEASES_URL` replaces the releases URL, for tests only.
 - From source: `./install.sh`.
 
-Workflows in `.github/workflows/`: `ci.yml` runs the tests on macOS (system Python 3.9; on the owner's Mac through a self-hosted runner, or a GitHub-hosted one for pull requests from forks) and Ubuntu (Python 3.10 and 3.12), runs them again on Ubuntu with a bare `PATH=/usr/bin:/bin`, and on macOS builds the app, dumps the menu for each fixture, and installs the release tarball in the formula's order (build the app, then move the script). `release.yml` runs only on a strict `vX.Y.Z` tag (a pre-release tag such as `v0.2.0-rc.1` would become the latest release, which nothing can install): tests on Python 3.9 and 3.12, check that the tag, `VERSION` and a `CHANGELOG.md` section agree, build, create the GitHub release, and update the tap when the `TAP_TOKEN` secret exists. `agent-canary.yml` runs weekly and fails when the latest Codex or Claude Code lacks a flag warpdrive launches them with. `pages.yml` deploys `site/` plus `scripts/get.sh` as `install.sh` to GitHub Pages. Actions are pinned to commit SHAs, and Dependabot keeps them current.
+Workflows in `.github/workflows/`: `ci.yml` runs the tests on macOS (system Python 3.9; on the owner's Mac through a self-hosted runner, or a GitHub-hosted one for pull requests from forks) and Ubuntu (Python 3.10 and 3.12), runs them again on Ubuntu with a bare `PATH=/usr/bin:/bin`, and on macOS builds the app, dumps the menu for each fixture, and installs the release tarball in the formula's order (build the app, then move the script). On Windows it runs `tests/test_helper.ps1`. `release.yml` runs only on a strict `vX.Y.Z` tag (a pre-release tag such as `v0.2.0-rc.1` would become the latest release, which nothing can install): tests on Python 3.9 and 3.12, check that the tag, `VERSION` and a `CHANGELOG.md` section agree, build, create the GitHub release, and update the tap when the `TAP_TOKEN` secret exists. `agent-canary.yml` runs weekly and fails when the latest Codex or Claude Code lacks a flag warpdrive launches them with. `pages.yml` deploys `site/` plus `scripts/get.sh` as `install.sh` to GitHub Pages. Actions are pinned to commit SHAs, and Dependabot keeps them current.

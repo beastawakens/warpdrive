@@ -5,6 +5,7 @@ DESIGN.md is the spec. The same file runs on both machines: "warpdrive remote ..
 half that runs on the remote.
 """
 import argparse
+import base64
 import collections
 import contextlib
 import datetime
@@ -51,6 +52,7 @@ NET_TIMEOUT = 900  # backstop for one ssh, rsync or git transfer; ServerAlive ca
 RSYNC_TRANSIENT = {10, 12, 30, 35, 255}
 RSYNC_RETRY_WAIT = 2  # seconds before that one retry
 LID_HOLD = 28  # seconds the app holds sleep for a lid command: keep equal to onPower in app/WarpDrive.swift
+# and Hold in windows/LidMachine.cs
 # Lid gate, until a move to the remote is measured (rates.json "moves"): seconds for settle, plan and remote start
 # (launch, 1-2.4 s, runs in parallel); per session (finish_local runs one after another, 6.3-7.1 s); per repo or
 # folder the batch runs in, or ran in on its last move. Guesses from relay moves on 1 and 2 Dec.
@@ -283,6 +285,9 @@ def notify(cfg, msg):
     if cfg.get('notify') and sys.platform == 'darwin' and shutil.which('osascript'):
         script = 'display notification %s with title "warpdrive"' % json.dumps(no_creds(msg))
         run(['osascript', '-e', script], check=False)
+    if cfg.get('notify') and host_kind() == 'wsl':
+        with contextlib.suppress(WdError):  # Windows did not answer: the move matters more
+            windows_helper('notify', base64.b64encode(no_creds(msg).encode()).decode())
 
 
 # ---------------------------------------------------------------- config and paths
@@ -4547,9 +4552,31 @@ def host_kind():
     return 'wsl' if 'microsoft' in platform.release().lower() else 'linux'
 
 
+def windows_helper(*args):
+    """Run windows/helper.ps1 as installed in Windows, from WSL; returns the finished process."""
+    # A login shell can drop the Windows folders from PATH.
+    ps = shutil.which('powershell.exe') or '/mnt/c/Windows/System32/WindowsPowerShell/v1.0/powershell.exe'
+    try:
+        return run([ps, '-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-Command',
+                    '& "$env:LOCALAPPDATA\\warpdrive\\helper.ps1" ' + ' '.join(args)], check=False,
+                   timeout=10 if args[0] == 'notify' else 60)  # a notification must not eat a lid close's 28 s
+    except UnicodeDecodeError:  # an error in the Windows language, in its old code page
+        raise WdError('Windows PowerShell failed')
+
+
 def restart_app():
     """After an update from a terminal: restart the menu bar app into the new binary, if its job is loaded.
     Under the lock, so it never kills a handover the app started."""
+    if host_kind() == 'wsl':
+        try:
+            p = windows_helper('status')
+            if p.returncode == 0 and 'installed=1' in p.stdout.split():
+                p = windows_helper('restart')
+                if p.returncode != 0:
+                    say('could not restart the Windows lid helper; run: warpdrive doctor')
+        except WdError as e:
+            say(f'could not restart the Windows lid helper ({e}); run: warpdrive doctor')
+        return
     if not shutil.which('launchctl'):
         return
     job = f'gui/{os.getuid()}/{APP_JOB}'
@@ -4931,8 +4958,33 @@ def doctor(cfg, hc=None, only=None, launch=False, auto=True):
         check(bool(p and p.returncode == 0), 'lid angle sensor readable', 'run ./install.sh (see README)', warn=True)
         p = run(['launchctl', 'list', 'dev.warpdrive.app'], check=False)
         check(p.returncode == 0, 'WarpDrive launchd agent loaded', 'run ./install.sh', warn=True)
+    if host_kind() == 'wsl' and not all(r.local for r in remotes):
+        doctor_windows(check)
     hc.check_app(check)
     return 1 if bad else 0
+
+
+def doctor_windows(check):
+    """doctor's checks of the lid helper in Windows, from WSL."""
+    try:
+        p = windows_helper('status')
+        st = dict(line.split('=', 1) for line in p.stdout.split() if '=' in line) if p.returncode == 0 else {}
+    except WdError:
+        st = {}
+    again = 'run install.sh again (see README)'
+    if st.get('installed') != '1' or st.get('task') != '1':
+        check(False, 'Windows lid helper installed', again, warn=True)
+        return
+    check(True, 'Windows lid helper installed')
+    if st.get('policy') == '1':
+        check(False, 'the lid setting is yours to change (a group policy sets it)', 'ask whoever manages this computer',
+              warn=True)
+        return
+    log_hint = 'look in %LOCALAPPDATA%\\warpdrive\\lid.log in Windows, or '
+    check(st.get('running') == '1', 'Windows lid helper running', log_hint + again, warn=True)
+    # The helper takes the setting only once Windows has told it about a lid.
+    check(st.get('holding') == '1' and st.get('lid') == '0,0', 'Windows leaves the lid to the helper', log_hint + again,
+          warn=True)
 
 
 def launch_path():
