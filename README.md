@@ -6,6 +6,8 @@ The other machine can be a DGX Spark, a Mac mini or a VPS. warpdrive uses [Herdr
 
 [DESIGN.md](DESIGN.md) is the spec. This file explains how to set it up and use it.
 
+The laptop can also run Linux, as a preview: nobody has tried it on a real laptop yet. See [On a Linux laptop](#on-a-linux-laptop-preview).
+
 ## Who it is for
 
 You need warpdrive if you:
@@ -85,6 +87,34 @@ warpdrive doctor
 
 Run `setup-remote` and `sync-config` again whenever you change your agent settings. Both are safe to repeat.
 
+### On a Linux laptop (preview)
+
+This has run only in a container with real systemd and a made-up lid. No one has closed the lid of a real Linux laptop on it yet, so check that yours goes to sleep before you put it in a bag.
+
+You need systemd, Python 3.9 or later, git, rsync, ssh access to the remote and herdr-core. There is no Homebrew package, menu or right-click move: use the command line. cmux and Rex work only on a Mac.
+
+```sh
+curl -fsSL https://beastawakens.github.io/warpdrive/install.sh | sh
+```
+
+Or run `./install.sh` in a checkout. Then set up as on a Mac: `init`, `setup-remote`, `sync-config`, `doctor`.
+
+`install.sh` puts `warpdrive` in `~/.local/bin` and starts a systemd user service that watches the lid. When you close the lid:
+
+1. The service keeps the laptop awake while sessions move, for 28 seconds at most.
+2. It then lets go, and systemd does what your settings say: `HandleLidSwitch` in `logind.conf`, which is suspend unless you changed it. warpdrive never puts the laptop to sleep itself.
+
+If the service crashes, hangs, stops or is removed, the lid goes back to doing what your settings say. For a hang that takes up to a minute.
+
+Know these limits:
+
+- Suspending from a menu, or when idle, moves nothing. systemd gives programs 5 seconds by default, which is too short. Run `warpdrive go` first.
+- Some desktops handle the lid themselves and suspend at once. We expect KDE Plasma to, but have not tried it. Closing the lid then moves nothing, and `warpdrive doctor` tells you.
+- systemd lets only someone logged in at the laptop itself hold the lid, not someone logged in over ssh.
+- There is no Keychain, so `setup-remote` cannot copy the tokens you name in `keychain_token`. It says where to save each one on the remote.
+
+`journalctl --user -u warpdrive` shows what the service did. `systemctl --user stop warpdrive` stops it until you next log in, and `./install.sh --uninstall` removes everything but your config and state.
+
 ### Update
 
 The menu bar app checks for a new release 60 seconds after it starts and once a day. When there is one, the menu shows "Update available: vX.Y.Z" and an "Update to vX.Y.Z" item. "Check for updates" checks at once. From the command line:
@@ -94,7 +124,7 @@ warpdrive update --check   # report only
 warpdrive update           # download, check and install
 ```
 
-`warpdrive update` downloads the latest release from GitHub and checks it against the release's `SHA256SUMS` file. It refuses a download that does not match, a new script that does not run on your Python, and any older version. It downloads and builds before it takes warpdrive's lock, so a lid close does not wait for it. The app then restarts into the new version, whether you updated from the menu or the terminal. It also copies the new version to each remote it can reach. If that fails for one, `go` and `back` copy it before they next use the remote, because they check that the remote runs the same version as the Mac.
+`warpdrive update` downloads the latest release from GitHub and checks it against the release's `SHA256SUMS` file. It refuses a download that does not match, a new script that does not run on your Python, and any older version. It downloads and builds before it takes warpdrive's lock, so a lid close does not wait for it. The app, or the lid service on Linux, then restarts into the new version, whether you updated from the menu or the terminal. It also copies the new version to each remote it can reach. If that fails for one, `go` and `back` copy it before they next use the remote, because they check that the remote runs the same version as the Mac.
 
 After an update from the terminal, `warpdrive update` runs the launch check (`warpdrive doctor --launch`) on each remote it updated, so a new start-up prompt shows up now rather than in a move. A failed check does not undo the update: it prints what stopped the agent and the command to run again once you have fixed it. `--no-launch-check` skips it. An update from the menu skips it too, and the next `warpdrive doctor` runs it instead.
 
@@ -235,7 +265,7 @@ List each Claude account in `accounts`. If you keep a setup token in the Keychai
 | Command | What it does |
 | --- | --- |
 | `warpdrive init [--remote SSH] [--hc-machine NAME]` | Writes a starter config, then runs doctor |
-| `warpdrive doctor [--remote NAME] [--launch\|--no-launch]` | Checks the Mac and each remote and prints a fix for each problem. `--launch` also starts each agent on each remote for a few seconds, as a move does, to catch a prompt that would stop a move. Plain doctor does this too when Claude, Codex or warpdrive has a new version since the last check that passed. `--no-launch` never starts agents on the remote and only says when the check is due. |
+| `warpdrive doctor [--remote NAME] [--launch\|--no-launch]` | Checks this machine and each remote and prints a fix for each problem. `--launch` also starts each agent on each remote for a few seconds, as a move does, to catch a prompt that would stop a move. Plain doctor does this too when Claude, Codex or warpdrive has a new version since the last check that passed. `--no-launch` never starts agents on the remote and only says when the check is due. |
 | `warpdrive setup-remote [--remote NAME]` | Installs warpdrive on each remote and sets up folders, shell aliases, env.sh and tokens |
 | `warpdrive sync-config [--account NAME] [--remote NAME]` | Copies agent settings, hooks, skills, commands, memory and one-off consents to each remote, and has it install the same plugins from their marketplaces |
 | `warpdrive go [--all \| --space NAME \| TERMINAL...] [--to NAME]` | Hands sessions over to the first remote that is ready, or the one `--to` names. `--space` takes every agent terminal in that Herdr space |

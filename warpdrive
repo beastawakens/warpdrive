@@ -1198,7 +1198,8 @@ def then_shell(cmd):
 
 
 def open_app(name):
-    run(['open', '-a', name], timeout=10)
+    if sys.platform == 'darwin':
+        run(['open', '-a', name], timeout=10)
 
 
 def parse_json(text, what):

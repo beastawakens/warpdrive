@@ -4520,6 +4520,7 @@ class RexTests(TmuxRemoteTests):
         cfg = wd.load_config()
         ran, ok = [], types.SimpleNamespace(returncode=0, stdout='', stderr='')
         with mock.patch.object(wd, 'harness', return_value=self.rx), \
+                mock.patch.object(wd.sys, 'platform', 'darwin'), \
                 mock.patch.object(wd, 'run', side_effect=lambda cmd, **kw: ran.append(cmd) or ok):
             self.assertRaisesRegex(wd.HcError, f'is closed; run warpdrive hold {SID[:8]}', wd.show, cfg, SID[:8])
             self.assertEqual(ran, [])
