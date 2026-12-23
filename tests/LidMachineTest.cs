@@ -7,13 +7,18 @@ static class LidMachineTest
     static readonly List<string> did = new List<string>();
     static LidMachine m;
     static double now;
-    static bool awakeWanted, inStandby;
+    static bool awakeWanted, inStandby, slowFail;
     static int failed;
 
     static void Start()
     {
-        did.Clear(); now = 100; awakeWanted = inStandby = false;
-        m = new LidMachine(a => { did.Add(a); return true; }, n => { did.Add("sleep" + n); return !awakeWanted; },
+        did.Clear(); now = 100; awakeWanted = inStandby = slowFail = false;
+        m = new LidMachine(a => { did.Add(a); return true; }, n =>
+            {
+                did.Add("sleep" + n);
+                if (slowFail) { now += 12; m.StillAwake(now); }
+                return !awakeWanted;
+            },
                            () => inStandby, s => { });
     }
     static void StartOpen() { Start(); m.Lid(false, true, false, now); }
@@ -65,6 +70,8 @@ static class LidMachineTest
         StartOpen(); Lid(true); Exit(0); Pass(300);
         Want("still awake: tries every minute while the lid is shut", "closed sleep1 sleep2 sleep3 sleep4 sleep5");
         Lid(false); Pass(300); Want("and stops once it opens", "closed sleep1 sleep2 sleep3 sleep4 sleep5 open");
+        StartOpen(); slowFail = true; Lid(true); Exit(0); Pass(150);
+        Want("a sleep that takes 12 s to fail is not a sleep: tries again", "closed sleep1 sleep2 sleep3");
         StartOpen(); inStandby = true; Lid(true); Exit(0); Pass(300);
         Want("in standby: no second try", "closed sleep1");
         StartOpen(); Lid(true); Exit(0); Pass(1); now += 3600; Pass(300);

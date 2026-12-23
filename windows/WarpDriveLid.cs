@@ -385,10 +385,12 @@ sealed class Helper : Form
         {
             int e = Machine.Suspend(true);
             if (e == 0) return true;
+            machine.StillAwake(Now());
             Files.Log("cannot hibernate (error " + e + "): sleeping instead");
         }
         int error = Machine.Suspend(false);
         if (error == 0) return true;
+        machine.StillAwake(Now());
         // Modern Standby machines refuse SetSuspendState (50, not supported); they go to standby with the display off.
         modernStandby = error == 50;
         Files.Log("no classic sleep here (error " + error + "): turning the display off");

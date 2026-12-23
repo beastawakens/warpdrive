@@ -82,6 +82,9 @@ public sealed class LidMachine
         if (sleepAt >= 0) sleepAt = Math.Max(sleepAt, now + 5);
     }
 
+    /// <summary>A call to sleep the machine failed. Such a call can take longer than Gap, which must not read as sleep.</summary>
+    public void StillAwake(double now) { last = now; }
+
     /// <summary>The lid command ended.</summary>
     public void Exited(int code, double now)
     {

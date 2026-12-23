@@ -1,6 +1,7 @@
 """Tests for ./warpdrive. No network: the remote is a temp dir ("local remote" mode)."""
 import argparse
 import base64
+import contextlib
 import datetime
 import fcntl
 import functools
@@ -1136,6 +1137,10 @@ class ProgressTests(Base):
                 wd.load_config()
         write(cfgp, json.dumps(dict(base, checkpoint_every=0)))
         self.assertEqual(wd.load_config()['checkpoint_every'], 0)
+        self.assertIs(wd.load_config()['checkpoint_public_repos'], False)
+        write(cfgp, json.dumps(dict(base, checkpoint_public_repos='yes')))
+        with self.assertRaisesRegex(wd.WdError, 'checkpoint_public_repos'):
+            wd.load_config()
 
     def test_keep_awake_prefix_picks_the_tool_for_the_platform(self):
         with mock.patch.object(wd.sys, 'platform', 'darwin'), \
@@ -2745,6 +2750,11 @@ class MultiRemoteTests(Base):
         self.assertEqual(len(ckpt_runs()), 1)
         self.assertIn('remote checkpoint', ckpt_runs()[0][1][-1])
         self.assertIn('while :', ckpt_runs()[0][1][-1])
+        self.assertNotIn('--public', ckpt_runs()[0][1][-1])
+        self.hc.calls.clear()
+        self.claude_session(self.make_repo('proj3'), working=False, sid=SID[:-4] + 'beef', term='t3')
+        self.assertEqual(wd.go(dict(self.cfg, checkpoint_public_repos=True), ['t3'], hc=self.hc, to='spark'), 0)
+        self.assertIn('--public', ckpt_runs()[0][1][-1])
         self.hc.calls.clear()
         self.claude_session(self.make_repo('proj2'), working=False, sid=self.SID2, term='t2')
         self.assertEqual(wd.go(dict(self.cfg, checkpoint_every=0), ['t2'], hc=self.hc, to='spark'), 0)
@@ -3186,7 +3196,7 @@ class RemoteSideTests(Base):
         g(repo, 'push', '-q', 'origin', 'main')
         write(os.path.join(repo, 'a.txt'), 'work in progress\n')  # tracked, uncommitted
         write(os.path.join(repo, 'junk.tmp'), 'noise\n')          # untracked: must not be swept in
-        wd.r_checkpoint(argparse.Namespace(id=SID, repos=[repo]))
+        wd.r_checkpoint(argparse.Namespace(id=SID, public=True, repos=[repo]))
         ref = 'refs/warpdrive/checkpoints/' + SID
         self.assertEqual(g(origin, 'show', f'{ref}:a.txt'), 'work in progress\n')
         self.assertNotIn('junk.tmp', g(origin, 'ls-tree', '--name-only', ref).split())
@@ -3200,7 +3210,7 @@ class RemoteSideTests(Base):
         g(repo, 'push', '-q', 'origin', 'main')
         write(os.path.join(repo, 'a.txt'), 'uncommitted\n')      # tracked WIP
         write(os.path.join(repo, '.git', 'index.lock'), '')      # blocks git stash create
-        wd.r_checkpoint(argparse.Namespace(id=SID, repos=[repo]))
+        wd.r_checkpoint(argparse.Namespace(id=SID, public=True, repos=[repo]))
         ref = 'refs/warpdrive/checkpoints/' + SID
         self.assertEqual(g(origin, 'rev-parse', ref), g(repo, 'rev-parse', 'HEAD'))  # HEAD, not a WIP commit
         self.assertIn('could not capture uncommitted work', sys.stdout.getvalue())
@@ -3212,8 +3222,35 @@ class RemoteSideTests(Base):
         g(origin, 'init', '-q', '--bare')
         g(repo, 'remote', 'add', 'origin', origin)
         g(repo, 'push', '-q', 'origin', 'main')
-        wd.r_checkpoint(argparse.Namespace(id=SID, repos=[repo]))
+        wd.r_checkpoint(argparse.Namespace(id=SID, public=True, repos=[repo]))
         self.assertEqual(g(origin, 'for-each-ref', 'refs/warpdrive/').strip(), '')
+
+    def test_checkpoint_goes_only_to_a_repo_github_hides(self):
+        repo = self.make_repo('proj')
+        origin = os.path.join(self.tmp, 'github.com', 'proj.git')
+        os.makedirs(origin)
+        g(origin, 'init', '-q', '--bare')
+        g(repo, 'remote', 'add', 'origin', origin)
+        a = argparse.Namespace(id=SID, public=False, repos=[repo])
+
+        def refs(answer):
+            with mock.patch.object(wd.urllib.request, 'urlopen', side_effect=answer):
+                wd.r_checkpoint(a)
+            return g(origin, 'for-each-ref', 'refs/warpdrive/').strip()
+
+        def http(code):
+            return wd.urllib.error.HTTPError('u', code, '', None, None)
+        for answer in ([contextlib.nullcontext()], http(429), http(500), OSError('no network')):  # public, or not known
+            self.assertEqual(refs(answer), '')
+        self.assertIn('no checkpoint', sys.stdout.getvalue())
+        self.assertIn(SID, refs(http(401)))
+
+    def test_is_private_reads_every_kind_of_github_url(self):
+        for url in ('https://github.com/o/r', 'https://github.com/o/r.git/', 'https://user@github.com/o/r.git',
+                    'git@github.com:o/r.git', 'git@github.com-work:o/r', 'ssh://git@ssh.github.com:443/o/r.git'):
+            with mock.patch.object(wd.urllib.request, 'urlopen', return_value=contextlib.nullcontext()) as get:
+                self.assertFalse(wd.is_private(url))
+            self.assertEqual(get.call_args[0][0], 'https://github.com/o/r.git/info/refs?service=git-upload-pack')
 
     def test_launch_sources_env_and_switches_account(self):
         bin_dir = os.path.join(self.tmp, 'bin')
