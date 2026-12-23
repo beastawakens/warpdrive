@@ -31,7 +31,8 @@ if [ "$(uname)" != Darwin ]; then
   install -m 755 "$here/warpdrive" "$bin/warpdrive"
   install -m 644 "$here/herdr/warpdrive/main.js" "$here/herdr/warpdrive/mod.json" "$mod/"
   echo "installed warpdrive to $bin"
-  exec sh "$here/$part/install.sh"
+  [ "${1:-}" = "--no-build" ] && shift
+  exec sh "$here/$part/install.sh" "$@"
 fi
 
 remove_old() {

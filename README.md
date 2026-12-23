@@ -6,7 +6,7 @@ The other machine can be a DGX Spark, a Mac mini or a VPS. warpdrive uses [Herdr
 
 [DESIGN.md](DESIGN.md) is the spec. This file explains how to set it up and use it.
 
-The laptop can also run Linux, as a preview: nobody has tried it on a real laptop yet. See [On a Linux laptop](#on-a-linux-laptop-preview).
+The laptop can also run Linux, or Windows with WSL, as a preview: nobody has tried either on a real laptop yet. See [Linux and Windows laptops](#linux-and-windows-laptops-preview).
 
 ## Who it is for
 
@@ -87,11 +87,19 @@ warpdrive doctor
 
 Run `setup-remote` and `sync-config` again whenever you change your agent settings. Both are safe to repeat.
 
-### On a Linux laptop (preview)
+### Linux and Windows laptops (preview)
 
-This has run only in a container with real systemd and a made-up lid. No one has closed the lid of a real Linux laptop on it yet, so check that yours goes to sleep before you put it in a bag.
+Nobody has closed the lid of a real Linux or Windows laptop on this yet. Check that yours goes to sleep before you put it in a bag.
 
-You need systemd, Python 3.9 or later, git, rsync, ssh access to the remote and herdr-core. There is no Homebrew package, menu or right-click move: use the command line. cmux and Rex work only on a Mac.
+There is no menu, right-click move or Homebrew package: use the command line. cmux and Rex work only on a Mac. There is no Keychain either, so `setup-remote` cannot copy the tokens you name in `keychain_token`. It says where to save each one on the remote.
+
+`install.sh` puts `warpdrive` in `~/.local/bin` and starts a lid watcher. When you close the lid, sessions move for 28 seconds at most, then the laptop does what your own lid setting says. Only closing the lid moves sessions: sleep from a menu or an idle timeout does not, because the system gives programs too little time. Run `warpdrive go` first.
+
+`warpdrive doctor` checks the lid watcher. `./install.sh --uninstall` removes everything but your config and state.
+
+#### Linux
+
+You need systemd, Python 3.9 or later, git, rsync, ssh access to the remote and herdr-core.
 
 ```sh
 curl -fsSL https://beastawakens.github.io/warpdrive/install.sh | sh
@@ -99,22 +107,43 @@ curl -fsSL https://beastawakens.github.io/warpdrive/install.sh | sh
 
 Or run `./install.sh` in a checkout. Then set up as on a Mac: `init`, `setup-remote`, `sync-config`, `doctor`.
 
-`install.sh` puts `warpdrive` in `~/.local/bin` and starts a systemd user service that watches the lid. When you close the lid:
-
-1. The service keeps the laptop awake while sessions move, for 28 seconds at most.
-2. It then lets go, and systemd does what your settings say: `HandleLidSwitch` in `logind.conf`, which is suspend unless you changed it. warpdrive never puts the laptop to sleep itself.
-
-If the service crashes, hangs, stops or is removed, the lid goes back to doing what your settings say. For a hang that takes up to a minute.
+The lid watcher is a systemd user service. It holds off sleep while sessions move, then lets go, and systemd does what `HandleLidSwitch` in `logind.conf` says, which is suspend unless you changed it. If the service crashes, hangs, stops or is removed, the lid goes back to that too. For a hang that takes up to a minute.
 
 Know these limits:
 
-- Suspending from a menu, or when idle, moves nothing. systemd gives programs 5 seconds by default, which is too short. Run `warpdrive go` first.
 - Some desktops handle the lid themselves and suspend at once. We expect KDE Plasma to, but have not tried it. Closing the lid then moves nothing, and `warpdrive doctor` tells you.
 - The screen may not lock until the laptop sleeps, up to 28 seconds after you close the lid. If you are walking away from it, lock the screen first.
 - systemd lets only someone logged in at the laptop itself hold the lid, not someone logged in over ssh.
-- There is no Keychain, so `setup-remote` cannot copy the tokens you name in `keychain_token`. It says where to save each one on the remote.
 
-`journalctl --user -u warpdrive` shows what the service did. `systemctl --user stop warpdrive` stops it until you next log in, and `./install.sh --uninstall` removes everything but your config and state.
+`journalctl --user -u warpdrive` shows what the service did. `systemctl --user stop warpdrive` stops it until you next log in.
+
+#### Windows, inside WSL
+
+This moves agents that run inside WSL, not ones in PowerShell or the Windows apps.
+
+1. In your WSL distribution, install Python 3.9 or later, git, rsync, an ssh client, your agents and herdr-core. Work in the WSL file system, not under `/mnt/c`.
+2. Set up ssh inside WSL. It does not use your Windows keys: make a key with `ssh-keygen`, copy it with `ssh-copy-id spark`, and check that `ssh spark true` works without a prompt. If the key has a passphrase, start its agent from your login profile (`~/.profile`, `~/.bash_profile` or `~/.zprofile`), because the lid helper reads that and not `~/.bashrc`.
+3. Stop WSL from shutting down while agents run in the background. By default it stops a distribution about 15 seconds after its last window closes, systemd services included. Run this in PowerShell, then restart WSL with `wsl --shutdown`. If your `.wslconfig` already has a `[general]` section, add the second line to it by hand instead.
+
+   ```powershell
+   Add-Content "$env:USERPROFILE\.wslconfig" "[general]`ninstanceIdleTimeout=-1"
+   ```
+
+4. In a WSL terminal, clone this repo and run `./install.sh`. It asks before it changes what closing the lid does. `./install.sh --yes` agrees without asking.
+5. Run `hc machine add spark` and `warpdrive init --remote spark --hc-machine spark`, then carry on as for a Mac. Your home is `/home/you`, so use that in `path_map`.
+
+Windows does not wait for a move before it sleeps. So the helper sets "When I close the lid" to "Do nothing" while it runs, moves your sessions, then does what you had chosen: sleep, hibernate, shut down or nothing. It waits 28 seconds at most. What to know:
+
+- Windows shows "Do nothing" while the helper runs. If you pick something else there, the helper takes that as your new choice within 10 seconds. It cannot see you pick "Do nothing": to choose that, uninstall, set it, and install again.
+- Your own setting comes back when you sign out, shut down or uninstall. If the helper crashes, Windows starts it again within about a minute, and it finishes a lid close it missed. Closing the lid does nothing, and the laptop stays awake, if the helper hangs or cannot start again, and after a power cut until you next sign in.
+- If the laptop does not go to sleep, the helper tries again every minute while the lid is shut. From the third try it hibernates if it can.
+- If you shut the lid plugged in and then unplug, the helper applies your battery setting within about 10 seconds, even with an external display. It moves your sessions first.
+- It changes the power plan in use, and follows you when you switch to another.
+- If your organisation sets the lid action by group policy, the helper does not install. An organisation that blocks unsigned programs or PowerShell scripts blocks it too.
+- With an external display attached, closing the lid moves nothing only when your lid setting is "Do nothing". With any other setting the laptop sleeps, so the sessions move.
+- Only one Windows user at a time can run the helper.
+
+The helper's log is `%LOCALAPPDATA%\warpdrive\lid.log` in Windows. `./install.sh --uninstall` also puts your lid setting back.
 
 ### Update
 
@@ -125,7 +154,7 @@ warpdrive update --check   # report only
 warpdrive update           # download, check and install
 ```
 
-`warpdrive update` downloads the latest release from GitHub and checks it against the release's `SHA256SUMS` file. It refuses a download that does not match, a new script that does not run on your Python, and any older version. It downloads and builds before it takes warpdrive's lock, so a lid close does not wait for it. The app, or the lid service on Linux, then restarts into the new version, whether you updated from the menu or the terminal. It also copies the new version to each remote it can reach. If that fails for one, `go` and `back` copy it before they next use the remote, because they check that the remote runs the same version as the Mac.
+`warpdrive update` downloads the latest release from GitHub and checks it against the release's `SHA256SUMS` file. It refuses a download that does not match, a new script that does not run on your Python, and any older version. It downloads and builds before it takes warpdrive's lock, so a lid close does not wait for it. The app, or the lid watcher on Linux or Windows, then restarts into the new version, whether you updated from the menu or the terminal. It also copies the new version to each remote it can reach. If that fails for one, `go` and `back` copy it before they next use the remote, because they check that the remote runs the same version as the Mac.
 
 After an update from the terminal, `warpdrive update` runs the launch check (`warpdrive doctor --launch`) on each remote it updated, so a new start-up prompt shows up now rather than in a move. A failed check does not undo the update: it prints what stopped the agent and the command to run again once you have fixed it. `--no-launch-check` skips it. An update from the menu skips it too, and the next `warpdrive doctor` runs it instead.
 
@@ -171,7 +200,7 @@ To convert a config, rename `remote` to `remotes` and put its object in a list, 
 
 When the lid closes, warpdrive hands all the sessions to the first machine that is ready. It skips one Herdr says needs a login or cannot be reached, asks the rest over ssh at the same time, and uses the first in your order that answers within 8 seconds and runs (or can be given) this version of warpdrive. To pick a machine yourself, use `warpdrive go --to NAME` or "Move to <machine>" in the menu. Opening the lid brings sessions back from every machine; one that cannot be reached does not hold up the others.
 
-The Mac holds off sleep for 28 seconds at most while sessions move. Before it interrupts anyone, a lid close works out how long the move will take: how much of each session's files the machine still lacks, at the speed the last move to it copied. If it will not finish in time, every session stays on the Mac, keeps its turn and carries on when the Mac wakes, and warpdrive sends one notification, such as "reviews stays here: copying about 9.2 MB to spark would take about 41 s, but the Mac sleeps in 27 s; move it by hand before closing the lid". Moves from the menu or the command line always go ahead. Over a slow link (under 20 MB a second at the last move), warpdrive compresses what it copies.
+The Mac holds off sleep for 28 seconds at most while sessions move. Before it interrupts anyone, a lid close works out how long the move will take: how much of each session's files the machine still lacks, at the speed the last move to it copied. If it will not finish in time, every session stays on the Mac, keeps its turn and carries on when the Mac wakes, and warpdrive sends one notification, such as "reviews stays here: copying about 9.2 MB to spark would take about 41 s, but this computer sleeps in 27 s; move it by hand before closing the lid". Moves from the menu or the command line always go ahead. Over a slow link (under 20 MB a second at the last move), warpdrive compresses what it copies.
 
 A repo or folder in use on one machine cannot go to another until its session comes back. When the lid closes, the machine that already has a session's repo goes first. If it is not ready, warpdrive leaves that session working on the Mac and tells you which machine has the repo.
 
