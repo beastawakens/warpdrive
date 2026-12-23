@@ -8,6 +8,8 @@ All notable changes to warpdrive are in this file. The format follows [Keep a Ch
 
 - The website is new. Scrolling shuts a 3D MacBook, sends the session to a DGX Spark and brings it home again. New sections cover `warpdrive move` between Herdr, cmux and Rex, choosing between machines, what happens when a move goes wrong, and the menu bar app. The Light, Dark and System switch is gone, because the page itself goes from day to night. Without WebGL or JavaScript, on a short window or with reduced motion, it is a plain page.
 
+- Checkpoints no longer go to public GitHub repos, where anyone could fetch unfinished work. The remote asks GitHub for the repo without logging in before each push, and skips it if GitHub shows it or cannot be reached. Set `checkpoint_public_repos` to `true` to checkpoint public repos as before. Checkpoints already on GitHub stay there: to delete one, run `git push origin :refs/warpdrive/checkpoints/<id>` in the repo.
+
 ## [0.20.0] - 2026-12-22
 
 ### Added
