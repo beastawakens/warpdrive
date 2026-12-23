@@ -4,6 +4,8 @@ All notable changes to warpdrive are in this file. The format follows [Keep a Ch
 
 ## [Unreleased]
 
+## [0.21.0] - 2026-12-23
+
 ### Added
 
 - The laptop can run Linux or Windows, as a preview: nobody has tried either on a real laptop yet. `install.sh` adds a lid watcher that hands sessions over when the lid closes and brings them back when it opens. `warpdrive doctor`, `warpdrive update` and notifications work there too. There is no menu. See "Linux and Windows laptops" in the README for what does not work.
@@ -13,9 +15,16 @@ All notable changes to warpdrive are in this file. The format follows [Keep a Ch
 ### Changed
 
 - Messages say "this computer", "this machine" or "here" where they said "the Mac", and name the `warpdrive back` command instead of the menu, so they fit every laptop.
-- The website is new. Scrolling shuts a 3D MacBook, sends the session to a DGX Spark and brings it home again. New sections cover `warpdrive move` between Herdr, cmux and Rex, choosing between machines, what happens when a move goes wrong, and the menu bar app. The Light, Dark and System switch is gone, because the page itself goes from day to night. Without WebGL or JavaScript, on a short window or with reduced motion, it is a plain page.
+
+## [0.20.1] - 2026-12-23
+
+### Fixed
 
 - Checkpoints no longer go to public GitHub repos, where anyone could fetch unfinished work. The remote asks GitHub for the repo without logging in before each push, and skips it if GitHub shows it or cannot be reached. Set `checkpoint_public_repos` to `true` to checkpoint public repos as before. Checkpoints already on GitHub stay there: to delete one, run `git push origin :refs/warpdrive/checkpoints/<id>` in the repo.
+
+### Changed
+
+- The website is new. Scrolling shuts a 3D MacBook, sends the session to a DGX Spark and brings it home again. New sections cover `warpdrive move` between Herdr, cmux and Rex, choosing between machines, what happens when a move goes wrong, and the menu bar app. The Light, Dark and System switch is gone, because the page itself goes from day to night. Without WebGL or JavaScript, on a short window or with reduced motion, it is a plain page.
 
 ## [0.20.0] - 2026-12-22
 

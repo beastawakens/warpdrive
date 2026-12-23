@@ -261,7 +261,7 @@ You need systemd, Python 3.9 or later, git, rsync, ssh access to the remote and 
 git clone https://github.com/beastawakens/warpdrive && cd warpdrive && ./install.sh
 ```
 
-The curl installer works too, for releases after 0.20.1. Then set up as on a Mac: `init`, `setup-remote`, `sync-config`, `doctor`.
+The curl installer works too. Then set up as on a Mac: `init`, `setup-remote`, `sync-config`, `doctor`.
 
 The lid watcher is a systemd user service. It holds off sleep while sessions move, then lets go, and systemd does what `HandleLidSwitch` in `logind.conf` says, which is suspend unless you changed it. If the service crashes, hangs, stops or is removed, the lid goes back to that too. For a hang that takes up to a minute.
 
