@@ -71,6 +71,7 @@ a:hover{text-decoration-thickness:2px}
 .hero h1 .then{font-size:.265em;line-height:1.05;font-weight:620;font-stretch:112%;letter-spacing:-.03em;margin-top:.55em}
 .lede{font-size:clamp(1.1rem,1.45vw,1.4rem);line-height:1.45;max-width:min(23em,max(31vw,20em))}
 .ctas{display:flex;flex-wrap:wrap;gap:.7rem;margin-top:1.5rem}
+.fits{margin-top:.8rem;font-size:1rem;font-weight:540}
 .cue{display:none}
 .cap{padding:3.5rem var(--edge)}
 .cap h2{max-width:12ch;margin-bottom:1.2rem}
@@ -80,7 +81,7 @@ a:hover{text-decoration-thickness:2px}
 .degrees{display:none}
 
 .go #space{display:block;position:fixed;inset:0;width:100%;height:100lvh;z-index:0;background:color-mix(in oklab,var(--dayc) calc(var(--day)*100%),var(--night))}
-:root:not(.go):not(.still) .hero{background:var(--dayc) url(laptop.webp) no-repeat right 4vw bottom 8svh/min(58vw,92svh)}
+:root:not(.go):not(.still) .hero{background:var(--dayc) url(laptop.webp) no-repeat right 4vw bottom 8svh/min(58vw,92svh,91vw - 26rem)}
 .go .stage,.go main>.band,.go footer{z-index:1}
 .go #leave{height:820vh}
 .go #return{height:330vh}
@@ -174,6 +175,9 @@ td:nth-child(2){width:14rem;font-weight:660;font-stretch:108%}
 .menu li.on small{opacity:1}
 
 /* install */
+.laptops{max-width:62rem;margin-bottom:2.6rem}
+.laptops>div{border-top:1px solid color-mix(in srgb,var(--ink) 28%,transparent);padding-top:1.15rem}
+.laptops em{font-style:normal;font-weight:660;color:var(--homing-ink)}
 .setup{counter-reset:s;margin-top:clamp(2.5rem,5vw,4rem);display:grid;gap:2.6rem;max-width:62rem}
 .setup>li{counter-increment:s;display:grid;grid-template-columns:4.2rem minmax(0,1fr)}
 .setup>li::before{content:counter(s);font-weight:800;font-stretch:125%;font-size:3rem;line-height:.8}
@@ -214,6 +218,8 @@ footer.end{position:relative;background:var(--dayc);color:var(--ink);padding:0 v
 }
 @media (max-width:760px),(max-aspect-ratio:21/20){:root:not(.go):not(.still) .hero{background:var(--dayc) url(laptop.webp) no-repeat center 44%/min(76vw,34svh)}}
 @media (max-width:760px) and (max-height:700px){.go .cue{display:none}.go .foot .ctas{gap:.6rem}.go .foot .btn{padding:.4rem .8rem;font-size:.95rem;white-space:nowrap}}
+/* here the line would push the text into the laptop */
+@media (max-width:760px),(max-width:1040px) and (min-aspect-ratio:21/20){.fits{display:none}}
 @media (max-width:760px){
   html{font-size:1.0625rem}
   .top{gap:1rem}
@@ -261,6 +267,7 @@ footer.end{position:relative;background:var(--dayc);color:var(--ink);padding:0 v
         <div>
           <p class="lede">warpdrive moves your working Claude Code and Codex sessions to another machine you own when you shut your MacBook. Open it and they come back.</p>
           <div class="ctas"><a class="btn" href="#install">Install warpdrive</a><a class="btn line" href="https://github.com/beastawakens/warpdrive">Read the source</a></div>
+          <p class="fits">Linux and Windows (WSL) laptops coming soon.</p>
         </div>
         <p class="cue" aria-hidden="true">Scroll to close it</p>
       </div>
@@ -398,6 +405,11 @@ footer.end{position:relative;background:var(--dayc);color:var(--ink);padding:0 v
 
 <section class="band day" id="install" aria-labelledby="install-h">
   <h2 id="install-h">Book the movers</h2>
+  <div class="trio laptops">
+    <div><h3>Mac laptop</h3><p>Works today.</p></div>
+    <div><h3>Linux laptop</h3><p><em>Coming soon.</em> Your work can already go to a Linux machine.</p></div>
+    <div><h3>Windows laptop</h3><p><em>Coming soon</em>, for agents that run inside WSL.</p></div>
+  </div>
   <p class="soft">You need the Xcode command line tools on the Mac, ssh to the other machine with a key, and that machine added to Herdr with <code>hc machine add spark</code>.</p>
   <ol class="setup">
     <li><div><h3>Install it on your Mac</h3>
