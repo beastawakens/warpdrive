@@ -4,6 +4,7 @@
 # WARPDRIVE_NO_RELOAD=1 (set by warpdrive update) installs the files only and leaves launchd alone:
 # the app that started the update may be running us. The app restarts itself after its own update;
 # warpdrive update restarts it after one run from a terminal.
+# On Linux it installs the CLI, then linux/install.sh or, inside WSL, windows/install.sh installs the lid watcher.
 # --no-build installs an app that app/build.sh already built (warpdrive update builds before it takes its lock).
 set -e
 here="$(cd "$(dirname "$0")" && pwd)"
@@ -15,6 +16,24 @@ old="$HOME/Library/LaunchAgents/dev.warpdrive.lidwatch.plist"
 domain="gui/$(id -u)"
 reload=yes
 [ "${WARPDRIVE_NO_RELOAD:-}" = 1 ] && reload=
+
+if [ "$(uname)" != Darwin ]; then
+  part=linux
+  case "$(uname -r)" in *[Mm]icrosoft*) part=windows ;; esac
+  if [ "${1:-}" = "--uninstall" ]; then
+    sh "$here/$part/install.sh" --uninstall
+    rm -f "$bin/warpdrive"
+    rm -rf "$HOME/.local/share/warpdrive/herdr"
+    echo "removed warpdrive and its lid watcher (config and state in ~/.config/warpdrive and ~/.local/state/warpdrive kept)"
+    exit 0
+  fi
+  mkdir -p "$bin" "$mod"
+  install -m 755 "$here/warpdrive" "$bin/warpdrive"
+  install -m 644 "$here/herdr/warpdrive/main.js" "$here/herdr/warpdrive/mod.json" "$mod/"
+  echo "installed warpdrive to $bin"
+  [ "${1:-}" = "--no-build" ] && shift
+  exec sh "$here/$part/install.sh" "$@"
+fi
 
 remove_old() {
   launchctl bootout "$domain" "$old" 2>/dev/null || true   # no-op when not loaded

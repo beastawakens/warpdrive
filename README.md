@@ -15,7 +15,7 @@ Shut your MacBook in the middle of a task. Your running Claude Code and Codex se
 
 The other machine can be a DGX Spark, a Mac mini or a VPS. A move in the middle of a task took about 5 seconds, measured from one Mac to a DGX Spark over Tailscale.
 
-Today the laptop has to be a Mac. Linux laptops are coming soon, and so are Windows laptops, for agents running inside WSL.
+The laptop can also run Linux, or Windows with WSL, as a preview: nobody has tried either on a real laptop yet. See [Linux and Windows laptops](#linux-and-windows-laptops-preview).
 
 [Quick start](#quick-start) · [What it does](#what-it-does) · [What runs where](#what-runs-where) · [Set up](#set-up) · [Commands](#commands) · [Website](https://beastawakens.github.io/warpdrive/)
 
@@ -116,8 +116,8 @@ The new terminal opens first, and the old agent stops only when it is ready. Rea
 | | Laptop you close | Machine that takes over |
 | --- | --- | --- |
 | macOS | Yes | Yes, such as a Mac mini |
-| Linux | Coming soon | Yes, such as a DGX Spark or a VPS |
-| Windows | Coming soon, for agents running inside WSL | No |
+| Linux | [Preview](#linux-and-windows-laptops-preview) | Yes, such as a DGX Spark or a VPS |
+| Windows | [Preview](#linux-and-windows-laptops-preview), for agents running inside WSL | No |
 
 It works with Claude Code and Codex, in 3 terminal apps on the Mac:
 
@@ -243,6 +243,64 @@ The app watches the lid and puts a menu in the menu bar. It shows how many sessi
 
 </details>
 
+### Linux and Windows laptops (preview)
+
+Nobody has closed the lid of a real Linux or Windows laptop on this yet. Check that yours goes to sleep before you put it in a bag.
+
+There is no menu, right-click move or Homebrew package: use the command line. cmux and Rex work only on a Mac. There is no Keychain either, so `setup-remote` cannot copy the tokens you name in `keychain_token`. It says where to save each one on the remote.
+
+`install.sh` puts `warpdrive` in `~/.local/bin` and starts a lid watcher. When you close the lid, sessions move for 28 seconds at most, then the laptop does what your own lid setting says. Only closing the lid moves sessions: sleep from a menu or an idle timeout does not, because the system gives programs too little time. Run `warpdrive go` first.
+
+`warpdrive doctor` checks the lid watcher. `./install.sh --uninstall` removes everything but your config and state.
+
+#### Linux
+
+You need systemd, Python 3.9 or later, git, rsync, ssh access to the remote and herdr-core.
+
+```sh
+git clone https://github.com/beastawakens/warpdrive && cd warpdrive && ./install.sh
+```
+
+The curl installer works too. Then set up as on a Mac: `init`, `setup-remote`, `sync-config`, `doctor`.
+
+The lid watcher is a systemd user service. It holds off sleep while sessions move, then lets go, and systemd does what `HandleLidSwitch` in `logind.conf` says, which is suspend unless you changed it. If the service crashes, hangs, stops or is removed, the lid goes back to that too. For a hang that takes up to a minute.
+
+Know these limits:
+
+- Some desktops handle the lid themselves and suspend at once. We expect KDE Plasma to, but have not tried it. Closing the lid then moves nothing, and `warpdrive doctor` tells you.
+- The screen may not lock until the laptop sleeps, up to 28 seconds after you close the lid. If you are walking away from it, lock the screen first.
+- systemd lets only someone logged in at the laptop itself hold the lid, not someone logged in over ssh.
+
+`journalctl --user -u warpdrive` shows what the service did. `systemctl --user stop warpdrive` stops it until you next log in.
+
+#### Windows, inside WSL
+
+This moves agents that run inside WSL, not ones in PowerShell or the Windows apps.
+
+1. In your WSL distribution, install Python 3.9 or later, git, rsync, an ssh client, your agents and herdr-core. Work in the WSL file system, not under `/mnt/c`.
+2. Set up ssh inside WSL. It does not use your Windows keys: make a key with `ssh-keygen`, copy it with `ssh-copy-id spark`, and check that `ssh spark true` works without a prompt. If the key has a passphrase, start its agent from your login profile (`~/.profile`, `~/.bash_profile` or `~/.zprofile`), because the lid helper reads that and not `~/.bashrc`.
+3. Stop WSL from shutting down while agents run in the background. By default it stops a distribution about 15 seconds after its last window closes, systemd services included. Run this in PowerShell, then restart WSL with `wsl --shutdown`. If your `.wslconfig` already has a `[general]` section, add the second line to it by hand instead.
+
+   ```powershell
+   Add-Content "$env:USERPROFILE\.wslconfig" "[general]`ninstanceIdleTimeout=-1"
+   ```
+
+4. In a WSL terminal, clone this repo and run `./install.sh`. It asks before it changes what closing the lid does. `./install.sh --yes` agrees without asking.
+5. Run `hc machine add spark` and `warpdrive init --remote spark --hc-machine spark`, then carry on as for a Mac. Your home is `/home/you`, so use that in `path_map`.
+
+Windows does not wait for a move before it sleeps. So the helper sets "When I close the lid" to "Do nothing" while it runs, moves your sessions, then does what you had chosen: sleep, hibernate, shut down or nothing. It waits 28 seconds at most. What to know:
+
+- Windows shows "Do nothing" while the helper runs. If you pick something else there, the helper takes that as your new choice within 10 seconds. It cannot see you pick "Do nothing": to choose that, uninstall, set it, and install again.
+- Your own setting comes back when you sign out, shut down or uninstall. If the helper crashes, Windows starts it again within about a minute, and it finishes a lid close it missed. Closing the lid does nothing, and the laptop stays awake, if the helper hangs or cannot start again, and after a power cut until you next sign in.
+- If the laptop does not go to sleep, the helper tries again every minute while the lid is shut. From the third try it hibernates if it can.
+- If you shut the lid plugged in and then unplug, the helper applies your battery setting within about 10 seconds, even with an external display. It moves your sessions first.
+- It changes the power plan in use, and follows you when you switch to another.
+- If your organisation sets the lid action by group policy, the helper does not install. An organisation that blocks unsigned programs or PowerShell scripts blocks it too.
+- With an external display attached, closing the lid moves nothing only when your lid setting is "Do nothing". With any other setting the laptop sleeps, so the sessions move.
+- Only one Windows user at a time can run the helper.
+
+The helper's log is `%LOCALAPPDATA%\warpdrive\lid.log` in Windows. `./install.sh --uninstall` also puts your lid setting back.
+
 ### A DGX Spark or other Linux machine where you have sudo
 
 Keep paths the same on both machines, which is what `init` sets up. This is the simplest option: session folders, hooks and plugin paths keep working without any rewriting.
@@ -286,7 +344,7 @@ To convert a config, rename `remote` to `remotes` and put its object in a list, 
 
 When the lid closes, warpdrive hands all the sessions to the first machine that is ready. It skips one Herdr says needs a login or cannot be reached, asks the rest over ssh at the same time, and uses the first in your order that answers within 8 seconds and runs (or can be given) this version of warpdrive. To pick a machine yourself, use `warpdrive go --to NAME` or "Move to NAME" in the menu. Opening the lid brings sessions back from every machine; one that cannot be reached does not hold up the others.
 
-The Mac holds off sleep for 28 seconds at most while sessions move. Before it interrupts anyone, a lid close works out how long the move will take: how much of each session's files the machine still lacks, at the slowest of the last 3 speeds measured to it. If it will not finish in time, every session stays on the Mac, keeps its turn and carries on when the Mac wakes, and warpdrive sends one notification, such as "reviews stays here: copying about 9.2 MB to spark would take about 41 s, but the Mac sleeps in 27 s; move it by hand before closing the lid". Moves from the menu or the command line always go ahead. Over a slow link (under 20 MB a second at the last move), warpdrive compresses what it copies.
+The Mac holds off sleep for 28 seconds at most while sessions move. Before it interrupts anyone, a lid close works out how long the move will take: how much of each session's files the machine still lacks, at the slowest of the last 3 speeds measured to it. If it will not finish in time, every session stays on the Mac, keeps its turn and carries on when the Mac wakes, and warpdrive sends one notification, such as "reviews stays here: copying about 9.2 MB to spark would take about 41 s, but this computer sleeps in 27 s; move it by hand before closing the lid". Moves from the menu or the command line always go ahead. Over a slow link (under 20 MB a second at the last move), warpdrive compresses what it copies.
 
 A repo or folder in use on one machine cannot go to another until its session comes back. When the lid closes, the machine that already has a session's repo goes first. If it is not ready, warpdrive leaves that session working on the Mac and tells you which machine has the repo.
 
@@ -455,7 +513,7 @@ The menu bar app checks for a new release 60 seconds after it starts and once a 
 <details>
 <summary>What an update checks and changes</summary>
 
-`warpdrive update` downloads the latest release from GitHub and checks it against the release's `SHA256SUMS` file. It refuses a download that does not match, a new script that does not run on your Python, and any older version. It downloads and builds before it takes warpdrive's lock, so a lid close does not wait for it. The app then restarts into the new version, whether you updated from the menu or the terminal. It also copies the new version to each remote it can reach. If that fails for one, `go` and `back` copy it before they next use the remote, because they check that the remote runs the same version as the Mac.
+`warpdrive update` downloads the latest release from GitHub and checks it against the release's `SHA256SUMS` file. It refuses a download that does not match, a new script that does not run on your Python, and any older version. It downloads and builds before it takes warpdrive's lock, so a lid close does not wait for it. The app, or the lid watcher on Linux or Windows, then restarts into the new version, whether you updated from the menu or the terminal. It also copies the new version to each remote it can reach. If that fails for one, `go` and `back` copy it before they next use the remote, because they check that the remote runs the same version as the Mac.
 
 After an update from the terminal, `warpdrive update` runs the launch check (`warpdrive doctor --launch`) on each remote it updated, so a new start-up prompt shows up now rather than in a move. A failed check does not undo the update: it prints what stopped the agent and the command to run again once you have fixed it. `--no-launch-check` skips it. An update from the menu skips it too, and the next `warpdrive doctor` runs it instead.
 
@@ -468,7 +526,7 @@ After an update from the terminal, `warpdrive update` runs the launch check (`wa
 | Command | What it does |
 | --- | --- |
 | `warpdrive init [--remote SSH] [--hc-machine NAME]` | Writes a starter config, then runs doctor. The first run needs `--remote`; `--hc-machine` defaults to the same name |
-| `warpdrive doctor [--remote NAME] [--launch\|--no-launch]` | Checks the Mac and each remote and prints a fix for each problem. `--launch` also starts each agent on each remote for a few seconds, as a move does, to catch a prompt that would stop a move. Plain doctor does this too when no check has passed yet, or when Claude, Codex or warpdrive has a new version since the last one that did. `--no-launch` never starts agents on the remote and only says when the check is due. |
+| `warpdrive doctor [--remote NAME] [--launch\|--no-launch]` | Checks this machine and each remote and prints a fix for each problem. `--launch` also starts each agent on each remote for a few seconds, as a move does, to catch a prompt that would stop a move. Plain doctor does this too when no check has passed yet, or when Claude, Codex or warpdrive has a new version since the last one that did. `--no-launch` never starts agents on the remote and only says when the check is due. |
 | `warpdrive setup-remote [--remote NAME]` | Installs warpdrive on each remote and sets up folders, shell aliases, env.sh and tokens |
 | `warpdrive sync-config [--account NAME] [--remote NAME]` | Copies agent settings, hooks, skills, commands, memory and one-off consents to each remote, and has it install the same plugins from their marketplaces |
 | `warpdrive go --all\|--space NAME\|TERMINAL... [--to NAME]` | Hands sessions over to the first remote that is ready, or the one `--to` names. `--space` takes every agent terminal in that Herdr space, cmux workspace or Rex session |

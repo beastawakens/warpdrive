@@ -56,3 +56,12 @@ jobs:
         run: |
           py=$(command -v python3)
           env PATH=/usr/bin:/bin make test PYTHON="$py"
+  windows:
+    # The lid helper for WSL, built by the compiler that ships with Windows. The runner has no lid and must stay awake,
+    # so this covers the build, the lid setting, the scheduled task and the uninstall, but no lid event or sleep.
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Build, install, run and uninstall the lid helper
+        shell: powershell  # Windows PowerShell 5.1, which the installer uses; pwsh is 7
+        run: tests\test_helper.ps1

@@ -9,7 +9,9 @@ version="${WARPDRIVE_VERSION:-}"
 
 die() { echo "warpdrive: $*" >&2; exit 1; }
 command -v curl >/dev/null 2>&1 || die "curl is required"
-command -v shasum >/dev/null 2>&1 || die "shasum is required"
+if command -v shasum >/dev/null 2>&1; then sha256="shasum -a 256"
+elif command -v sha256sum >/dev/null 2>&1; then sha256=sha256sum   # Linux without Perl
+else die "shasum or sha256sum is required"; fi
 
 if [ -z "$version" ]; then
   # /releases/latest redirects to /releases/tag/vX.Y.Z; no API token needed.
@@ -28,7 +30,7 @@ curl -fsSL -o "$tmp/SHA256SUMS" "$base/download/v$version/SHA256SUMS" || die "co
 
 # Check only the line for our tarball, so a longer SHA256SUMS does not matter.
 grep -F "  $name" "$tmp/SHA256SUMS" > "$tmp/sum" || die "SHA256SUMS has no entry for $name"
-(cd "$tmp" && shasum -a 256 -c sum >/dev/null) || die "checksum mismatch for $name; nothing installed"
+(cd "$tmp" && $sha256 -c sum >/dev/null) || die "checksum mismatch for $name; nothing installed"
 
 mkdir "$tmp/x"
 tar -xzf "$tmp/$name" -C "$tmp/x"

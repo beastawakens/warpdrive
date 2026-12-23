@@ -4,6 +4,18 @@ All notable changes to warpdrive are in this file. The format follows [Keep a Ch
 
 ## [Unreleased]
 
+## [0.21.0] - 2026-12-23
+
+### Added
+
+- The laptop can run Linux or Windows, as a preview: nobody has tried either on a real laptop yet. `install.sh` adds a lid watcher that hands sessions over when the lid closes and brings them back when it opens. `warpdrive doctor`, `warpdrive update` and notifications work there too. There is no menu. See "Linux and Windows laptops" in the README for what does not work.
+  - On Linux it is a systemd user service. It holds off sleep for 28 seconds at most, then leaves the lid to your systemd settings.
+  - On Windows it moves agents that run inside WSL. Its helper sets the Windows lid action to "Do nothing" while it runs, and does what you had chosen itself once the sessions have moved. It asks first, and puts your own setting back when it stops.
+
+### Changed
+
+- Messages say "this computer", "this machine" or "here" where they said "the Mac", and name the `warpdrive back` command instead of the menu, so they fit every laptop.
+
 ## [0.20.1] - 2026-12-23
 
 ### Fixed

@@ -9,7 +9,7 @@ This document is the spec. Code must match it; change the spec first if it is wr
 
 ## Words
 
-- local: the laptop (macOS). remote: one of the machines in `remotes` (Linux or macOS), tried in
+- local: the laptop (macOS, or as a preview Linux or Windows with WSL). remote: one of the machines in `remotes` (Linux or macOS), tried in
   order, each reachable by ssh and added to herdr-core as a machine (`hc machine add <name>`).
 - session: one agent conversation, identified by its id (Claude session id, Codex rollout id).
 - terminal: a herdr-core terminal (`hc ls --json`). Local addresses look like `t16`,
@@ -211,7 +211,7 @@ warpdrive list [--json]                              sessions away and agents he
 warpdrive history [--json] [--limit N]               recent session events, newest first, as JSON
 warpdrive pause | resume                             turn the lid trigger off or on
 warpdrive hold ID                                    runs in a local pane while the remote owns ID
-warpdrive lid closed|open [--external-display]       called by the WarpDrive app; applies config rules
+warpdrive lid closed|open [--external-display]       called by the WarpDrive app or a lid watcher; applies config rules
 warpdrive update [--check] [--json] [--yes] [--no-launch-check]
                                                      update to the latest release (below)
 warpdrive herdr-mod install|uninstall                copy the Herdr app mod into place, or remove it
@@ -335,8 +335,8 @@ its remote_cwd is the same: on spark ~/.claude is a link, so the transcripts sit
 A session not moved there before uses the mapped cwd, so under a link it counts as all new. A file there that is shorter
 counts only its missing tail, as session files only grow and rsync sends only the change. If the call fails,
 every file counts. If the batch does not fit, nobody is interrupted, nothing moves, go logs the estimate and
-sends one notice ("reviews stays here: copying about 9.2 MB to spark would take about 41 s, but the Mac sleeps in
-27 s; move it by hand before closing the lid"; past 90 s the time is in minutes), and the
+sends one notice ("reviews stays here: copying about 9.2 MB to spark would take about 41 s, but this computer
+sleeps in 27 s; move it by hand before closing the lid"; past 90 s the time is in minutes), and the
 lid close ends as one with nothing to move (exit 0, or 1 when sessions refused before the gate get their own
 "stays here" notice). The agents keep their turns and carry on when the Mac
 wakes. It is all or none: a batch that fits only in part would still interrupt agents it then could not move
@@ -562,7 +562,7 @@ longer in config fails with a message saying to add it back.
       - new baseline = {H2, B2, W2, I2}.
    d. Else (the Mac copy changed meanwhile): do not touch the working tree. Create branch
       `warpdrive/<id8>` (suffix -2, -3 if taken) pointing at W2 and notify:
-      "Mac copy changed while away; remote work is on branch warpdrive/<id8>". Baseline stays.
+      "the copy here changed while away; remote work is on branch warpdrive/<id8>". Baseline stays.
    e. Ignored, non-regenerable files: for each file in the manifest (or new on the remote,
       same filters) that the remote changed: if the local file is unchanged since the
       manifest, copy it into place; else write it beside as `<name>.warpdrive-<id8>` (or -2, -3
@@ -789,6 +789,99 @@ update", clears the update item and keeps running. The running process is still 
 `warpdrive`. `--now` fixes the clock (for example `2026-11-30T13:30:00+0000`) so the time away is the same on every run. In the dump, `>` marks a submenu, `[x]` a checkmark, `---` a separator, `#` a
 non-clickable line, and `->` the command a click runs. Clicking in the real menu bar is not tested.
 
+## Linux lid watcher
+
+A preview: it has run in a container with systemd 257 and a made-up lid, not on a real laptop.
+
+`linux/lidwatch.py` is the Linux half of what the app does with the lid. There is no menu. `linux/install.sh` copies it to
+`~/.local/share/warpdrive/lidwatch.py` and starts it as the systemd user service `warpdrive.service`.
+
+- It holds logind's `block` lock on `handle-lid-switch`, by running `systemd-inhibit` as a child that ends when its stdin
+  closes. So the lock goes when the watcher crashes, stops or is removed. `WatchdogSec` kills a watcher that hangs for
+  60 s.
+- It reads `LidClosed` and the `HandleLidSwitch*` settings with one `busctl get-property` every 2 s (about 3 ms of CPU).
+  logind 257 signals a change of `LidClosed`, but older versions may not.
+- On close it runs `warpdrive lid closed`. When that ends, or after 28 s (`LID_HOLD`), it lets go of the lock. logind then
+  looks at the lid again and does what the user set. The watcher never puts the machine to sleep, and does not take the
+  lock again until the lid opens, because holding it would keep a shut laptop awake.
+- On open it takes the lock again and runs `warpdrive lid open`, with the app's retries (exit 3, every 60 s, 15 times).
+- One command at a time; the newest request replaces a waiting one. None starts while logind says `PreparingForSleep`.
+  Each runs through `systemd-run --user`, so it sees an ssh agent that started after the watcher, and a restart of the
+  watcher does not cut it short.
+- logind counts an external display as docked. Docked, and set to stay awake, the watcher passes `--external-display` and
+  keeps the lock while the lid is shut, so an undock can still hand over before the machine sleeps.
+- From its source, GNOME takes its own lid lock for 8 s after a monitor comes or goes. So when someone else holds the lid
+  lock, the watcher keeps its own and looks again for up to 10 s, then moves if the other lock has gone. That wait counts
+  towards the 28 s, and `--waited` tells `lid closed` how much has gone. Not tried on a real GNOME desktop.
+- A desktop that locks the screen as the machine suspends does so only after the watcher lets go, so a shut laptop can
+  stay unlocked for up to 28 s.
+- With `HandleLidSwitch=lock` it takes no lock: logind locks the screen only at the moment the lid shuts, so holding the
+  lid would leave the screen unlocked. Nothing sleeps then, so there is nothing to hold off.
+- Started with the lid shut, it moves nothing until the lid opens or an undock.
+- When someone else still holds the lid lock after that (a desktop that suspends by itself), or logind refuses it to us,
+  a close moves nothing: the machine is already going to sleep, and a move cut off half way is worse than none. polkit
+  gives the lock to a user with a session at the machine, active or not, and refuses one with only an ssh session or
+  none. The watcher asks again every 30 s.
+- If logind does not answer for 10 s it lets go. A restart of logind keeps the lock.
+- A sleep with no lid close hands nothing over. A `delay` lock lasts 5 s by default (`InhibitDelayMaxSec`), and network
+  managers may take the link down in that time.
+
+`lidwatch.py --check` prints what `doctor` reports as JSON, `[[good, what, fix], ...]`.
+
+## Windows lid helper (for WSL)
+
+A preview: no real laptop has run it yet. Windows owns the lid, and gives programs about 2 s before sleep
+([PBT_APMSUSPEND](https://learn.microsoft.com/en-us/windows/win32/power/pbt-apmsuspend)), so nothing inside WSL can hold
+a lid close for a move. `windows/` has a helper that runs in Windows. There is no tray menu.
+
+- `LidMachine.cs`: what to do and when. No Windows calls, so `tests/LidMachineTest.cs` runs it anywhere.
+- `WarpDriveLid.cs`: a hidden window that hears the lid, the lid setting, `wsl.exe`, and the ways to sleep.
+- `helper.ps1`: build, start, stop, status, notification and removal, run from WSL through `powershell.exe`.
+- `install.sh` asks and runs `helper.ps1`. `lid.sh` stays in WSL: it runs `warpdrive` through the login shell,
+  for its PATH and ssh agent.
+
+Windows PowerShell 5.1 builds it at install with `Add-Type`, which uses the C# 5 compiler that comes with Windows. So
+there is no toolchain to install, and a windowed program has no console to flash up, which a PowerShell script would.
+
+Lid events come from `GUID_LIDSWITCH_STATE_CHANGE`, which reports the current state first. On a close:
+
+1. Run `wsl.exe -d DISTRO -u USER --exec /bin/sh lid.sh lid closed`. Add `--external-display` only when one is active
+   and the user's lid setting is "do nothing": with any other setting the machine sleeps, so nothing can stay.
+2. When that ends, or 28 s after the close (`Hold`; `LID_HOLD` in warpdrive must match), do what the user's setting for
+   the power source in use says. An opened lid calls it off.
+3. Still awake a minute later: try again, every minute while the lid is shut, and hibernate from the third try on.
+
+If the power cable goes while the lid is shut and the user's battery setting is not "do nothing", that counts as a new
+close: the setting for mains may have left the laptop awake. The helper looks every 10 s.
+
+`SetSuspendState` sleeps an S3 machine. Modern Standby machines refuse it with error 50 and go to standby when the
+display turns off, so there the helper turns the display off (`SC_MONITORPOWER`). A dark display is no proof of standby,
+as shutting the lid may darken it. So on battery only a gap in the helper's own ticks counts as sleep, because Windows
+[freezes programs in standby](https://learn.microsoft.com/en-us/windows-hardware/design/device-experiences/prepare-software-for-modern-standby);
+plugged in, where that can take longer, a dark display is enough. On an open it runs `lid open`, and retries on exit 3
+as the app does. Only one lid command runs at a time, and none starts within 30 s of going to sleep.
+A sleep with no lid close moves nothing, because 2 s is too short.
+
+The lid setting is the dangerous part: "do nothing" with no helper is a laptop awake in a bag.
+
+- The helper changes it only after Windows has reported a lid, and only if the user may suspend the machine and no group
+  policy sets it. It first writes the user's values, plugged in and on battery, through to the disk
+  (`%LOCALAPPDATA%\warpdrive\lid-action.txt`).
+- It restores them on stop, sign-out, shutdown, uninstall and an error, but never over a newer choice. Windows then does
+  nothing about a lid that is already shut, so a helper that stops part way through a close hibernates the laptop, or
+  sleeps it, as it goes. An update does the same.
+- Every 10 s it checks. If the power plan changed, it restores the old plan and takes the new one, so only one plan is
+  ever changed. If the user picked something else in Windows, that becomes the value to restore.
+- A scheduled task starts it every minute, ignored while it runs. That is both the start at sign-in and the restart after
+  a crash. A helper that finds the values or a `lid-closed` file left behind, and the lid shut with no external display,
+  finishes that close: it moves the sessions and sleeps.
+- What is left: up to a minute after a crash, a helper that cannot start again, one that hangs, and the time between a
+  power cut and the next sign-in. The lid does nothing then.
+
+`WARPDRIVE_NO_RELOAD=1` builds the new program beside the running one, which Windows lets us rename but not replace.
+If that fails, install.sh warns and exits 0, so `warpdrive update` still updates the remotes. The old helper stays.
+Before a release, check on a real Modern Standby laptop, on battery, that a shut lid leads to standby.
+
 ## Herdr mod
 
 `herdr/warpdrive/` (`main.js`, `mod.json`) is a mod for the Herdr app (herdr-app 0.1.18): a dialog that
@@ -908,7 +1001,8 @@ remote lacks.
 7. Still under the lock, restart the app: the app sets `WARPDRIVE_FROM_APP=1` when it runs
    `update --yes`, and restarts itself after its own update (exit 75, above). Without that
    variable (an update from a terminal), when `launchctl print gui/UID/dev.warpdrive.app` finds
-   the job, run `launchctl kickstart -k` on it, so the old app does not keep running.
+   the job, run `launchctl kickstart -k` on it, so the old app does not keep running. On Linux, run `systemctl --user
+   try-restart warpdrive.service`. In WSL, restart the Windows lid helper, if it is installed.
 8. Print `updated warpdrive X to Y`.
 9. Unless `--no-launch-check` is given or the app ran the update, run the launch check on each remote
    step 6 updated: `doctor --launch --remote NAME` with this Python and the new script from the temp
@@ -927,7 +1021,9 @@ Checks and prints a fix for each failure: config valid; hc present, machine conn
 works non-interactively; remote warpdrive version equals local; mapped home writable;
 remote claude/codex versions vs local (warn on skew); each remote account logged in
 (`claude auth status` with CLAUDE_CONFIG_DIR) and which email; lid sensor readable;
-launchd agent loaded; missing remote programs; an installed Herdr mod that differs from this script's (a warning).
+launchd agent loaded (on Linux: a lid switch exists, the lid watcher runs and holds the lid lock, and nothing else
+handles the lid; in WSL: the Windows lid helper is installed, runs and holds the lid setting); missing remote programs;
+an installed Herdr mod that differs from this script's (a warning).
 Plain doctor runs the launch check below on a remote whose warpdrive matches when there has been no clean
 check yet, or when the remote's claude or codex version or this warpdrive's version differs from the last
 clean check in `launch.json`; new start-up prompts come with new versions, and Claude Code updates itself.
@@ -1062,13 +1158,18 @@ reads the first remote puts files in the wrong place. Cover slug, path mapping, 
 (modified, staged, untracked, deleted, renamed, binary, executable bit, ignored untouched,
 unborn HEAD, detached HEAD, linked worktree), back fast-forward and back conflict branch,
 plain-dir return with conflicts, state locking. `tests/test_install.py` runs the real `install.sh`
-against a temp HOME with a fake `launchctl` and a fake app build. `make test` runs them all.
+against a temp HOME with fake `launchctl` and `systemctl` programs and a fake app build, and
+`tests/test_windows_install.py` runs `windows/install.sh` with a fake `powershell.exe`. `tests/test_lidwatch.py` drives the
+Linux lid watcher with fake `busctl`, `systemd-inhibit` and `systemd-run` programs, so it runs on a Mac too.
+`tests/test_get.py` runs `scripts/get.sh` against a release in a temp folder. `make test` runs them all.
+`tests/test_helper.ps1` builds and runs the Windows lid helper on a real Windows; only CI runs it, and a CI machine has
+no lid and is never put to sleep.
 
 ## Releases
 
 The version is `VERSION` in the `warpdrive` script, and `app/build.sh` reads it. Semver: major for incompatible changes to config, state files or the command line; minor for features; patch for fixes. Tags are `vX.Y.Z`. [RELEASING.md](RELEASING.md) has the steps.
 
-Each release has `warpdrive-X.Y.Z.tar.gz` (one top folder, `warpdrive-X.Y.Z/`, holding `warpdrive`, `app/`, `herdr/warpdrive/` (the mod's `main.js` and `mod.json` only), `launchd/`, `install.sh`, `LICENSE.md`, `README.md` and `CHANGELOG.md`) and `SHA256SUMS`. `scripts/build-tarball.sh` makes both.
+Each release has `warpdrive-X.Y.Z.tar.gz` (one top folder, `warpdrive-X.Y.Z/`, holding `warpdrive`, `app/`, `herdr/warpdrive/` (the mod's `main.js` and `mod.json` only), `launchd/`, `linux/`, `windows/`, `install.sh`, `LICENSE.md`, `README.md` and `CHANGELOG.md`) and `SHA256SUMS`. `scripts/build-tarball.sh` makes both.
 
 Three ways in, one way out of date:
 
@@ -1076,4 +1177,4 @@ Three ways in, one way out of date:
 - `scripts/get.sh`, served as `https://beastawakens.github.io/warpdrive/install.sh`: finds the latest release from the `/releases/latest` redirect (no API token), downloads the tarball and `SHA256SUMS`, refuses on a hash mismatch, unpacks to `~/.local/share/warpdrive/X.Y.Z` and runs `install.sh`. `WARPDRIVE_VERSION` pins a version. `WARPDRIVE_RELEASES_URL` replaces the releases URL, for tests only.
 - From source: `./install.sh`.
 
-Workflows in `.github/workflows/`: `ci.yml` runs the tests on macOS (system Python 3.9; on the owner's Mac through a self-hosted runner, or a GitHub-hosted one for pull requests from forks) and Ubuntu (Python 3.10 and 3.12), runs them again on Ubuntu with a bare `PATH=/usr/bin:/bin`, and on macOS builds the app, dumps the menu for each fixture, and installs the release tarball in the formula's order (build the app, then move the script). `release.yml` runs only on a strict `vX.Y.Z` tag (a pre-release tag such as `v0.2.0-rc.1` would become the latest release, which nothing can install): tests on Python 3.9 and 3.12, check that the tag, `VERSION` and a `CHANGELOG.md` section agree, build, create the GitHub release, and update the tap when the `TAP_TOKEN` secret exists. `agent-canary.yml` runs weekly and fails when the latest Codex or Claude Code lacks a flag warpdrive launches them with. `pages.yml` deploys `site/` plus `scripts/get.sh` as `install.sh` to GitHub Pages. Actions are pinned to commit SHAs, and Dependabot keeps them current.
+Workflows in `.github/workflows/`: `ci.yml` runs the tests on macOS (system Python 3.9; on the owner's Mac through a self-hosted runner, or a GitHub-hosted one for pull requests from forks) and Ubuntu (Python 3.10 and 3.12), runs them again on Ubuntu with a bare `PATH=/usr/bin:/bin`, and on macOS builds the app, dumps the menu for each fixture, and installs the release tarball in the formula's order (build the app, then move the script). On Windows it runs `tests/test_helper.ps1`. `release.yml` runs only on a strict `vX.Y.Z` tag (a pre-release tag such as `v0.2.0-rc.1` would become the latest release, which nothing can install): tests on Python 3.9 and 3.12, check that the tag, `VERSION` and a `CHANGELOG.md` section agree, build, create the GitHub release, and update the tap when the `TAP_TOKEN` secret exists. `agent-canary.yml` runs weekly and fails when the latest Codex or Claude Code lacks a flag warpdrive launches them with. `pages.yml` deploys `site/` plus `scripts/get.sh` as `install.sh` to GitHub Pages. Actions are pinned to commit SHAs, and Dependabot keeps them current.
