@@ -806,13 +806,18 @@ A preview: it has run in a container with systemd 257 and a made-up lid, not on 
   watcher does not cut it short.
 - logind counts an external display as docked. Docked, and set to stay awake, the watcher passes `--external-display` and
   keeps the lock while the lid is shut, so an undock can still hand over before the machine sleeps.
+- From its source, GNOME takes its own lid lock for 8 s after a monitor comes or goes. So when someone else holds the lid
+  lock, the watcher keeps its own and looks again for up to 10 s, then moves if the other lock has gone. That wait counts
+  towards the 28 s, and `--waited` tells `lid closed` how much has gone. Not tried on a real GNOME desktop.
+- A desktop that locks the screen as the machine suspends does so only after the watcher lets go, so a shut laptop can
+  stay unlocked for up to 28 s.
 - With `HandleLidSwitch=lock` it takes no lock: logind locks the screen only at the moment the lid shuts, so holding the
   lid would leave the screen unlocked. Nothing sleeps then, so there is nothing to hold off.
 - Started with the lid shut, it moves nothing until the lid opens or an undock.
-- When someone else holds the lid lock (a desktop that suspends by itself) or logind refuses it to us, a close moves
-  nothing: the machine is already going to sleep, and a move cut off half way is worse than none. polkit gives the lock
-  to a user with a session at the machine, active or not, and refuses one with only an ssh session or none. The watcher
-  asks again every 30 s.
+- When someone else still holds the lid lock after that (a desktop that suspends by itself), or logind refuses it to us,
+  a close moves nothing: the machine is already going to sleep, and a move cut off half way is worse than none. polkit
+  gives the lock to a user with a session at the machine, active or not, and refuses one with only an ssh session or
+  none. The watcher asks again every 30 s.
 - If logind does not answer for 10 s it lets go. A restart of logind keeps the lock.
 - A sleep with no lid close hands nothing over. A `delay` lock lasts 5 s by default (`InhibitDelayMaxSec`), and network
   managers may take the link down in that time.

@@ -5613,10 +5613,12 @@ def main(argv=None):
     sp = cmd('hold', lambda a: hold(load_config(), a.id, moved=a.moved), 'run in the local pane while the remote owns ID')
     sp.add_argument('id')
     sp.add_argument('--moved', action='store_true', help=argparse.SUPPRESS)  # move types it
-    sp = cmd('lid', lambda a: lid(load_config(), a.state, a.external_display, started=started), 'called by lidwatch',
-             lock=True)
+    sp = cmd('lid', lambda a: lid(load_config(), a.state, a.external_display, started=started - a.waited),
+             'called by lidwatch', lock=True)
     sp.add_argument('state', choices=['closed', 'open'])
     sp.add_argument('--external-display', action='store_true')
+    # Seconds of LID_HOLD gone before this ran: the Linux lid watcher may wait for the desktop first.
+    sp.add_argument('--waited', type=float, default=0, help=argparse.SUPPRESS)
 
     rp = sub.add_parser('remote', help='runs on the remote').add_subparsers(dest='rcmd', metavar='SUBCOMMAND')
     rp.required = True

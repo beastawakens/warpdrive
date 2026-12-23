@@ -208,9 +208,61 @@ class LidWatchTests(unittest.TestCase):
         self.locks('warpdrive', 'PowerDevil')
         self.tick()
         self.tick(shut=True)
+        self.assertTrue(self.w.lock.held(), 'it may let go soon')
+        self.now += lw.DESKTOP_WAIT - lw.POLL
+        self.tick(shut=True)
         self.assertEqual(self.calls(), [])
         self.assertIn('PowerDevil handles the lid', self.out.getvalue())
         self.assertFalse(self.w.lock.held())
+
+    def test_a_desktop_that_holds_the_lid_for_a_while_after_an_undock(self):
+        for shut_first in (False, True):
+            with self.subTest(shut_first=shut_first):
+                self.drop('calls')
+                self.drop('exit')
+                self.out.truncate(0)
+                self.locks('warpdrive', 'gnome')
+                self.w = lw.Watcher()
+                self.tick(docked=True)
+                if shut_first:
+                    self.tick(shut=True, docked=True)
+                    self.finish(0)
+                    self.tick(shut=True, docked=True)
+                    self.drop('exit')
+                else:
+                    self.tick()
+                before = self.calls()
+                for _ in range(4):
+                    self.tick(shut=True)
+                self.assertEqual(self.calls(), before)
+                self.assertTrue(self.w.lock.held(), 'the machine must stay awake during the wait')
+                self.locks('warpdrive')
+                self.tick(shut=True)
+                self.assertEqual(self.calls(), before + ['lid closed --waited=8'])
+                self.now += lw.HOLD - 8 - 2 * lw.POLL
+                self.tick(shut=True)
+                self.assertTrue(self.w.lock.held())
+                self.tick(shut=True)
+                self.assertFalse(self.w.lock.held(), 'the wait counts towards the limit')
+                self.stop()
+
+    def test_a_lid_opened_or_docked_during_the_wait_starts_it_afresh(self):
+        self.locks('warpdrive', 'gnome')
+        self.tick()
+        self.tick(shut=True)
+        self.tick(shut=True, docked=True)
+        self.now += lw.DESKTOP_WAIT
+        self.tick(shut=True)
+        self.assertTrue(self.w.lock.held())
+        self.tick()
+        self.assertEqual(self.calls(), ['lid open'])
+        self.now += lw.DESKTOP_WAIT
+        self.tick(shut=True)
+        self.assertTrue(self.w.lock.held())
+
+    def test_check_without_systemd_says_so(self):
+        with mock.patch.dict(os.environ, {'PATH': self.tmp}):
+            self.assertEqual([row[:2] for row in lw.check()], [[False, 'this machine runs systemd']])
 
     def test_started_with_the_lid_shut(self):
         self.tick(shut=True)

@@ -9,6 +9,7 @@ import glob
 import json
 import os
 import select
+import shutil
 import socket
 import subprocess
 import sys
@@ -18,6 +19,7 @@ POLL = 2  # seconds between looks at the lid; older versions of logind do not si
 HOLD = 28  # seconds the lid lock outlasts a lid close at most: keep equal to LID_HOLD in warpdrive
 BLIND = 10  # seconds logind may fail to answer (it restarts on an update) before we let go of the lock
 REFUSED_WAIT = 30  # seconds before asking again for a lock logind refused
+DESKTOP_WAIT = 10  # seconds a desktop may hold the lid too before we leave it to it: GNOME does for 8 s after an undock
 RETRY, RETRIES = 60, 15  # lid open exits 3 while the remote cannot be reached
 WARPDRIVE = os.path.expanduser('~/.local/bin/warpdrive')
 MANAGER = ['org.freedesktop.login1', '/org/freedesktop/login1', 'org.freedesktop.login1.Manager']
@@ -110,6 +112,7 @@ class Watcher:
         self.seen, self.last = time.monotonic(), None  # logind's last answer
         self.shut = None
         self.handed = False  # we are done with this lid close, so the lock stays free until the lid opens
+        self.since = None  # when logind would first have put the machine to sleep for this lid close
         self.deadline = 0
         self.child = self.action = None  # never two lid commands at once; a newer request replaces a waiting one
         self.pending = None
@@ -126,6 +129,8 @@ class Watcher:
             return
         shut, asleep, action = p['LidClosed'], p['PreparingForSleep'], lid_action(p)
         sleeps = action not in ('ignore', 'lock')
+        if not (shut and sleeps):
+            self.since = None
         if self.shut is None:
             # Started with the lid shut, after a crash say: logind may be putting the machine to sleep right now.
             self.handed = shut and sleeps
@@ -156,7 +161,12 @@ class Watcher:
             log('lid closed, docked or with an external display')
             self.pending = ['closed', '--external-display']  # handed stays False: an undock may still sleep
             return
+        if sleeps:
+            self.since = self.since or now
         others = [who for who, _ in lid_locks() or [] if who != 'warpdrive']
+        if sleeps and others and self.lock.held() and now - self.since < DESKTOP_WAIT:
+            self.pending = None
+            return  # handed stays False, so the next tick looks again
         if sleeps and (others or not self.lock.held()):
             # The machine is going to sleep already, and a move cut off half way is worse than none.
             log('lid closed, but nothing moves: ' + (f'{", ".join(others)} handles the lid' if others else
@@ -164,7 +174,7 @@ class Watcher:
             self.handed, self.deadline, self.pending = True, now, None
             return
         log('lid closed')
-        self.handed, self.deadline, self.pending = True, now + HOLD, ['closed']
+        self.handed, self.deadline, self.pending = True, (self.since or now) + HOLD, ['closed']
 
     def pump(self, now, asleep):
         if self.child:
@@ -184,6 +194,8 @@ class Watcher:
         if self.pending:
             args, self.pending = self.pending, None
             self.action = args[0]
+            if self.action == 'closed' and self.since and now > self.since:
+                args.append(f'--waited={now - self.since:.0f}')  # the move has that much less time
             log('run: warpdrive lid ' + ' '.join(args))
             # In a unit of its own it gets the session's environment as it is now, with an ssh agent that started
             # after us, and a restart of this service does not cut a move short.
@@ -209,6 +221,8 @@ def has_lid(sys_input='/sys/class/input'):
 
 
 def check():
+    if not shutil.which('systemctl'):
+        return [[False, 'this machine runs systemd', 'the lid watcher needs it; use warpdrive go and warpdrive back']]
     rows = [[has_lid(), 'this machine has a lid switch', 'without one, use warpdrive go and warpdrive back']]
     running = subprocess.run(['systemctl', '--user', 'is-active', '--quiet', 'warpdrive.service']).returncode == 0
     rows.append([running, 'lid watcher running', 'systemctl --user enable --now warpdrive.service, or see why not: '

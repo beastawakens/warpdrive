@@ -110,6 +110,7 @@ Know these limits:
 
 - Suspending from a menu, or when idle, moves nothing. systemd gives programs 5 seconds by default, which is too short. Run `warpdrive go` first.
 - Some desktops handle the lid themselves and suspend at once. We expect KDE Plasma to, but have not tried it. Closing the lid then moves nothing, and `warpdrive doctor` tells you.
+- The screen may not lock until the laptop sleeps, up to 28 seconds after you close the lid. If you are walking away from it, lock the screen first.
 - systemd lets only someone logged in at the laptop itself hold the lid, not someone logged in over ssh.
 - There is no Keychain, so `setup-remote` cannot copy the tokens you name in `keychain_token`. It says where to save each one on the remote.
 

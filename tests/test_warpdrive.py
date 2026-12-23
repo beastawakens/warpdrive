@@ -1219,6 +1219,12 @@ class PlacementTests(Base):
         rc, notes = self.lid_close()
         self.assertEqual(wd.load_session(SID)['owner'], 'remote')
 
+    def test_lid_takes_the_time_the_watcher_waited_off_the_budget(self):
+        with mock.patch.object(wd, 'lid', return_value=0) as lid, mock.patch.object(wd, 'load_config'):
+            t0 = time.time()
+            self.assertEqual(wd.main(['lid', 'closed', '--waited=8']), 0)
+        self.assertAlmostEqual(lid.call_args.kwargs['started'], t0 - 8, delta=2)
+
     def test_lid_gate_uses_the_overheads_measured_on_the_remote(self):
         self.big_session(mb=0)
         wd.save_session(dict(id=SID, owner='local', history=[], repos=['/a', '/b', '/c', '/d', '/e']))
