@@ -1,0 +1,12 @@
+[Unit]
+Description=warpdrive lid watcher
+
+[Service]
+ExecStart=/usr/bin/env python3 %h/.local/share/warpdrive/lidwatch.py
+Restart=on-failure
+RestartSec=5
+WatchdogSec=60
+SyslogIdentifier=warpdrive
+
+[Install]
+WantedBy=default.target

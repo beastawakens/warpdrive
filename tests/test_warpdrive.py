@@ -709,7 +709,7 @@ class SnapshotTests(Base):
         before = fingerprint(root)
         msgs = wd.back_repo(self.cfg, self.remote, root, entry, 'abcd1234')
         self.assertIn('warpdrive/abcd1234', msgs[0])
-        self.assertIn('Mac copy changed', msgs[0])
+        self.assertIn('the copy here changed', msgs[0])
         self.assertEqual(fingerprint(root), before, 'the working tree, index and HEAD are untouched')
         self.assertEqual(entry['baseline'], base)
         self.assertEqual(g(root, 'show', 'warpdrive/abcd1234:a.txt'), 'remote edit of a\n')
@@ -902,7 +902,7 @@ class SnapshotTests(Base):
         g(root, 'add', 'b.txt')
         write(os.path.join(root, 'b.txt'), 'two\n')  # the file is back as it was; only the index differs
         msgs = wd.back_repo(self.cfg, self.remote, root, entry, 'abcd1234')
-        self.assertTrue(any('Mac copy changed' in m for m in msgs), msgs)
+        self.assertTrue(any('the copy here changed' in m for m in msgs), msgs)
         self.assertIn('staged here', g(root, 'diff', '--cached'))
 
     def test_baselines_are_pinned_per_worktree(self):
@@ -1169,7 +1169,7 @@ class PlacementTests(Base):
         self.assertEqual(rc, 0)
         self.assertEqual(len(notes), 1)
         self.assertRegex(notes[0], r'^reviews stays here: copying about 2\.0 MB to spark would take about \d+ s, '
-                                   r'but the Mac sleeps in \d+ s; move it by hand before closing the lid$')
+                                   r'but the laptop sleeps in \d+ s; move it by hand before closing the lid$')
         self.assertFalse([c for c in self.hc.calls if c[0] in ('interrupt', 'run', 'send')])
         self.assertIsNone(agent.poll())
         self.assertIsNone(wd.load_session(SID))
@@ -1219,6 +1219,12 @@ class PlacementTests(Base):
         rc, notes = self.lid_close()
         self.assertEqual(wd.load_session(SID)['owner'], 'remote')
 
+    def test_lid_takes_the_time_the_watcher_waited_off_the_budget(self):
+        with mock.patch.object(wd, 'lid', return_value=0) as lid, mock.patch.object(wd, 'load_config'):
+            t0 = time.time()
+            self.assertEqual(wd.main(['lid', 'closed', '--waited=8']), 0)
+        self.assertAlmostEqual(lid.call_args.kwargs['started'], t0 - 8, delta=2)
+
     def test_lid_gate_uses_the_overheads_measured_on_the_remote(self):
         self.big_session(mb=0)
         wd.save_session(dict(id=SID, owner='local', history=[], repos=['/a', '/b', '/c', '/d', '/e']))
@@ -1237,7 +1243,7 @@ class PlacementTests(Base):
         rc, notes = self.lid_close()  # 9 + 6.5 + 5 to settle + 200 s: minutes, not seconds
         self.assertEqual(len(notes), 1)
         self.assertRegex(notes[0], r'^reviews stays here: copying about 2\.0 MB to spark would take about 4 min, '
-                                   r'but the Mac sleeps in 2\d s; move it by hand before closing the lid$')
+                                   r'but the laptop sleeps in 2\d s; move it by hand before closing the lid$')
         self.assertFalse([c for c in self.hc.calls if c[0] == 'interrupt'])
 
     def test_a_slow_measured_move_does_not_close_the_lid_gate(self):
@@ -1759,6 +1765,27 @@ class EndToEndTests(Base):
                 wd.doctor(self.cfg, hc=self.hc)
                 self.assertEqual(probe.call_count, 5)
         self.assertNotIn('hint:', sys.stdout.getvalue())
+
+    def test_doctor_on_linux_reports_what_the_lid_watcher_says(self):
+        self.cfg['remotes'][0]['ssh'] = 'spark'  # with a "local" remote doctor skips this machine's checks
+        with mock.patch.object(wd, 'doctor_remote', return_value=None), \
+                mock.patch.object(wd, 'host_kind', return_value='linux'), mock.patch.object(wd.sys, 'platform', 'linux'):
+            wd.doctor(self.cfg, hc=mock.MagicMock())
+            self.assertIn('warn  lid watcher installed\n      fix: run ./install.sh', sys.stdout.getvalue())
+            write(os.path.join(self.lhome, '.local/share/warpdrive/lidwatch.py'),
+                  'print(\'[[true, "has a lid", "x"], [false, "holds the lock", "log in"]]\')')
+            self.assertEqual(wd.doctor(self.cfg, hc=mock.MagicMock()), 0)
+        self.assertIn('ok    has a lid\nwarn  holds the lock\n      fix: log in\n', sys.stdout.getvalue())
+
+    def test_linux_notifications_do_not_hold_up_a_move(self):
+        fake = os.path.join(self.tmp, 'fakenotify')
+        write(os.path.join(fake, 'notify-send'), f'#!/bin/sh\necho "$*" > {self.tmp}/sent\nexec sleep 60\n', 0o755)
+        t0 = time.time()
+        with mock.patch.dict(os.environ, {'PATH': fake + ':' + os.environ['PATH']}), \
+                mock.patch.object(wd.sys, 'platform', 'linux'):
+            wd.notify({'notify': True}, 'moved')
+        self.assertLess(time.time() - t0, 30)
+        self.assertEqual(read(os.path.join(self.tmp, 'sent')), b'--app-name=warpdrive warpdrive moved\n')
 
     def test_dvc_cache_is_skipped_unless_tracked_files_link_into_it(self):
         repo = self.make_repo('dvc')
@@ -3200,6 +3227,13 @@ class RemoteSideTests(Base):
         self.assertEqual(read(out).decode().splitlines(),
                          [f'--resume {SID} carry on', f'dir={self.rhome}/.claude-personal', 'token=', 'foo=bar'])
 
+    def test_setup_remote_without_a_keychain_says_where_the_token_goes(self):
+        self.cfg['accounts'][0]['keychain_token'] = 'setup-token'
+        real = shutil.which
+        with mock.patch.object(wd.shutil, 'which', lambda x, **kw: None if x == 'security' else real(x, **kw)):
+            self.assertEqual(wd.setup_remote(self.cfg), 0)
+        self.assertIn('~/.config/warpdrive/tokens/default', sys.stdout.getvalue())
+
     def test_setup_remote_is_idempotent(self):
         self.cfg['env_vars'] = ['WD_TEST_VAR']
         with mock.patch.dict(os.environ, {'WD_TEST_VAR': "it's set"}):
@@ -3764,6 +3798,17 @@ class UpdateTests(Base):
         self.release(self.newer)
         self.assertEqual(wd.main(['update', '--yes']), 0)
         self.assertNotIn('kickstart', self.launchctl())
+
+    def test_update_on_linux_restarts_the_lid_watcher(self):
+        calls = []
+        which = lambda x: '/usr/bin/systemctl' if x == 'systemctl' else None
+        run = lambda cmd, **kw: calls.append(cmd) or types.SimpleNamespace(returncode=0)
+        with mock.patch.object(wd.shutil, 'which', which), mock.patch.object(wd, 'run', run):
+            for kind in ('linux', 'wsl'):
+                with mock.patch.object(wd, 'host_kind', return_value=kind):
+                    wd.restart_app()
+        self.assertEqual([c for c in calls if 'warpdrive.service' in c],
+                         [['systemctl', '--user', 'try-restart', 'warpdrive.service']])
 
     def test_a_failed_build_installs_nothing(self):
         self.release(self.newer, bad_build=True)
@@ -4481,6 +4526,7 @@ class RexTests(TmuxRemoteTests):
         cfg = wd.load_config()
         ran, ok = [], types.SimpleNamespace(returncode=0, stdout='', stderr='')
         with mock.patch.object(wd, 'harness', return_value=self.rx), \
+                mock.patch.object(wd.sys, 'platform', 'darwin'), \
                 mock.patch.object(wd, 'run', side_effect=lambda cmd, **kw: ran.append(cmd) or ok):
             self.assertRaisesRegex(wd.HcError, f'is closed; run warpdrive hold {SID[:8]}', wd.show, cfg, SID[:8])
             self.assertEqual(ran, [])

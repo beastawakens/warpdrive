@@ -9,7 +9,7 @@ This document is the spec. Code must match it; change the spec first if it is wr
 
 ## Words
 
-- local: the laptop (macOS). remote: one of the machines in `remotes` (Linux or macOS), tried in
+- local: the laptop (macOS, or Linux as a preview). remote: one of the machines in `remotes` (Linux or macOS), tried in
   order, each reachable by ssh and added to herdr-core as a machine (`hc machine add <name>`).
 - session: one agent conversation, identified by its id (Claude session id, Codex rollout id).
 - terminal: a herdr-core terminal (`hc ls --json`). Local addresses look like `t16`,
@@ -209,7 +209,7 @@ warpdrive list [--json]                              sessions away and agents he
 warpdrive history [--json] [--limit N]               recent session events, newest first, as JSON
 warpdrive pause | resume                             turn the lid trigger off or on
 warpdrive hold ID                                    runs in a local pane while the remote owns ID
-warpdrive lid closed|open [--external-display]       called by the WarpDrive app; applies config rules
+warpdrive lid closed|open [--external-display]       called by the WarpDrive app or Linux lid watcher; applies config rules
 warpdrive update [--check] [--json] [--yes] [--no-launch-check]
                                                      update to the latest release (below)
 warpdrive herdr-mod install|uninstall                copy the Herdr app mod into place, or remove it
@@ -560,7 +560,7 @@ longer in config fails with a message saying to add it back.
       - new baseline = {H2, B2, W2, I2}.
    d. Else (the Mac copy changed meanwhile): do not touch the working tree. Create branch
       `warpdrive/<id8>` (suffix -2, -3 if taken) pointing at W2 and notify:
-      "Mac copy changed while away; remote work is on branch warpdrive/<id8>". Baseline stays.
+      "the copy here changed while away; remote work is on branch warpdrive/<id8>". Baseline stays.
    e. Ignored, non-regenerable files: for each file in the manifest (or new on the remote,
       same filters) that the remote changed: if the local file is unchanged since the
       manifest, copy it into place; else write it beside as `<name>.warpdrive-<id8>` (or -2, -3
@@ -785,6 +785,45 @@ update", clears the update item and keeps running. The running process is still 
 `warpdrive`. `--now` fixes the clock (for example `2026-11-30T13:30:00+0000`) so the time away is the same on every run. In the dump, `>` marks a submenu, `[x]` a checkmark, `---` a separator, `#` a
 non-clickable line, and `->` the command a click runs. Clicking in the real menu bar is not tested.
 
+## Linux lid watcher
+
+A preview: it has run in a container with systemd 257 and a made-up lid, not on a real laptop.
+
+`linux/lidwatch.py` is the Linux half of what the app does with the lid. There is no menu. `linux/install.sh` copies it to
+`~/.local/share/warpdrive/lidwatch.py` and starts it as the systemd user service `warpdrive.service`.
+
+- It holds logind's `block` lock on `handle-lid-switch`, by running `systemd-inhibit` as a child that ends when its stdin
+  closes. So the lock goes when the watcher crashes, stops or is removed. `WatchdogSec` kills a watcher that hangs for
+  60 s.
+- It reads `LidClosed` and the `HandleLidSwitch*` settings with one `busctl get-property` every 2 s (about 3 ms of CPU).
+  logind 257 signals a change of `LidClosed`, but older versions may not.
+- On close it runs `warpdrive lid closed`. When that ends, or after 28 s (`LID_HOLD`), it lets go of the lock. logind then
+  looks at the lid again and does what the user set. The watcher never puts the machine to sleep, and does not take the
+  lock again until the lid opens, because holding it would keep a shut laptop awake.
+- On open it takes the lock again and runs `warpdrive lid open`, with the app's retries (exit 3, every 60 s, 15 times).
+- One command at a time; the newest request replaces a waiting one. None starts while logind says `PreparingForSleep`.
+  Each runs through `systemd-run --user`, so it sees an ssh agent that started after the watcher, and a restart of the
+  watcher does not cut it short.
+- logind counts an external display as docked. Docked, and set to stay awake, the watcher passes `--external-display` and
+  keeps the lock while the lid is shut, so an undock can still hand over before the machine sleeps.
+- From its source, GNOME takes its own lid lock for 8 s after a monitor comes or goes. So when someone else holds the lid
+  lock, the watcher keeps its own and looks again for up to 10 s, then moves if the other lock has gone. That wait counts
+  towards the 28 s, and `--waited` tells `lid closed` how much has gone. Not tried on a real GNOME desktop.
+- A desktop that locks the screen as the machine suspends does so only after the watcher lets go, so a shut laptop can
+  stay unlocked for up to 28 s.
+- With `HandleLidSwitch=lock` it takes no lock: logind locks the screen only at the moment the lid shuts, so holding the
+  lid would leave the screen unlocked. Nothing sleeps then, so there is nothing to hold off.
+- Started with the lid shut, it moves nothing until the lid opens or an undock.
+- When someone else still holds the lid lock after that (a desktop that suspends by itself), or logind refuses it to us,
+  a close moves nothing: the machine is already going to sleep, and a move cut off half way is worse than none. polkit
+  gives the lock to a user with a session at the machine, active or not, and refuses one with only an ssh session or
+  none. The watcher asks again every 30 s.
+- If logind does not answer for 10 s it lets go. A restart of logind keeps the lock.
+- A sleep with no lid close hands nothing over. A `delay` lock lasts 5 s by default (`InhibitDelayMaxSec`), and network
+  managers may take the link down in that time.
+
+`lidwatch.py --check` prints what `doctor` reports as JSON, `[[good, what, fix], ...]`.
+
 ## Herdr mod
 
 `herdr/warpdrive/` (`main.js`, `mod.json`) is a mod for the Herdr app (herdr-app 0.1.18): a dialog that
@@ -904,7 +943,8 @@ remote lacks.
 7. Still under the lock, restart the app: the app sets `WARPDRIVE_FROM_APP=1` when it runs
    `update --yes`, and restarts itself after its own update (exit 75, above). Without that
    variable (an update from a terminal), when `launchctl print gui/UID/dev.warpdrive.app` finds
-   the job, run `launchctl kickstart -k` on it, so the old app does not keep running.
+   the job, run `launchctl kickstart -k` on it, so the old app does not keep running. On Linux, run `systemctl --user
+   try-restart warpdrive.service`.
 8. Print `updated warpdrive X to Y`.
 9. Unless `--no-launch-check` is given or the app ran the update, run the launch check on each remote
    step 6 updated: `doctor --launch --remote NAME` with this Python and the new script from the temp
@@ -923,7 +963,8 @@ Checks and prints a fix for each failure: config valid; hc present, machine conn
 works non-interactively; remote warpdrive version equals local; mapped home writable;
 remote claude/codex versions vs local (warn on skew); each remote account logged in
 (`claude auth status` with CLAUDE_CONFIG_DIR) and which email; lid sensor readable;
-launchd agent loaded; missing remote programs; an installed Herdr mod that differs from this script's (a warning).
+launchd agent loaded (on Linux: a lid switch exists, the lid watcher runs and holds the lid lock, and nothing else
+handles the lid); missing remote programs; an installed Herdr mod that differs from this script's (a warning).
 Plain doctor runs the launch check below on a remote whose warpdrive matches when there has been no clean
 check yet, or when the remote's claude or codex version or this warpdrive's version differs from the last
 clean check in `launch.json`; new start-up prompts come with new versions, and Claude Code updates itself.
@@ -1058,13 +1099,15 @@ reads the first remote puts files in the wrong place. Cover slug, path mapping, 
 (modified, staged, untracked, deleted, renamed, binary, executable bit, ignored untouched,
 unborn HEAD, detached HEAD, linked worktree), back fast-forward and back conflict branch,
 plain-dir return with conflicts, state locking. `tests/test_install.py` runs the real `install.sh`
-against a temp HOME with a fake `launchctl` and a fake app build. `make test` runs them all.
+against a temp HOME with fake `launchctl` and `systemctl` programs and a fake app build. `tests/test_lidwatch.py` drives the
+Linux lid watcher with fake `busctl`, `systemd-inhibit` and `systemd-run` programs, so it runs on a Mac too. `tests/test_get.py`
+runs `scripts/get.sh` against a release in a temp folder. `make test` runs them all.
 
 ## Releases
 
 The version is `VERSION` in the `warpdrive` script, and `app/build.sh` reads it. Semver: major for incompatible changes to config, state files or the command line; minor for features; patch for fixes. Tags are `vX.Y.Z`. [RELEASING.md](RELEASING.md) has the steps.
 
-Each release has `warpdrive-X.Y.Z.tar.gz` (one top folder, `warpdrive-X.Y.Z/`, holding `warpdrive`, `app/`, `herdr/warpdrive/` (the mod's `main.js` and `mod.json` only), `launchd/`, `install.sh`, `LICENSE.md`, `README.md` and `CHANGELOG.md`) and `SHA256SUMS`. `scripts/build-tarball.sh` makes both.
+Each release has `warpdrive-X.Y.Z.tar.gz` (one top folder, `warpdrive-X.Y.Z/`, holding `warpdrive`, `app/`, `herdr/warpdrive/` (the mod's `main.js` and `mod.json` only), `launchd/`, `linux/`, `install.sh`, `LICENSE.md`, `README.md` and `CHANGELOG.md`) and `SHA256SUMS`. `scripts/build-tarball.sh` makes both.
 
 Three ways in, one way out of date:
 

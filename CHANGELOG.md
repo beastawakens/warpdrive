@@ -4,7 +4,13 @@ All notable changes to warpdrive are in this file. The format follows [Keep a Ch
 
 ## [Unreleased]
 
+### Added
+
+- The laptop can run Linux, as a preview: it has run in a container with a made-up lid, not yet on a real laptop. `install.sh` and the curl installer start a systemd user service that hands sessions over when the lid closes, then leaves sleep to your systemd settings, and brings them back when it opens. `warpdrive doctor`, `warpdrive update` and notifications work there too. There is no menu. See "On a Linux laptop" in the README for what does not work.
+
 ### Changed
+
+- Messages say "laptop" or "here" where they said "Mac", for example when a move would not finish before the laptop sleeps.
 
 - The website is new. Scrolling shuts a 3D MacBook, sends the session to a DGX Spark and brings it home again. New sections cover `warpdrive move` between Herdr, cmux and Rex, choosing between machines, what happens when a move goes wrong, and the menu bar app. The Light, Dark and System switch is gone, because the page itself goes from day to night. Without WebGL or JavaScript, on a short window or with reduced motion, it is a plain page.
 

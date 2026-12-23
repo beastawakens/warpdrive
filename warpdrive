@@ -50,7 +50,8 @@ NET_TIMEOUT = 900  # backstop for one ssh, rsync or git transfer; ServerAlive ca
 # rsync exits a second try can fix: socket I/O (10), protocol stream (12), timeouts (30, 35), ssh lost the link (255).
 RSYNC_TRANSIENT = {10, 12, 30, 35, 255}
 RSYNC_RETRY_WAIT = 2  # seconds before that one retry
-LID_HOLD = 28  # seconds the app holds sleep for a lid command: keep equal to onPower in app/WarpDrive.swift
+# Seconds sleep is held for a lid command: keep equal to onPower in app/WarpDrive.swift and HOLD in linux/lidwatch.py.
+LID_HOLD = 28
 # Lid gate, until a move to the remote is measured (rates.json "moves"): seconds for settle, plan and remote start
 # (launch, 1-2.4 s, runs in parallel); per session (finish_local runs one after another, 6.3-7.1 s); per repo or
 # folder the batch runs in, or ran in on its last move. Guesses from relay moves on 1 and 2 Dec.
@@ -283,6 +284,9 @@ def notify(cfg, msg):
     if cfg.get('notify') and sys.platform == 'darwin' and shutil.which('osascript'):
         script = 'display notification %s with title "warpdrive"' % json.dumps(no_creds(msg))
         run(['osascript', '-e', script], check=False)
+    elif cfg.get('notify') and sys.platform == 'linux' and shutil.which('notify-send'):
+        with contextlib.suppress(WdError):  # with no notification service it can hang, and a lid close is waiting
+            run(['notify-send', '--app-name=warpdrive', 'warpdrive', no_creds(msg)], check=False, timeout=3)
 
 
 # ---------------------------------------------------------------- config and paths
@@ -454,7 +458,7 @@ def https_url(url):
 
 
 def local_name():
-    return platform.node().split('.')[0] or 'this Mac'
+    return platform.node().split('.')[0] or 'this machine'
 
 
 def codex_home():
@@ -1194,7 +1198,8 @@ def then_shell(cmd):
 
 
 def open_app(name):
-    run(['open', '-a', name], timeout=10)
+    if sys.platform == 'darwin':
+        run(['open', '-a', name], timeout=10)
 
 
 def parse_json(text, what):
@@ -3255,7 +3260,8 @@ def go(cfg, terminals=None, all_=False, trigger='manual', hc=None, states=None, 
             # Say how far over it is and what still works: a move by hand is never gated.
             notify(cfg, f'{who} stay{"s" if one else ""} here: copying about '
                         f'{n / (1 << 20):.{0 if n >= 10 << 20 else 1}f} MB to {name} would take about {took}, but the '
-                        f'Mac sleeps in {max(0, left):.0f} s; move {"it" if one else "them"} by hand before closing the lid')
+                        f'laptop sleeps in {max(0, left):.0f} s; move {"it" if one else "them"} by hand before closing '
+                        'the lid')
             for s, e in failed:  # refused above, before the gate
                 stays(s, e)
             return 1 if failed else 0
@@ -3572,7 +3578,7 @@ def back_repo(cfg, remote, root, entry, id8):
         untouched = (tree(root, now['worktree']) == tree(root, base['worktree'])
                      and tree(root, now['index']) == tree(root, base['index'])
                      and now['head'] == base['head'] and now['branch'] == base['branch'])
-        reason = 'Mac copy changed while away'
+        reason = 'the copy here changed while away'
         if untouched:
             try:
                 # A path untracked here and dropped from W2 may only have become ignored there (a .gitignore
@@ -3786,7 +3792,7 @@ def back_from(cfg, sessions, trigger, hc, home):
             event(s, f'stays on {name}: someone typed into it there since the handover')
             save_session(s)
             notify(cfg, f'{s.get("tab") or s["id"][:8]} stays on {name}, where you used it. '
-                        'Bring it back from the menu when you want it here.')
+                        'Bring it back with warpdrive back, or from the menu on a Mac.')
     # 1-2. Stop every remote agent first, so none writes to a repo while it comes back.
     stopped = []
     for s in sessions:
@@ -4218,7 +4224,7 @@ def lid(cfg, state, external, hc=None, started=None):
         rc = back(cfg, ids, trigger='lid', hc=hc) if ids else 0
         for n in down:
             notify(cfg, f'{n} is not reachable yet, so its sessions stay there for now. '
-                        'warpdrive tries again for a while; you can also bring them back from the menu.')
+                        'warpdrive tries again for a while; you can also run warpdrive back.')
         if down:
             write_json(path, dict(rec, down=down))
         return EXIT_RETRY if down else rc
@@ -4414,7 +4420,7 @@ def remote_current(remote, deadline=None):
             raise  # unreachable: say so, do not try to copy
         theirs = f'that does not run ({e})'  # a broken copy (a cut-off push, say): a fresh one fixes it
     if theirs != VERSION:
-        log(f'{remote.name} has warpdrive {theirs}, this Mac {VERSION}')
+        log(f'{remote.name} has warpdrive {theirs}, this machine {VERSION}')
         install_self(remote, deadline=deadline)
         remote.info(timeout=time_left(deadline, NET_TIMEOUT))  # check the new copy answers
 
@@ -4548,9 +4554,13 @@ def host_kind():
 
 
 def restart_app():
-    """After an update from a terminal: restart the menu bar app into the new binary, if its job is loaded.
-    Under the lock, so it never kills a handover the app started."""
+    """After an update from a terminal: restart the menu bar app, or the Linux lid watcher, into the new version, if
+    it runs. Under the lock, so it never kills a handover the app started."""
     if not shutil.which('launchctl'):
+        if host_kind() == 'linux' and shutil.which('systemctl'):
+            run(['systemctl', '--user', 'daemon-reload'], check=False)
+            if run(['systemctl', '--user', 'try-restart', 'warpdrive.service'], check=False).returncode != 0:
+                say('could not restart the lid watcher; run: systemctl --user restart warpdrive')
         return
     job = f'gui/{os.getuid()}/{APP_JOB}'
     if run(['launchctl', 'print', job], check=False).returncode == 0:
@@ -4689,6 +4699,10 @@ def setup_remote(cfg):
     say(f'wrote env.sh with {len(lines)} variable(s)')
     for a in cfg['accounts']:
         if not a.get('keychain_token'):
+            continue
+        if not shutil.which('security'):
+            say(f'no macOS Keychain here, so the {a["name"]} token was not copied; run claude setup-token and save the '
+                f'token on {remote.name} as ~/.config/warpdrive/tokens/{a["name"]}, readable only by you')
             continue
         p = run(['security', 'find-generic-password', '-s', a['keychain_token'], '-w'], check=False)
         if p.returncode != 0:
@@ -4931,6 +4945,12 @@ def doctor(cfg, hc=None, only=None, launch=False, auto=True):
         check(bool(p and p.returncode == 0), 'lid angle sensor readable', 'run ./install.sh (see README)', warn=True)
         p = run(['launchctl', 'list', 'dev.warpdrive.app'], check=False)
         check(p.returncode == 0, 'WarpDrive launchd agent loaded', 'run ./install.sh', warn=True)
+    elif host_kind() == 'linux' and not all(r.local for r in remotes):
+        lw = expand('~/.local/share/warpdrive/lidwatch.py')
+        p = run([sys.executable, lw, '--check'], check=False, timeout=60)
+        for good, what, fix in json.loads(p.stdout) if p.returncode == 0 else [
+                [False, 'lid watcher installed', 'run ./install.sh (see README)']]:
+            check(good, what, fix, warn=True)
     hc.check_app(check)
     return 1 if bad else 0
 
@@ -5593,10 +5613,12 @@ def main(argv=None):
     sp = cmd('hold', lambda a: hold(load_config(), a.id, moved=a.moved), 'run in the local pane while the remote owns ID')
     sp.add_argument('id')
     sp.add_argument('--moved', action='store_true', help=argparse.SUPPRESS)  # move types it
-    sp = cmd('lid', lambda a: lid(load_config(), a.state, a.external_display, started=started), 'called by lidwatch',
-             lock=True)
+    sp = cmd('lid', lambda a: lid(load_config(), a.state, a.external_display, started=started - a.waited),
+             'called by lidwatch', lock=True)
     sp.add_argument('state', choices=['closed', 'open'])
     sp.add_argument('--external-display', action='store_true')
+    # Seconds of LID_HOLD gone before this ran: the Linux lid watcher may wait for the desktop first.
+    sp.add_argument('--waited', type=float, default=0, help=argparse.SUPPRESS)
 
     rp = sub.add_parser('remote', help='runs on the remote').add_subparsers(dest='rcmd', metavar='SUBCOMMAND')
     rp.required = True
