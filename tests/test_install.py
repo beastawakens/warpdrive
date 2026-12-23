@@ -1,4 +1,4 @@
-"""install.sh, run for real against a temp HOME with a fake uname, launchctl and app build."""
+"""install.sh, run for real against a temp HOME with a fake uname, launchctl, systemctl and app build."""
 import os
 import shutil
 import subprocess
@@ -105,6 +105,33 @@ class InstallShTests(unittest.TestCase):
                 p = self.install('--uninstall')
                 self.assertIn(f'part {part} --uninstall', p.stdout)
                 self.assertFalse(os.path.exists(self.cli))
+
+    def linux(self, *args, **env):
+        """Runs the real linux/install.sh through install.sh; returns the systemctl calls it made."""
+        self.uname('Linux', '6.12.0-generic')
+        shutil.copytree(os.path.join(ROOT, 'linux'), os.path.join(self.src, 'linux'), dirs_exist_ok=True)
+        log = os.path.join(self.tmp, 'systemctl.log')
+        write(log, '')
+        write(os.path.join(self.tmp, 'fakebin/systemctl'), f'#!/bin/sh\necho "$*" >> {log}\nexit $NO_SYSTEMD\n', 0o755)
+        p = self.install(*args, **env)
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.said = p.stdout
+        return read(log).splitlines()
+
+    def test_linux_installs_and_removes_the_lid_watcher(self):
+        unit = os.path.join(self.home, '.config/systemd/user/warpdrive.service')
+        watcher = os.path.join(self.home, '.local/share/warpdrive/lidwatch.py')
+        self.assertEqual(self.linux(WARPDRIVE_NO_RELOAD='1'), [])  # warpdrive update: the running one is left alone
+        self.assertTrue(os.access(watcher, os.X_OK))
+        self.assertIn('/.local/share/warpdrive/lidwatch.py', read(unit))
+        self.assertEqual(self.linux(), ['--user daemon-reload', '--user enable warpdrive.service',
+                                        '--user restart warpdrive.service'])
+        self.assertIn('--user disable --now warpdrive.service', self.linux('--uninstall'))
+        self.assertFalse(os.path.exists(unit) or os.path.exists(watcher) or os.path.exists(self.cli))
+
+    def test_linux_without_a_systemd_session_says_nothing_watches(self):
+        self.assertEqual(self.linux(NO_SYSTEMD='1'), ['--user daemon-reload'])
+        self.assertIn('nothing watches the lid', self.said)
 
 
 if __name__ == '__main__':
