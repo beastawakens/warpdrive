@@ -3259,8 +3259,9 @@ def go(cfg, terminals=None, all_=False, trigger='manual', hc=None, states=None, 
             took = f'{need / 60:.0f} min' if need >= 90 else f'{need:.0f} s'
             # Say how far over it is and what still works: a move by hand is never gated.
             notify(cfg, f'{who} stay{"s" if one else ""} here: copying about '
-                        f'{n / (1 << 20):.{0 if n >= 10 << 20 else 1}f} MB to {name} would take about {took}, but the '
-                        f'Mac sleeps in {max(0, left):.0f} s; move {"it" if one else "them"} by hand before closing the lid')
+                        f'{n / (1 << 20):.{0 if n >= 10 << 20 else 1}f} MB to {name} would take about {took}, but '
+                        f'this computer sleeps in {max(0, left):.0f} s; move {"it" if one else "them"} by hand '
+                        'before closing the lid')
             for s, e in failed:  # refused above, before the gate
                 stays(s, e)
             return 1 if failed else 0
@@ -3791,7 +3792,7 @@ def back_from(cfg, sessions, trigger, hc, home):
             event(s, f'stays on {name}: someone typed into it there since the handover')
             save_session(s)
             notify(cfg, f'{s.get("tab") or s["id"][:8]} stays on {name}, where you used it. '
-                        'Bring it back from the menu when you want it here.')
+                        f'Run warpdrive back {s["id"][:8]} when you want it here.')
     # 1-2. Stop every remote agent first, so none writes to a repo while it comes back.
     stopped = []
     for s in sessions:
@@ -4223,7 +4224,7 @@ def lid(cfg, state, external, hc=None, started=None):
         rc = back(cfg, ids, trigger='lid', hc=hc) if ids else 0
         for n in down:
             notify(cfg, f'{n} is not reachable yet, so its sessions stay there for now. '
-                        'warpdrive tries again for a while; you can also bring them back from the menu.')
+                        'warpdrive tries again for a while; to bring them back yourself, run warpdrive back.')
         if down:
             write_json(path, dict(rec, down=down))
         return EXIT_RETRY if down else rc
@@ -4633,8 +4634,10 @@ def update(check=False, as_json=False, yes=False, launch_check=True):
         updated = []
         with locked():  # never mid-handover: go and back hold this lock
             # Files and the app bundle only: reloading launchd would kill the app that may be running us.
-            run(['sh', os.path.join(top, 'install.sh'), '--no-build'], cwd=top, env={'WARPDRIVE_NO_RELOAD': '1'},
-                timeout=120)
+            p = run(['sh', os.path.join(top, 'install.sh'), '--no-build'], cwd=top, env={'WARPDRIVE_NO_RELOAD': '1'},
+                    timeout=120)
+            if p.stderr.strip():  # a warning, such as a Windows lid helper that could not be updated
+                say(p.stderr.strip())
             try:
                 cfg = load_config()
             except WdError as e:

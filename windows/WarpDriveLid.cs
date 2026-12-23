@@ -171,7 +171,7 @@ public static class LidAction
         return OnBattery() ? dc : ac;
     }
 
-    static bool OnBattery() { return SystemInformation.PowerStatus.PowerLineStatus != PowerLineStatus.Online; }
+    public static bool OnBattery() { return SystemInformation.PowerStatus.PowerLineStatus != PowerLineStatus.Online; }
 }
 
 public static class Machine
@@ -252,7 +252,7 @@ sealed class Helper : Form
     readonly EventWaitHandle stop;
     readonly string[] target;
     readonly bool leftHeld, leftClosed;
-    bool lidSeen, displayOff, modernStandby;
+    bool lidSeen, displayOff, modernStandby, battery;
     Process child;
     int ticks;
 
@@ -266,7 +266,11 @@ sealed class Helper : Form
         if (!Machine.AllowSuspend()) throw new InvalidOperationException("this user may not put the computer to sleep");
         leftHeld = File.Exists(Files.Saved);     // an earlier helper died: the lid did nothing until now
         leftClosed = File.Exists(Files.Closed);
-        machine = new LidMachine(Run, Sleep, () => modernStandby && displayOff, Files.Log);
+        battery = LidAction.OnBattery();
+        // On battery a dark display proves nothing: shutting the lid may have darkened it, and in real standby Windows
+        // soon freezes this program, which the machine sees as a gap. Mains can keep both running for longer.
+        machine = new LidMachine(Run, n => Sleep(n, LidAction.Wanted()),
+            () => modernStandby && displayOff && !LidAction.OnBattery(), Files.Log);
         // Windows sends the current state of each at once, and nothing about the lid on a machine without one.
         if (RegisterPowerSettingNotification(Handle, ref lidSwitch, 0) == IntPtr.Zero)
             throw new InvalidOperationException("cannot watch the lid: error " + Marshal.GetLastWin32Error());
@@ -288,27 +292,34 @@ sealed class Helper : Form
         }
         machine.Tick(Now());
         if (machine.Waiting) SetThreadExecutionState(1);  // ES_SYSTEM_REQUIRED: restarts the idle timer, then lapses
-        if (lidSeen && ++ticks % 20 == 0) LidAction.Hold();
+        if (!lidSeen || ++ticks % 20 != 0) return;
+        LidAction.Hold();
+        bool was = battery;
+        battery = LidAction.OnBattery();
+        if (battery && !was && LidAction.Wanted() != 0) machine.Unplugged(Now());
     }
 
-    /// <summary>An error ends the helper, and the task starts it again. The lid setting it puts back does nothing for a
-    /// lid that is already shut, so sleep first.</summary>
+    /// <summary>An error ends the helper, and the task starts it again.</summary>
     void Guard(Action act)
     {
         try { act(); }
         catch (Exception e)
         {
             Files.Log("stopped: " + e);
-            try { if (machine.Unfinished) Sleep(3); }
-            finally { Quit(); }
+            Quit();
         }
     }
 
+    /// <summary>The lid setting this puts back does nothing for a lid that is already shut, so finish a close
+    /// here.</summary>
     void Quit()
     {
         timer.Stop();
-        LidAction.Restore();
-        Application.ExitThread();
+        uint wanted = 1;
+        try { wanted = LidAction.Wanted(); LidAction.Restore(); }
+        catch (Exception e) { Files.Log("cannot put the lid setting back: " + e.Message); }  // Watch tries again
+        try { if (machine.Unfinished) Sleep(3, wanted); }  // 3: nobody is left to try again, so the surest way
+        finally { Application.ExitThread(); }
     }
 
     void OnLid(bool closed)
@@ -359,9 +370,8 @@ sealed class Helper : Form
         if (!string.IsNullOrEmpty(e.Data)) Files.Log("  " + e.Data);
     }
 
-    bool Sleep(int attempt)
+    bool Sleep(int attempt, uint action)
     {
-        uint action = LidAction.Wanted();
         if (action == 0) { Files.Log("the lid is set to do nothing: staying awake"); return false; }
         if (attempt >= 3) action = 2;
         Files.Log(action == 3 ? "shutting down" : action == 2 ? "hibernating" : "sleeping");

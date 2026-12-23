@@ -333,8 +333,8 @@ its remote_cwd is the same: on spark ~/.claude is a link, so the transcripts sit
 A session not moved there before uses the mapped cwd, so under a link it counts as all new. A file there that is shorter
 counts only its missing tail, as session files only grow and rsync sends only the change. If the call fails,
 every file counts. If the batch does not fit, nobody is interrupted, nothing moves, go logs the estimate and
-sends one notice ("reviews stays here: copying about 9.2 MB to spark would take about 41 s, but the Mac sleeps in
-27 s; move it by hand before closing the lid"; past 90 s the time is in minutes), and the
+sends one notice ("reviews stays here: copying about 9.2 MB to spark would take about 41 s, but this computer
+sleeps in 27 s; move it by hand before closing the lid"; past 90 s the time is in minutes), and the
 lid close ends as one with nothing to move (exit 0, or 1 when sessions refused before the gate get their own
 "stays here" notice). The agents keep their turns and carry on when the Mac
 wakes. It is all or none: a batch that fits only in part would still interrupt agents it then could not move
@@ -806,11 +806,17 @@ Lid events come from `GUID_LIDSWITCH_STATE_CHANGE`, which reports the current st
    and the user's lid setting is "do nothing": with any other setting the machine sleeps, so nothing can stay.
 2. When that ends, or 28 s after the close (`Hold`; `LID_HOLD` in warpdrive must match), do what the user's setting for
    the power source in use says. An opened lid calls it off.
-3. Still awake a minute later: try again, and hibernate on the third try.
+3. Still awake a minute later: try again, every minute while the lid is shut, and hibernate from the third try on.
+
+If the power cable goes while the lid is shut and the user's battery setting is not "do nothing", that counts as a new
+close: the setting for mains may have left the laptop awake. The helper looks every 10 s.
 
 `SetSuspendState` sleeps an S3 machine. Modern Standby machines refuse it with error 50 and go to standby when the
-display turns off, so there the helper turns the display off (`SC_MONITORPOWER`). On an open it runs `lid open`, and
-retries on exit 3 as the app does. Only one lid command runs at a time, and none starts within 30 s of going to sleep.
+display turns off, so there the helper turns the display off (`SC_MONITORPOWER`). A dark display is no proof of standby,
+as shutting the lid may darken it. So on battery only a gap in the helper's own ticks counts as sleep, because Windows
+[freezes programs in standby](https://learn.microsoft.com/en-us/windows-hardware/design/device-experiences/prepare-software-for-modern-standby);
+plugged in, where that can take longer, a dark display is enough. On an open it runs `lid open`, and retries on exit 3
+as the app does. Only one lid command runs at a time, and none starts within 30 s of going to sleep.
 A sleep with no lid close moves nothing, because 2 s is too short.
 
 The lid setting is the dangerous part: "do nothing" with no helper is a laptop awake in a bag.
@@ -818,7 +824,9 @@ The lid setting is the dangerous part: "do nothing" with no helper is a laptop a
 - The helper changes it only after Windows has reported a lid, and only if the user may suspend the machine and no group
   policy sets it. It first writes the user's values, plugged in and on battery, through to the disk
   (`%LOCALAPPDATA%\warpdrive\lid-action.txt`).
-- It restores them on stop, sign-out, shutdown, uninstall and an error, but never over a newer choice.
+- It restores them on stop, sign-out, shutdown, uninstall and an error, but never over a newer choice. Windows then does
+  nothing about a lid that is already shut, so a helper that stops part way through a close hibernates the laptop, or
+  sleeps it, as it goes. An update does the same.
 - Every 10 s it checks. If the power plan changed, it restores the old plan and takes the new one, so only one plan is
   ever changed. If the user picked something else in Windows, that becomes the value to restore.
 - A scheduled task starts it every minute, ignored while it runs. That is both the start at sign-in and the restart after
@@ -828,6 +836,8 @@ The lid setting is the dangerous part: "do nothing" with no helper is a laptop a
   power cut and the next sign-in. The lid does nothing then.
 
 `WARPDRIVE_NO_RELOAD=1` builds the new program beside the running one, which Windows lets us rename but not replace.
+If that fails, install.sh warns and exits 0, so `warpdrive update` still updates the remotes. The old helper stays.
+Before a release, check on a real Modern Standby laptop, on battery, that a shut lid leads to standby.
 
 ## Herdr mod
 

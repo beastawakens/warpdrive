@@ -6,11 +6,10 @@ public sealed class LidMachine
 {
     public const double Hold = 28;  // LID_HOLD in warpdrive must match
     const double Gap = 10;          // no tick for this long means the machine slept
-    const int Tries = 3;            // ways to sleep, tried a minute apart; the host hibernates on the last
 
     readonly Func<string, bool> run;    // starts "warpdrive lid closed|open"; false: it did not start
-    readonly Func<int, bool> sleep;     // sleeps, given the try number; false: the user wants the machine left awake
-    readonly Func<bool> asleep;         // true when the machine is known to be in standby although we still run
+    readonly Func<int, bool> sleep;     // sleeps, given the try number, 1 up; false: the user wants it left awake
+    readonly Func<bool> asleep;         // true when the machine counts as in standby although we still run
     readonly Action<string> log;
     bool known, closed, running;
     string pending;             // never two lid commands at once; a newer one replaces a waiting one
@@ -47,16 +46,29 @@ public sealed class LidMachine
         if (closed)
         {
             if (!ours) { log("Windows handles this lid close itself, so nothing moves"); return; }
-            pending = "closed";
-            sleepAt = now + Hold;
-            tries = 0;
+            Close(now);
+            return;
         }
-        else
-        {
-            sleepAt = quietUntil = -1;
-            openRetries = 0;
-            pending = "open";
-        }
+        sleepAt = quietUntil = -1;
+        openRetries = 0;
+        pending = "open";
+        Pump(now);
+    }
+
+    /// <summary>The power cable went, and on battery the user wants a shut lid to do something. A lid shut on mains may
+    /// have left the machine awake, so handle it as if it had shut now.</summary>
+    public void Unplugged(double now)
+    {
+        if (!closed || Unfinished) return;
+        log("on battery now, with the lid shut");
+        Close(now);
+    }
+
+    void Close(double now)
+    {
+        pending = "closed";
+        sleepAt = now + Hold;
+        tries = 0;
         Pump(now);
     }
 
@@ -100,9 +112,9 @@ public sealed class LidMachine
         else if (checkAt >= 0 && now >= checkAt)
         {
             checkAt = -1;
-            if (asleep()) return;
+            if (asleep()) { log("the display is off and the power is plugged in: taken as standby"); return; }
             log("still awake a minute after going to sleep");
-            if (tries < Tries) GoToSleep(now);
+            GoToSleep(now);  // for as long as the lid stays shut
         }
     }
 

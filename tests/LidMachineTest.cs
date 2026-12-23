@@ -56,8 +56,15 @@ static class LidMachineTest
         Want("lid action do nothing: stays awake", "closed sleep1");
         Lid(false); Want("and opening works at once", "closed sleep1 open");
 
+        StartOpen(); awakeWanted = true; Lid(true); Exit(0); Pass(300); awakeWanted = false; m.Unplugged(now);
+        Pass(5); Want("unplugged with the lid shut: moves sessions first", "closed sleep1 closed");
+        Exit(0); Pass(1); Want("then sleeps", "closed sleep1 closed sleep1");
+        m.Unplugged(now); Pass(5); Want("unplugged on the way to sleep: no second close", "closed sleep1 closed sleep1");
+        StartOpen(); m.Unplugged(now); Pass(100); Want("unplugged with the lid open does nothing", "");
+
         StartOpen(); Lid(true); Exit(0); Pass(300);
-        Want("still awake: three tries, then stop", "closed sleep1 sleep2 sleep3");
+        Want("still awake: tries every minute while the lid is shut", "closed sleep1 sleep2 sleep3 sleep4 sleep5");
+        Lid(false); Pass(300); Want("and stops once it opens", "closed sleep1 sleep2 sleep3 sleep4 sleep5 open");
         StartOpen(); inStandby = true; Lid(true); Exit(0); Pass(300);
         Want("in standby: no second try", "closed sleep1");
         StartOpen(); Lid(true); Exit(0); Pass(1); now += 3600; Pass(300);

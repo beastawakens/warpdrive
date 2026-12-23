@@ -9,10 +9,20 @@ share="$HOME/.local/share/warpdrive/windows"
 die() { echo "$*" >&2; exit 1; }
 # A login shell can drop the Windows folders from PATH, so look in the usual place too.
 powershell=$(command -v powershell.exe || echo /mnt/c/Windows/System32/WindowsPowerShell/v1.0/powershell.exe)
-[ -x "$powershell" ] || die "cannot find powershell.exe, so the lid helper was left alone; is WSL interop on?"
-script=$(wslpath -w "$here/helper.ps1")
 # From /dev/null: this script may itself be coming in on stdin (curl | sh).
-helper() { "$powershell" -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "$script" "$@" </dev/null; }
+helper() {
+  script=$(wslpath -w "$here/helper.ps1") &&
+    "$powershell" -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "$script" "$@" </dev/null
+}
+
+if [ "${WARPDRIVE_NO_RELOAD:-}" = 1 ] && [ "${1:-}" != --uninstall ]; then
+  [ -d "$share" ] || exit 0  # the helper was never installed
+  install -m 755 "$here/lid.sh" "$share/lid.sh"
+  # warpdrive itself is already new, so a failure here must not stop the rest of warpdrive update.
+  helper files || echo "the Windows lid helper was not updated, so the old one stays; run install.sh again" >&2
+  exit 0
+fi
+[ -x "$powershell" ] || die "cannot find powershell.exe, so the lid helper was left alone; is WSL interop on?"
 
 yes=
 case "${1:-}" in
@@ -24,12 +34,6 @@ case "${1:-}" in
   "") ;;
   *) die "unknown option $1" ;;
 esac
-
-if [ "${WARPDRIVE_NO_RELOAD:-}" = 1 ]; then
-  helper files
-  [ ! -d "$share" ] || install -m 755 "$here/lid.sh" "$share/lid.sh"
-  exit 0
-fi
 
 [ -n "${WSL_DISTRO_NAME:-}" ] || die "WSL_DISTRO_NAME is not set: run this in a WSL terminal, as yourself"
 now=$(helper show | tr -d '\r')

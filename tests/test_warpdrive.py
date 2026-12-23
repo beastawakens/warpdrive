@@ -1170,7 +1170,7 @@ class PlacementTests(Base):
         self.assertEqual(rc, 0)
         self.assertEqual(len(notes), 1)
         self.assertRegex(notes[0], r'^reviews stays here: copying about 2\.0 MB to spark would take about \d+ s, '
-                                   r'but the Mac sleeps in \d+ s; move it by hand before closing the lid$')
+                                   r'but this computer sleeps in \d+ s; move it by hand before closing the lid$')
         self.assertFalse([c for c in self.hc.calls if c[0] in ('interrupt', 'run', 'send')])
         self.assertIsNone(agent.poll())
         self.assertIsNone(wd.load_session(SID))
@@ -1238,7 +1238,7 @@ class PlacementTests(Base):
         rc, notes = self.lid_close()  # 9 + 6.5 + 5 to settle + 200 s: minutes, not seconds
         self.assertEqual(len(notes), 1)
         self.assertRegex(notes[0], r'^reviews stays here: copying about 2\.0 MB to spark would take about 4 min, '
-                                   r'but the Mac sleeps in 2\d s; move it by hand before closing the lid$')
+                                   r'but this computer sleeps in 2\d s; move it by hand before closing the lid$')
         self.assertFalse([c for c in self.hc.calls if c[0] == 'interrupt'])
 
     def test_a_slow_measured_move_does_not_close_the_lid_gate(self):
@@ -3639,7 +3639,7 @@ class UpdateTests(Base):
                 '"$HOME/.local/state/warpdrive/lock" 2>/dev/null && echo free || echo held)')
         write(os.path.join(src, 'app/build.sh'), f'#!/bin/sh\necho {lock} > "$HOME/build-ran"\n'
               + ('exit 1\n' if bad_build else ''), 0o755)
-        write(os.path.join(src, 'install.sh'), f'#!/bin/sh\necho "$WARPDRIVE_NO_RELOAD $1 {lock}" > "$HOME/install-ran"\n', 0o755)
+        write(os.path.join(src, 'install.sh'), f'#!/bin/sh\necho "$WARPDRIVE_NO_RELOAD $1 {lock}" > "$HOME/install-ran"\necho a warning >&2\n', 0o755)
         name = top + '.tar.gz'
         with tarfile.open(os.path.join(self.site, name), 'w:gz') as tf:
             tf.add(src, top)
@@ -3708,6 +3708,7 @@ class UpdateTests(Base):
         self.assertEqual(fetched[1:], ['free', 'free'])  # [0] is the release lookup
         self.assertEqual(read(self.built), b'free\n')
         self.assertEqual(read(self.ran), b'1 --no-build held\n')  # WARPDRIVE_NO_RELOAD=1: install.sh leaves launchd alone
+        self.assertIn('a warning\n', sys.stdout.getvalue())
         self.assertEqual(read(self.rbin), self.script(self.newer).encode())
         self.assertIn(f'updated warpdrive {wd.VERSION} to {self.newer}', sys.stdout.getvalue())
         # Run from a terminal: the old app would keep running, so update restarts its job.

@@ -71,11 +71,25 @@ shift 2
         self.assertEqual(self.install('--yes', FAIL='restart').returncode, 1)
 
     def test_update_leaves_the_running_helper_alone(self):
-        p = self.install(WARPDRIVE_NO_RELOAD='1')
-        self.assertEqual((p.returncode, read(self.calls), os.path.exists(self.lid)), (0, 'files\n', False), p.stderr)
         write(self.lid, 'old\n')
-        self.install(WARPDRIVE_NO_RELOAD='1')
+        p = self.install(WARPDRIVE_NO_RELOAD='1')
+        self.assertEqual((p.returncode, read(self.calls), p.stderr), (0, 'files\n', ''))
         self.assertIn('exec warpdrive', read(self.lid))
+
+    def test_update_without_the_helper_does_nothing(self):
+        p = self.install(WARPDRIVE_NO_RELOAD='1', FAIL='files')
+        self.assertEqual((p.returncode, read(self.calls), p.stderr), (0, '', ''))
+        self.assertFalse(os.path.exists(self.lid))
+
+    def test_a_helper_that_cannot_be_updated_does_not_stop_the_update(self):
+        write(self.lid, 'old\n')
+        for broken in ('files', 'wslpath', 'powershell.exe'):  # the build, then WSL interop
+            with self.subTest(broken):
+                if broken != 'files':
+                    os.remove(os.path.join(self.fake, broken))
+                p = self.install(WARPDRIVE_NO_RELOAD='1', FAIL='files')
+                self.assertEqual(p.returncode, 0)
+                self.assertIn('was not updated, so the old one stays; run install.sh again', p.stderr)
 
     def test_uninstall(self):
         self.install('--yes')
