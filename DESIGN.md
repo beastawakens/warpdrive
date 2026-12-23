@@ -116,7 +116,8 @@ string-mapping the local slug (cwd under a symlinked directory resolves elsewher
   "keep_remotes_awake": true,
   "space_remotes": {"gpu": ["spark"]},
   "space_limits": {"data": {"max_plain_dir_mb": 2000, "max_ignored_file_mb": 50}},
-  "checkpoint_every": 15
+  "checkpoint_every": 15,
+  "checkpoint_public_repos": false
 }
 ```
 
@@ -165,6 +166,7 @@ something left behind for its size names the setting to raise, for example "rais
 set it per space under space_limits".
 
 `checkpoint_every` (default 15 minutes; 0 turns it off): see Checkpoints below. It must be a number, 0 or more.
+`checkpoint_public_repos` (default false): checkpoint public GitHub repos too, where anyone can fetch the work.
 
 `harness` (default `"herdr"`): the terminal harness, `"herdr"`, `"cmux"` or `"rex"` (see Terminal harness). It is not one
 of the defaults `init` writes, so a Herdr config stays as it was.
@@ -619,6 +621,8 @@ terminal `wd-ckpt-<id8>` with `--outlive-parent --no-parent` so it survives the 
 `checkpoint_every` minutes the loop runs `warpdrive remote checkpoint --id <id> <remote repo paths>`.
 For each repo whose `origin` is on github.com, that pushes `git stash create` — a commit of the tracked,
 uncommitted changes — or `HEAD` when the tree is clean, force, to `refs/warpdrive/checkpoints/<id>`.
+Before each push the remote asks GitHub for the repo without logging in, and pushes only if GitHub refuses (401 or
+404). A public repo, or one it could not check, is logged and skipped, unless `checkpoint_public_repos` is true.
 Tracked files only, never untracked or ignored ones. A repo with no GitHub origin, or any push that
 fails, is logged and stepped over so the rest still checkpoint. The agent's own gh credentials on the
 remote authenticate the push.
